@@ -13,7 +13,7 @@ browser-runtime の `packages/borrow` を一般化したもの。作業領域（
 | `proofs/`  | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                         |
 | `spec/`    | TLA+ の仕様。借用・統合・凍結・ポインターの移動・リース切れを状態遷移として書き、TLC で検査する                                             |
 | `test/`    | 境界値と、受け付けてはいけない入力・状態だけを確かめる（workerd の中で動く）                                                               |
-| `e2e/`     | 正常系をすべて確かめる（workerd の中で、Worker の HTTP の口から）。`e2e/timing/` はリースと時間に関わるもので、短い期限で別に動かす          |
+| `e2e/`     | 正常系をすべて確かめる（workerd の中で、Worker の WebSocket の接続と `/objects` から）。`e2e/timing/` はリースと時間に関わるもので、短い期限で別に動かす          |
 
 - 中身（ファイルの内容）は R2 に内容ハッシュ（SHA-256）で置き、DO はハッシュしか持たない。版はファイルのパスからハッシュへの表（木）で、木もハッシュで指す
 - DO は 1 つの ID につき世界で 1 つしか動かないので、マネージャーが 2 つになることはない（browser-runtime のリースと fencing token は要らない）。DO の中の操作は 1 つずつ順に行い、書き込みは `transactionSync` でまとめる
@@ -59,32 +59,40 @@ echo '{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"c
 
 ## API
 
-すべて `Authorization: Bearer <token>` を付けた JSON。リポジトリは `/repos/<名前>`（英数字と `._-`）で、最初の `init` で作られる。
+HTTP で受けるのはファイルの中身だけで、それ以外はすべて、リポジトリへの WebSocket の接続の上のメッセージで行う。認証は `Authorization: Bearer <token>` で、HTTP では毎回、WebSocket ではつなぐときに 1 回だけ確かめる。
 
-| 操作                                     | 役割    | 中身                                                                                                                                     |
-| ---------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `PUT /objects/<sha256>`                  | 誰でも  | 中身を置く。名前とハッシュが合わなければ断る                                                                                             |
-| `GET /objects/<sha256>`                  | 誰でも  | 中身を取る。読むたびにハッシュを確かめる                                                                                                 |
-| `POST /repos/r/init`                     | admin   | `{ pointer, files: { path: hash } }` で最初の版とポインターを作る                                                                         |
-| `GET /repos/r/pointers[?tag=t]`          | 誰でも  | ポインターの一覧（版・タグ・凍結）                                                                                                       |
-| `POST /repos/r/pointers`                 | admin   | `{ name, from }`。`from` はポインター名か版の番号                                                                                        |
-| `POST /repos/r/pointers/p/move`          | admin   | `{ expect, to, approved? }`。条件が通った版にだけ動かせる。凍結中は `approved: true` が要る                                              |
-| `PUT/DELETE /repos/r/pointers/p/tags/t`  | admin   | タグの付け外し。`sys:` で始まるものは付けられない                                                                                        |
-| `POST /repos/r/pointers/p/freeze`        | admin   | `{ paths?, borrow?: 'allow' \| 'reject', until? }`。`until` は ISO 8601 の時刻で、過ぎると alarm で自動で外れる                           |
-| `DELETE /repos/r/pointers/p/freeze`      | admin   | 凍結を外し、待っている統合を順に流す                                                                                                     |
-| `PUT /repos/r/conditions`                | admin   | `{ pointer \| tag, check, remove? }`                                                                                                     |
-| `GET /repos/r/versions/n`、`/trees/h`    | 誰でも  | 版と木                                                                                                                                   |
-| `POST /repos/r/tasks`                    | agent   | `{ task }` でタスクを開く（リースを取る）                                                                                                |
-| `POST /repos/r/tasks/t/heartbeat`        | agent   | リースを延ばす。借用・統合・返却でも延びる                                                                                               |
-| `POST /repos/r/tasks/t/borrow`           | agent   | `{ kind?: 'mut' \| 'shared', targets: [{ pointer \| tag, region, base? }], wait?, req? }`。全部取るか何も取らない。`wait: true` なら空くまで待つ（`202`） |
-| `DELETE /repos/r/tasks/t/waits/n`        | agent   | 待っている借用を取り下げる                                                                                                               |
-| `POST /repos/r/tasks/t/release`          | agent   | `{ pointer? }` の借用を返す                                                                                                              |
-| `POST /repos/r/tasks/t/integrate`        | agent   | `{ op, pointer, base, changes: { path: hash \| null } }` か `{ op, parts: [...] }`（複数のポインターに 1 度に入れる）                     |
-| `GET /repos/r/pending`                   | checker | 待っている統合と、それぞれに足りない検査                                                                                                 |
-| `POST /repos/r/checks`                   | checker | `{ tree, name, passed }`。待っている統合を流し直す                                                                                       |
-| `POST /repos/r/pending/n/approve`        | admin   | 凍結中の統合を承認して通す                                                                                                               |
-| `GET /repos/r/log?after=n`               | 誰でも  | 状態を変えた出来事の記録（TLA+ の仕様とのトレースの突き合わせに使う）                                                                     |
-| `GET /repos/r/events`（WebSocket）       | 誰でも  | タスクのセッション。下の「接続」を参照                                                                                                   |
+| HTTP                        | 役割   | 中身                                                                                         |
+| --------------------------- | ------ | -------------------------------------------------------------------------------------------- |
+| `PUT /objects/<sha256>`     | 誰でも | 中身を置く。名前とハッシュが合わなければ断る。Worker が R2 に直接置き、DO は通らない           |
+| `GET /objects/<sha256>`     | 誰でも | 中身を取る。読むたびにハッシュを確かめる                                                     |
+| `GET /repos/<名前>`         | 誰でも | WebSocket につなぐ（`Upgrade: websocket` が要り、ないと `426`）。名前は英数字と `._-`          |
+
+リポジトリは最初の `init` で作られる。接続の上では JSON を送り、`{ type: 'reply', req, status, body }` が返る。`req` は送ったものと同じで、`status` は HTTP と同じ番号（`200` 成功、`202` 待ち、`400` 形の誤り、`403` 役割が足りない、`404` ない、`409` 断られた）。
+
+| `type`          | 役割    | 中身                                                                                                                                       |
+| --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `init`          | admin   | `{ pointer, files: { path: hash } }` で最初の版とポインターを作る                                                                           |
+| `pointers`      | 誰でも  | `{ tag? }`。ポインターの一覧（版・タグ・凍結）                                                                                             |
+| `pointer`       | 誰でも  | `{ pointer }`                                                                                                                              |
+| `createPointer` | admin   | `{ name, from }`。`from` はポインター名か版の番号                                                                                          |
+| `move`          | admin   | `{ pointer, expect, to, approved? }`。条件が通った版にだけ動かせる。凍結中は `approved: true` が要る                                       |
+| `tag`・`untag`  | admin   | `{ pointer, tag }`。`sys:` で始まるものは付けられない                                                                                      |
+| `freeze`        | admin   | `{ pointer, paths?, borrow?: 'allow' \| 'reject', until? }`。`until` は ISO 8601 の時刻で、過ぎると alarm で自動で外れる                    |
+| `unfreeze`      | admin   | `{ pointer }`。凍結を外し、待っている統合を順に流す                                                                                         |
+| `condition`     | admin   | `{ pointer \| tag, check, remove? }`                                                                                                       |
+| `version`       | 誰でも  | `{ version }`。版とその木                                                                                                                  |
+| `tree`          | 誰でも  | `{ hash }`                                                                                                                                 |
+| `log`           | 誰でも  | `{ after? }`。状態を変えた出来事の記録（TLA+ の仕様とのトレースの突き合わせに使う）                                                         |
+| `open`          | agent   | `{ task }` でタスクを開く（リースを取る）                                                                                                  |
+| `task`          | agent   | `{ task }`。持っている借用・待っている借用・待っている統合                                                                                 |
+| `heartbeat`     | agent   | `{ task }`。リースを延ばす。借用・統合・返却でも延びる                                                                                     |
+| `borrow`        | agent   | `{ task, targets: [{ pointer \| tag, region, base? }], kind?: 'mut' \| 'shared', wait? }`。全部取るか何も取らない。`wait: true` なら空くまで待つ（`202`） |
+| `cancel`        | agent   | `{ task, wait }`。待っている借用を取り下げる                                                                                               |
+| `release`       | agent   | `{ task, pointer? }` の借用を返す                                                                                                          |
+| `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null } }` か `{ task, op, parts: [...] }`（複数のポインターに 1 度に入れる）            |
+| `pending`       | checker | 待っている統合と、それぞれに足りない検査                                                                                                   |
+| `check`         | checker | `{ tree, name, passed }`。待っている統合を流し直す                                                                                         |
+| `approve`       | admin   | `{ pending }`。凍結中の統合を承認して通す                                                                                                  |
 
 ### 借用
 
@@ -96,17 +104,10 @@ echo '{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"c
 
 ### 接続
 
-エージェントはタスクを開いたら `GET /repos/r/events` に WebSocket でつなぎ、この接続でハートビートを送り、借用を出し、通知を受ける。ファイルの中身の put/get、借用の返却、統合は HTTP で行う。
+エージェントはタスクを開いたらそのまま接続を保ち、この上でハートビートを送り、借用を出し、統合し、通知を受ける。中身だけは `/objects` で並列に置いてから、ハッシュを `integrate` に渡す。接続はタスクごとでなくエージェントごとに 1 本でよく、通知はそのエージェントのすべての接続に届く。
 
-送るもの（JSON。`req` を付けると返事に同じ `req` が付く）：
+届く通知（`type` の代わりに `event` を持つ）：
 
-- `{ type: 'heartbeat', task }`：リースを延ばす
-- `{ type: 'borrow', task, req, targets, kind?, wait? }`：HTTP の `borrow` と同じ。`wait: true` なら、取れないときに待ちの列に入る
-- `{ type: 'cancel', task, wait }`：待っている借用を取り下げる
-
-届くもの：
-
-- `{ type: 'reply', req, status, body }`：送ったものへの返事（`status` は HTTP と同じ番号）
 - `granted`：待っていた借用が取れた（`borrows` に今持っている借用）
 - `refused`：待っている間に、借りようとした行が書き換えられた（`stale-base`）などで、取れなくなった
 - `changed`：`&` で読んだものが変わった
@@ -139,7 +140,7 @@ echo '{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"c
 
 ### 回収
 
-- ハートビートが `LEASE_MS` 途絶えたタスクは、借用をすべて取り消し、待っている統合を `expired` で断る
+- ハートビートが `LEASE_MS` 途絶えたタスクは（接続が切れただけでは取り消さない）、借用をすべて取り消し、待っている統合を `expired` で断る
 - 借用は `MAX_BORROW_MS` を過ぎると `stalled` で取り消す
 - どちらも、次に誰かがリポジトリに触れたときか、DO の alarm で行う
 

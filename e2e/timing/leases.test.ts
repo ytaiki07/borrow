@@ -3,7 +3,6 @@ import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { describe, expect, test } from 'vitest'
 
 import { Repo } from '../../test/client.ts'
-import { session } from '../../test/session.ts'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -20,7 +19,7 @@ async function afterAlarm(repo: Repo, ms: number) {
 async function keepAlive(repo: Repo, ms: number) {
   const until = Temporal.Now.instant().add({ milliseconds: ms })
   while (Temporal.Instant.compare(Temporal.Now.instant(), until) < 0) {
-    await repo.call('a1', 'POST', '/tasks/t1/heartbeat')
+    await repo.send('a1', 'heartbeat', { task: 't1' })
     await sleep(150)
   }
 }
@@ -28,17 +27,16 @@ async function keepAlive(repo: Repo, ms: number) {
 describe('leases', () => {
   test('when an agent stops sending heartbeats its borrows are revoked and another task can take them', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const events = await session(repo.path, 'a1')
+    const events = await repo.connection('a1')
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     await sleep(250)
-    await repo.call('a2', 'POST', '/tasks/t2/heartbeat')
+    await repo.send('a2', 'heartbeat', { task: 't2' })
     await sleep(250)
     expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
     expect(await events.next((e) => e.event === 'revoked')).toMatchObject({ task: 't1', why: 'expired' })
-    expect((await repo.call('a1', 'GET', '/tasks/t1')).status).toBe(404)
-    events.close()
+    expect((await repo.send('a1', 'task', { task: 't1' })).status).toBe(404)
   })
 
   test('the alarm reclaims expired tasks without any request arriving', async () => {
@@ -53,13 +51,12 @@ describe('leases', () => {
 
   test('a borrow held longer than the limit is revoked as stalled even with heartbeats', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const events = await session(repo.path, 'a1')
+    const events = await repo.connection('a1')
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     await keepAlive(repo, 1400)
     expect(await events.next((e) => e.event === 'revoked')).toMatchObject({ why: 'stalled' })
-    expect((await repo.call('a1', 'GET', '/tasks/t1')).body.borrows).toEqual([])
-    events.close()
+    expect((await repo.send('a1', 'task', { task: 't1' })).body.borrows).toEqual([])
   })
 })
 
@@ -68,13 +65,13 @@ describe('freezes and time', () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    await repo.call('admin', 'POST', '/pointers/main/freeze', {})
+    await repo.send('admin', 'freeze', { pointer: 'main' })
     await keepAlive(repo, 1400)
-    await repo.call('admin', 'DELETE', '/pointers/main/freeze')
+    await repo.send('admin', 'unfreeze', { pointer: 'main' })
     await keepAlive(repo, 300)
-    expect((await repo.call('a1', 'GET', '/tasks/t1')).body.borrows).toHaveLength(1)
+    expect((await repo.send('a1', 'task', { task: 't1' })).body.borrows).toHaveLength(1)
     await keepAlive(repo, 1200)
-    expect((await repo.call('a1', 'GET', '/tasks/t1')).body.borrows).toEqual([])
+    expect((await repo.send('a1', 'task', { task: 't1' })).body.borrows).toEqual([])
   })
 
   test('a freeze with an end time lifts itself and lets the waiting integration land', async () => {
@@ -82,10 +79,10 @@ describe('freezes and time', () => {
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const until = Temporal.Now.instant().add({ milliseconds: 300 }).toString()
-    await repo.call('admin', 'POST', '/pointers/main/freeze', { until })
+    await repo.send('admin', 'freeze', { pointer: 'main', until })
     expect((await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' })).body.reason).toBe('frozen')
     await sleep(200)
-    await repo.call('a1', 'POST', '/tasks/t1/heartbeat')
+    await repo.send('a1', 'heartbeat', { task: 't1' })
     await afterAlarm(repo, 150)
     expect(await stored(repo, `SELECT name, version FROM pointers`)).toEqual([{ name: 'main', version: 2 }])
     expect(await stored(repo, `SELECT * FROM freezes`)).toEqual([])
@@ -98,7 +95,7 @@ describe('waiting and leases', () => {
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    const s = await session(repo.path, 'a2')
+    const s = await repo.connection('a2')
     await s.request({ type: 'borrow', task: 't2', req: 'w1', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
     for (let i = 0; i < 4; i++) {
       await sleep(150)
@@ -106,6 +103,5 @@ describe('waiting and leases', () => {
     }
     await runDurableObjectAlarm(stub(repo))
     expect(await s.next((e) => e.event === 'granted')).toMatchObject({ task: 't2', req: 'w1' })
-    s.close()
   })
 })

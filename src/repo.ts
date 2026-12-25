@@ -198,29 +198,11 @@ export class Repo extends DurableObject<Env> {
   override async fetch(request: Request): Promise<Response> {
     const caller = JSON.parse(request.headers.get('x-borrow-caller') ?? 'null') as Caller | null
     if (!caller) return json(401, { reason: 'unauthenticated' })
-    const url = new URL(request.url)
-    const parts = url.pathname.split('/').filter(Boolean).slice(2).map(decodeURIComponent)
-    if (parts[0] === 'events' && request.headers.get('upgrade') === 'websocket') {
-      const pair = new WebSocketPair()
-      this.ctx.acceptWebSocket(pair[1], [caller.name])
-      pair[1].serializeAttachment(caller)
-      return new Response(null, { status: 101, webSocket: pair[0] })
-    }
-    const raw = request.method === 'GET' || request.method === 'DELETE' ? '' : await request.text()
-    const body = raw === '' ? {} : parseJson(raw)
-    if (body === null || typeof body !== 'object') return json(400, { reason: 'bad-json' })
-    try {
-      return await this.serial(async () => {
-        await this.sweep()
-        const result = await this.route(caller, request.method, parts, body as Record<string, unknown>, url)
-        await this.grant()
-        this.schedule()
-        return result
-      })
-    } catch (e) {
-      if (e instanceof Refusal) return json(e.status, { reason: e.reason, detail: e.detail })
-      throw e
-    }
+    if (request.headers.get('upgrade') !== 'websocket') return json(426, { reason: 'websocket-required' })
+    const pair = new WebSocketPair()
+    this.ctx.acceptWebSocket(pair[1], [caller.name])
+    pair[1].serializeAttachment(caller)
+    return new Response(null, { status: 101, webSocket: pair[0] })
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
@@ -232,7 +214,7 @@ export class Repo extends DurableObject<Env> {
     const msg = typeof message === 'string' ? parseJson(message) : null
     const req = msg && typeof msg === 'object' && typeof (msg as { req?: unknown }).req === 'string' ? (msg as { req: string }).req : null
     const reply = (status: number, body: unknown) => ws.send(JSON.stringify({ type: 'reply', req, status, body }))
-    if (msg === null || typeof msg !== 'object') return reply(400, { reason: 'bad-message' })
+    if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return reply(400, { reason: 'bad-message' })
     try {
       const [status, body] = await this.serial(async () => {
         await this.sweep()
@@ -245,21 +227,6 @@ export class Repo extends DurableObject<Env> {
     } catch (e) {
       if (!(e instanceof Refusal)) throw e
       reply(e.status, { reason: e.reason, detail: e.detail })
-    }
-  }
-
-  private async message(caller: Caller, msg: Record<string, unknown>): Promise<[number, unknown]> {
-    this.need(caller, 'agent')
-    const task = str(msg.task, 'task')
-    switch (msg.type) {
-      case 'heartbeat':
-        return [200, this.heartbeat(caller, task)]
-      case 'borrow':
-        return this.borrow(caller, task, msg)
-      case 'cancel':
-        return [200, this.cancelWait(caller, task, num(msg.wait, 'wait'))]
-      default:
-        throw new Refusal(400, 'bad-message')
     }
   }
 
@@ -276,79 +243,74 @@ export class Repo extends DurableObject<Env> {
     if (caller.role !== 'admin' && !roles.includes(caller.role)) throw new Refusal(403, 'forbidden')
   }
 
-  private async route(caller: Caller, method: string, p: string[], body: Record<string, unknown>, url: URL): Promise<Response> {
-    const key = `${method} ${p.map((s, i) => (i % 2 === 1 ? ':' : s)).join('/')}`
-    switch (key) {
-      case 'POST init':
+  private async message(caller: Caller, m: Record<string, unknown>): Promise<[number, unknown]> {
+    const ok = (body: unknown): [number, unknown] => [200, body]
+    switch (m.type) {
+      case 'init':
         this.need(caller)
-        return json(200, await this.init(str(body.pointer, 'pointer'), files(body.files)))
-      case 'GET pointers':
-        return json(200, this.listPointers(url.searchParams.get('tag')))
-      case 'POST pointers':
+        return ok(await this.init(str(m.pointer, 'pointer'), files(m.files)))
+      case 'pointers':
+        return ok(this.listPointers(m.tag === undefined ? null : str(m.tag, 'tag')))
+      case 'createPointer':
         this.need(caller)
-        return json(200, this.createPointer(str(body.name, 'name'), body.from))
-      case 'GET pointers/:':
-        return json(200, this.pointerInfo(p[1]!))
-      case 'POST pointers/:/move':
+        return ok(this.createPointer(str(m.name, 'name'), m.from))
+      case 'pointer':
+        return ok(this.pointerInfo(str(m.pointer, 'pointer')))
+      case 'move':
         this.need(caller)
-        return json(200, await this.move(p[1]!, num(body.expect, 'expect'), num(body.to, 'to'), body.approved === true))
-      case 'PUT pointers/:/tags/:':
+        return ok(await this.move(str(m.pointer, 'pointer'), num(m.expect, 'expect'), num(m.to, 'to'), m.approved === true))
+      case 'tag':
+      case 'untag':
         this.need(caller)
-        return json(200, this.tag(p[1]!, p[3]!, true))
-      case 'DELETE pointers/:/tags/:':
+        return ok(this.tag(str(m.pointer, 'pointer'), str(m.tag, 'tag'), m.type === 'tag'))
+      case 'freeze':
         this.need(caller)
-        return json(200, this.tag(p[1]!, p[3]!, false))
-      case 'POST pointers/:/freeze':
+        return ok(this.freeze(str(m.pointer, 'pointer'), m))
+      case 'unfreeze':
         this.need(caller)
-        return json(200, this.freeze(p[1]!, body))
-      case 'DELETE pointers/:/freeze':
+        return ok(await this.unfreeze(str(m.pointer, 'pointer')))
+      case 'condition':
         this.need(caller)
-        return json(200, await this.unfreeze(p[1]!))
-      case 'PUT conditions':
-        this.need(caller)
-        return json(200, this.condition(body))
-      case 'GET versions/:':
-        return json(200, this.version(Number(p[1])))
-      case 'GET trees/:':
-        return json(200, { hash: p[1], files: this.treeFiles(p[1]!) })
-      case 'POST tasks':
-        this.need(caller, 'agent')
-        return json(200, this.openTask(caller, str(body.task, 'task')))
-      case 'POST tasks/:/heartbeat':
-        this.need(caller, 'agent')
-        return json(200, this.heartbeat(caller, p[1]!))
-      case 'GET tasks/:':
-        this.need(caller, 'agent')
-        return json(200, this.taskInfo(caller, p[1]!))
-      case 'POST tasks/:/borrow': {
-        this.need(caller, 'agent')
-        const [status, result] = await this.borrow(caller, p[1]!, body)
-        return json(status, result)
+        return ok(this.condition(m))
+      case 'version':
+        return ok(this.version(num(m.version, 'version')))
+      case 'tree': {
+        const hash = str(m.hash, 'hash')
+        return ok({ hash, files: this.treeFiles(hash) })
       }
-      case 'DELETE tasks/:/waits/:':
-        this.need(caller, 'agent')
-        return json(200, this.cancelWait(caller, p[1]!, Number(p[3])))
-      case 'POST tasks/:/release':
-        this.need(caller, 'agent')
-        return json(200, this.release(caller, p[1]!, body))
-      case 'POST tasks/:/integrate': {
-        this.need(caller, 'agent')
-        const outcome = await this.integrate(caller, p[1]!, body)
-        return json(outcome.status === 'rejected' ? 409 : outcome.status === 'queued' ? 202 : 200, outcome)
-      }
-      case 'GET pending':
+      case 'log':
+        return ok(this.rows(`SELECT seq, at, kind, data FROM log WHERE seq > ? ORDER BY seq`, m.after === undefined ? 0 : num(m.after, 'after')))
+      case 'pending':
         this.need(caller, 'checker')
-        return json(200, this.listPending())
-      case 'POST pending/:/approve':
+        return ok(this.listPending())
+      case 'check':
+        this.need(caller, 'checker')
+        return ok(await this.postCheck(m))
+      case 'approve':
         this.need(caller)
-        return json(200, await this.approve(Number(p[1])))
-      case 'POST checks':
-        this.need(caller, 'checker')
-        return json(200, await this.postCheck(body))
-      case 'GET log':
-        return json(200, this.rows(`SELECT seq, at, kind, data FROM log WHERE seq > ? ORDER BY seq`, Number(url.searchParams.get('after') ?? 0)))
+        return ok(await this.approve(num(m.pending, 'pending')))
+    }
+    this.need(caller, 'agent')
+    const task = str(m.task, 'task')
+    switch (m.type) {
+      case 'open':
+        return ok(this.openTask(caller, task))
+      case 'task':
+        return ok(this.taskInfo(caller, task))
+      case 'heartbeat':
+        return ok(this.heartbeat(caller, task))
+      case 'borrow':
+        return this.borrow(caller, task, m)
+      case 'cancel':
+        return ok(this.cancelWait(caller, task, num(m.wait, 'wait')))
+      case 'release':
+        return ok(this.release(caller, task, m))
+      case 'integrate': {
+        const outcome = await this.integrate(caller, task, m)
+        return [outcome.status === 'rejected' ? 409 : outcome.status === 'queued' ? 202 : 200, outcome]
+      }
       default:
-        throw new Refusal(404, 'no-such-route')
+        throw new Refusal(400, 'bad-message')
     }
   }
 

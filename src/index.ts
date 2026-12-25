@@ -35,7 +35,8 @@ export default {
       }
       return json(405, { reason: 'method-not-allowed' })
     }
-    if (head === 'repos' && name && /^[A-Za-z0-9._-]+$/.test(name)) {
+    if (head === 'repos' && name && rest.length === 0 && /^[A-Za-z0-9._-]+$/.test(name)) {
+      if (request.headers.get('upgrade') !== 'websocket') return json(426, { reason: 'websocket-required' })
       const stub = env.REPO.get(env.REPO.idFromName(name))
       const headers = new Headers(request.headers)
       headers.set('x-borrow-caller', JSON.stringify(caller))

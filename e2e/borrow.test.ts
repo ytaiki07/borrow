@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'vitest'
 
 import { lines, Repo } from '../test/client.ts'
-import { session } from '../test/session.ts'
 
 describe('borrowing lines and integrating', () => {
   test('a task borrows lines, changes them and the pointer moves to a new version with the change', async () => {
@@ -13,8 +12,8 @@ describe('borrowing lines and integrating', () => {
     expect(r.status).toBe(200)
     expect(r.body).toEqual({ status: 'integrated', versions: { main: base + 1 } })
     expect(await repo.file('a.txt')).toBe('line 1\ntwo\nthree\nline 4\nline 5\n')
-    expect((await repo.call('a1', 'GET', '/tasks/t1')).body.borrows).toEqual([])
-    const v = (await repo.call('admin', 'GET', `/versions/${base + 1}`)).body
+    expect((await repo.send('a1', 'task', { task: 't1' })).body.borrows).toEqual([])
+    const v = (await repo.send('admin', 'version', { version: Number(base + 1) })).body
     expect([v.parent, v.task, v.agent]).toEqual([base, 't1', 'agent-1'])
   })
 
@@ -39,7 +38,7 @@ describe('borrowing lines and integrating', () => {
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L2-1' }])
     await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L4-5' }])
     await repo.integrate('a1', 't1', base, { 'a.txt': lines(6).replace('line 1\n', 'line 1\nnew a\nnew b\n') })
-    const held = (await repo.call('a2', 'GET', '/tasks/t2')).body.borrows
+    const held = (await repo.send('a2', 'task', { task: 't2' })).body.borrows
     expect(held).toEqual([{ pointer: 'main', kind: 'mut', region: 'a.txt#L6-7', base, stale: false }])
     expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L4-5' }])).status).toBe(200)
   })
@@ -69,7 +68,7 @@ describe('borrowing lines and integrating', () => {
     ])
     const r = await repo.integrate('a1', 't1', base, { 'old.txt': null, 'new.txt': 'n\n', 'src/b.txt': 'b\n' })
     expect(r.body.status).toBe('integrated')
-    expect(Object.keys((await repo.call('admin', 'GET', `/versions/${r.body.versions.main}`)).body.files).sort()).toEqual([
+    expect(Object.keys((await repo.send('admin', 'version', { version: r.body.versions.main })).body.files).sort()).toEqual([
       'new.txt',
       'src/a.txt',
       'src/b.txt',
@@ -92,7 +91,7 @@ describe('shared borrows and notices', () => {
   test('a task that read a file hears when another task changes it, and can integrate after reading again', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     const base = await repo.version()
-    const a1 = await session(repo.path, 'a1')
+    const a1 = await repo.connection('a1')
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'b.txt' }], 'shared')
@@ -100,11 +99,10 @@ describe('shared borrows and notices', () => {
     await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
     await repo.integrate('a2', 't2', base, { 'b.txt': 'B\n' })
     expect(await a1.next((e) => e.event === 'changed')).toEqual({ event: 'changed', task: 't1', pointer: 'main', region: 'b.txt' })
-    await repo.call('a1', 'POST', '/tasks/t1/release', { pointer: 'main' })
+    await repo.send('a1', 'release', { task: 't1', pointer: 'main' })
     const now = await repo.version()
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'b.txt', base: now }], 'shared')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt', base: now }])
     expect((await repo.integrate('a1', 't1', now, { 'a.txt': 'A\n' })).body.status).toBe('integrated')
-    a1.close()
   })
 })

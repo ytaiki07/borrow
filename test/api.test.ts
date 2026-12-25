@@ -1,27 +1,37 @@
 import { describe, expect, test } from 'vitest'
 
-import { call, hashOf, lines, put, Repo } from './client.ts'
-import { session } from './session.ts'
+import { hashOf, lines, objects, put, Repo } from './client.ts'
+import { connect } from './session.ts'
 
 describe('authentication and roles', () => {
+  test('a repository is reached only by a WebSocket connection, and only at its own path', async () => {
+    const res = await objects('GET', 'x')
+    expect(res.status).toBe(400)
+    const { exports } = await import('cloudflare:workers')
+    const plain = await exports.default.fetch(new Request('https://borrow.test/repos/x', { headers: { authorization: 'Bearer a1' } }))
+    expect([plain.status, await plain.json()]).toEqual([426, { reason: 'websocket-required' }])
+    expect((await connect('/repos/x/pointers', 'a1')).status).toBe(404)
+  })
+
   test('a request without a known token is refused', async () => {
-    expect((await call(null, 'GET', '/repos/x/pointers')).status).toBe(401)
-    expect((await call('nobody' as never, 'GET', '/repos/x/pointers')).status).toBe(401)
+    expect((await connect('/repos/x', null)).status).toBe(401)
+    expect((await connect('/repos/x', 'nobody' as never)).status).toBe(401)
+    expect((await objects('GET', await hashOf('x'), undefined, null)).status).toBe(401)
   })
 
   test('an agent cannot initialize a repository, move pointers, tag or freeze', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    expect((await call('a1', 'POST', `/repos/r-other/init`, { pointer: 'main', files: {} })).status).toBe(403)
-    expect((await repo.call('a1', 'POST', '/pointers/main/move', { expect: 1, to: 1 })).status).toBe(403)
-    expect((await repo.call('a1', 'PUT', '/pointers/main/tags/x')).status).toBe(403)
-    expect((await repo.call('a1', 'POST', '/pointers/main/freeze', {})).status).toBe(403)
-    expect((await repo.call('ci', 'POST', '/tasks', { task: 't' })).status).toBe(403)
+    expect((await new Repo().send('a1', 'init', { pointer: 'main', files: {} })).status).toBe(403)
+    expect((await repo.send('a1', 'move', { pointer: 'main', expect: 1, to: 1 })).status).toBe(403)
+    expect((await repo.send('a1', 'tag', { pointer: 'main', tag: 'x' })).status).toBe(403)
+    expect((await repo.send('a1', 'freeze', { pointer: 'main' })).status).toBe(403)
+    expect((await repo.send('ci', 'open', { task: 't' })).status).toBe(403)
   })
 
   test('an agent cannot act on the task of another agent', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.task('a1', 't1')
-    expect((await repo.call('a2', 'POST', '/tasks', { task: 't1' })).body.reason).toBe('task-owned-by-another-agent')
+    expect((await repo.send('a2', 'open', { task: 't1' })).body.reason).toBe('task-owned-by-another-agent')
     expect((await repo.borrow('a2', 't1', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(403)
   })
 })
@@ -29,17 +39,17 @@ describe('authentication and roles', () => {
 describe('objects and initialization', () => {
   test('an object whose bytes do not match its name is refused', async () => {
     const hash = await hashOf('x')
-    expect((await call('a1', 'PUT', `/objects/${hash}`, 'y')).body.reason).toBe('hash-mismatch')
-    expect((await call('a1', 'PUT', '/objects/abc', 'y')).body.reason).toBe('bad-hash')
+    expect(await (await objects('PUT', hash, 'y')).json()).toEqual({ reason: 'hash-mismatch' })
+    expect(await (await objects('PUT', 'abc', 'y')).json()).toEqual({ reason: 'bad-hash' })
   })
 
   test('a repository is initialized only once and only from stored objects', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    expect((await repo.call('admin', 'POST', '/init', { pointer: 'main', files: {} })).body.reason).toBe('already-initialized')
+    expect((await repo.send('admin', 'init', { pointer: 'main', files: {} })).body.reason).toBe('already-initialized')
     const fresh = new Repo()
     const missing = await hashOf('never stored')
-    expect((await fresh.call('admin', 'POST', '/init', { pointer: 'main', files: { a: missing } })).body.reason).toBe('missing-object')
-    expect((await fresh.call('admin', 'POST', '/init', { pointer: 'main', files: { '../a': missing } })).body.reason).toBe('bad-path')
+    expect((await fresh.send('admin', 'init', { pointer: 'main', files: { a: missing } })).body.reason).toBe('missing-object')
+    expect((await fresh.send('admin', 'init', { pointer: 'main', files: { '../a': missing } })).body.reason).toBe('bad-path')
   })
 })
 
@@ -67,7 +77,7 @@ describe('borrowing', () => {
       { pointer: 'main', region: 'b.txt' },
     ])
     expect(r.body.reason).toBe('busy')
-    expect((await repo.call('a2', 'GET', '/tasks/t2')).body.borrows).toEqual([])
+    expect((await repo.send('a2', 'task', { task: 't2' })).body.borrows).toEqual([])
   })
 
   test('a parent directory overlaps a file inside it', async () => {
@@ -80,7 +90,7 @@ describe('borrowing', () => {
 
   test('the same pointer and lines on two different pointers do not conflict, but one request cannot overlap itself', async () => {
     const repo = await Repo.create({ 'a.txt': lines(4) })
-    await repo.call('admin', 'POST', '/pointers', { name: 'release', from: 'main' })
+    await repo.send('admin', 'createPointer', { name: 'release', from: 'main' })
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
@@ -167,21 +177,21 @@ describe('integrating', () => {
 
   test('a failed required check rejects the integration', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await repo.call('admin', 'PUT', '/conditions', { pointer: 'main', check: 'ci' })
+    await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
     const base = await repo.version()
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const q = await repo.integrate('a1', 't1', base, { 'a.txt': 'b\n' })
     expect(q.body.reason).toBe('checks')
-    await repo.call('ci', 'POST', '/checks', { tree: q.body.trees.main, name: 'ci', passed: false })
-    expect((await repo.call('a1', 'GET', '/tasks/t1')).body.pending).toEqual([])
+    await repo.send('ci', 'check', { tree: q.body.trees.main, name: 'ci', passed: false })
+    expect((await repo.send('a1', 'task', { task: 't1' })).body.pending).toEqual([])
     expect(await repo.file('a.txt')).toBe('a\n')
   })
 
   test('malformed integrations are refused before anything is checked', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.task('a1', 't1')
-    const send = (body: unknown) => repo.call('a1', 'POST', '/tasks/t1/integrate', body)
+    const send = (body: unknown) => repo.send('a1', 'integrate', { task: 't1', ...(body as object) })
     expect((await send({ pointer: 'main', base: 1, changes: {} })).body.reason).toBe('bad-op')
     expect((await send({ op: 'x', pointer: 'main', base: 1, changes: { 'a.txt#L1': null } })).body.reason).toBe('bad-path')
     expect((await send({ op: 'x', pointer: 'main', base: 1, changes: { 'a.txt': 'zz' } })).body.reason).toBe('bad-hash')
@@ -194,32 +204,32 @@ describe('integrating', () => {
 describe('pointers, tags and freezes', () => {
   test('moving a pointer requires the version it is expected to be at', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const r = await repo.call('admin', 'POST', '/pointers/main/move', { expect: 99, to: 1 })
+    const r = await repo.send('admin', 'move', { pointer: 'main', expect: 99, to: 1 })
     expect(r.body).toEqual({ reason: 'moved', detail: { version: 1 } })
   })
 
   test('a moved-to version must pass the checks the pointer requires', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await repo.call('admin', 'POST', '/pointers', { name: 'release', from: 'main' })
-    await repo.call('admin', 'PUT', '/pointers/release/tags/protected')
-    await repo.call('admin', 'PUT', '/conditions', { tag: 'protected', check: 'qa' })
+    await repo.send('admin', 'createPointer', { name: 'release', from: 'main' })
+    await repo.send('admin', 'tag', { pointer: 'release', tag: 'protected' })
+    await repo.send('admin', 'condition', { tag: 'protected', check: 'qa' })
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const v = (await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' })).body.versions.main
-    const r = await repo.call('admin', 'POST', '/pointers/release/move', { expect: 1, to: v })
+    const r = await repo.send('admin', 'move', { pointer: 'release', expect: 1, to: v })
     expect(r.body).toEqual({ reason: 'checks-required', detail: { missing: ['qa'], failed: [] } })
   })
 
   test('tags in the sys: namespace cannot be set by hand, and pointer names are restricted', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    expect((await repo.call('admin', 'PUT', '/pointers/main/tags/sys:freeze')).body.reason).toBe('reserved-tag')
-    expect((await repo.call('admin', 'POST', '/pointers', { name: 'a b', from: 'main' })).body.reason).toBe('bad-pointer-name')
-    expect((await repo.call('admin', 'POST', '/pointers', { name: 'main', from: 'main' })).body.reason).toBe('pointer-exists')
+    expect((await repo.send('admin', 'tag', { pointer: 'main', tag: 'sys:freeze' })).body.reason).toBe('reserved-tag')
+    expect((await repo.send('admin', 'createPointer', { name: 'a b', from: 'main' })).body.reason).toBe('bad-pointer-name')
+    expect((await repo.send('admin', 'createPointer', { name: 'main', from: 'main' })).body.reason).toBe('pointer-exists')
   })
 
   test('a freeze that rejects borrows refuses &mut inside its paths only', async () => {
     const repo = await Repo.create({ 'db/m.sql': 'm\n', 'a.txt': 'a\n' })
-    await repo.call('admin', 'POST', '/pointers/main/freeze', { paths: ['db'], borrow: 'reject' })
+    await repo.send('admin', 'freeze', { pointer: 'main', paths: ['db'], borrow: 'reject' })
     await repo.task('a1', 't1')
     expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'db/m.sql' }])).body.reason).toBe('frozen')
     expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
@@ -228,12 +238,12 @@ describe('pointers, tags and freezes', () => {
 
   test('a frozen pointer cannot be frozen twice, moved without approval, or frozen on lines', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    expect((await repo.call('admin', 'POST', '/pointers/main/freeze', { paths: ['a.txt#L1-1'] })).body.reason).toBe('bad-region')
-    await repo.call('admin', 'POST', '/pointers/main/freeze', {})
-    expect((await repo.call('admin', 'POST', '/pointers/main/freeze', {})).body.reason).toBe('already-frozen')
-    expect((await repo.call('admin', 'POST', '/pointers/main/move', { expect: 1, to: 1 })).body.reason).toBe('frozen')
-    await repo.call('admin', 'DELETE', '/pointers/main/freeze')
-    expect((await repo.call('admin', 'DELETE', '/pointers/main/freeze')).body.reason).toBe('not-frozen')
+    expect((await repo.send('admin', 'freeze', { pointer: 'main', paths: ['a.txt#L1-1'] })).body.reason).toBe('bad-region')
+    await repo.send('admin', 'freeze', { pointer: 'main' })
+    expect((await repo.send('admin', 'freeze', { pointer: 'main' })).body.reason).toBe('already-frozen')
+    expect((await repo.send('admin', 'move', { pointer: 'main', expect: 1, to: 1 })).body.reason).toBe('frozen')
+    await repo.send('admin', 'unfreeze', { pointer: 'main' })
+    expect((await repo.send('admin', 'unfreeze', { pointer: 'main' })).body.reason).toBe('not-frozen')
   })
 })
 
@@ -243,7 +253,7 @@ describe('waiting for borrows', () => {
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    await repo.call('a2', 'POST', '/tasks/t2/borrow', { targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
+    await repo.send('a2', 'borrow', { task: 't2', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
     expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])).body.reason).toBe('waiting')
   })
 
@@ -253,9 +263,9 @@ describe('waiting for borrows', () => {
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
-    const w1 = await repo.call('a1', 'POST', '/tasks/t1/borrow', { targets: [{ pointer: 'main', region: 'b.txt' }], wait: true })
+    const w1 = await repo.send('a1', 'borrow', { task: 't1', targets: [{ pointer: 'main', region: 'b.txt' }], wait: true })
     expect(w1.status).toBe(202)
-    const w2 = await repo.call('a2', 'POST', '/tasks/t2/borrow', { targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
+    const w2 = await repo.send('a2', 'borrow', { task: 't2', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
     expect(w2.status).toBe(409)
     expect(w2.body.reason).toBe('deadlock')
   })
@@ -263,26 +273,24 @@ describe('waiting for borrows', () => {
   test('a & never waits, and only an existing wait of the task can be cancelled', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.task('a1', 't1')
-    const r = await repo.call('a1', 'POST', '/tasks/t1/borrow', { kind: 'shared', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
+    const r = await repo.send('a1', 'borrow', { task: 't1', kind: 'shared', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
     expect(r.body.reason).toBe('shared-never-waits')
-    expect((await repo.call('a1', 'DELETE', '/tasks/t1/waits/99')).body.reason).toBe('no-such-wait')
+    expect((await repo.send('a1', 'cancel', { task: 't1', wait: 99 })).body.reason).toBe('no-such-wait')
   })
 
   test('a message on the connection that is not JSON, of an unknown type or for no task is refused', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.task('a1', 't1')
-    const s = await session(repo.path, 'a1')
+    const s = await repo.connection('a1')
     expect(await s.request('not json')).toMatchObject({ status: 400, body: { reason: 'bad-message' } })
     expect(await s.request({ req: 'r1', type: 'dance', task: 't1' })).toMatchObject({ req: 'r1', status: 400, body: { reason: 'bad-message' } })
     expect(await s.request({ req: 'r2', type: 'heartbeat' })).toMatchObject({ status: 400, body: { reason: 'bad-task' } })
     expect(await s.request({ req: 'r3', type: 'heartbeat', task: 'nope' })).toMatchObject({ status: 404, body: { reason: 'no-such-task' } })
-    s.close()
   })
 
   test('a checker cannot use the connection to borrow', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const s = await session(repo.path, 'ci')
+    const s = await repo.connection('ci')
     expect(await s.request({ req: 'r1', type: 'heartbeat', task: 't1' })).toMatchObject({ status: 403 })
-    s.close()
   })
 })

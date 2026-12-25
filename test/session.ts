@@ -2,11 +2,21 @@ import { exports } from 'cloudflare:workers'
 
 import type { Token } from './client.ts'
 
+export interface Reply<T = any> {
+  status: number
+  body: T
+}
+
+export async function connect(repoPath: string, token: Token | null): Promise<Response> {
+  const headers: Record<string, string> = { upgrade: 'websocket' }
+  if (token) headers.authorization = `Bearer ${token}`
+  return exports.default.fetch(new Request(`https://borrow.test${repoPath}`, { headers }))
+}
+
 export async function session(repoPath: string, token: Token) {
-  const res = await exports.default.fetch(
-    new Request(`https://borrow.test${repoPath}/events`, { headers: { upgrade: 'websocket', authorization: `Bearer ${token}` } }),
-  )
-  const ws = res.webSocket!
+  const res = await connect(repoPath, token)
+  if (!res.webSocket) throw new Error(`connect failed: ${res.status}`)
+  const ws = res.webSocket
   ws.accept()
   const events: any[] = []
   const replies: any[] = []
@@ -24,16 +34,24 @@ export async function session(repoPath: string, token: Token) {
       await new Promise<void>((r) => waiters.push(r))
     }
   }
-  let unnamed = 0
+  const take = (match: (r: any) => boolean) => {
+    const i = replies.findIndex(match)
+    return i < 0 ? undefined : replies.splice(i, 1)[0]
+  }
   return {
     events,
     next: (match: (e: any) => boolean) => until(() => events.find(match)),
     async request(msg: unknown) {
       const req = typeof msg === 'object' && msg !== null && 'req' in msg ? (msg as { req: string }).req : null
-      const seen = req === null ? unnamed++ : -1
       ws.send(typeof msg === 'string' ? msg : JSON.stringify(msg))
-      return until(() => (req === null ? replies.filter((r) => r.req === null)[seen] : replies.find((r) => r.req === req)))
+      return until(() => take((r) => r.req === req))
+    },
+    async send<T = any>(type: string, fields: Record<string, unknown> = {}): Promise<Reply<T>> {
+      const r = await this.request({ req: crypto.randomUUID(), ...fields, type })
+      return { status: r.status, body: r.body }
     },
     close: () => ws.close(),
   }
 }
+
+export type Session = Awaited<ReturnType<typeof session>>
