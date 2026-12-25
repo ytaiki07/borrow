@@ -1,4 +1,4 @@
-import { exports } from 'cloudflare:workers'
+import { target } from '#target'
 import { describe, expect, test } from 'vitest'
 
 import { hashOf, lines, objects, Repo } from './client.ts'
@@ -8,10 +8,23 @@ describe('authentication and roles', () => {
   test('a repository is reached only by a WebSocket connection, and only at its own path', async () => {
     expect((await objects('/repos/x', 'GET', 'x')).status).toBe(400)
     expect((await objects('/repos/a%20b', 'GET', await hashOf('x'))).status).toBe(404)
-    expect((await exports.default.fetch(new Request(`https://borrow.test/objects/${await hashOf('x')}`, { headers: { authorization: 'Bearer a1' } }))).status).toBe(404)
-    const plain = await exports.default.fetch(new Request('https://borrow.test/repos/x', { headers: { authorization: 'Bearer a1' } }))
+    expect((await target.request(`/objects/${await hashOf('x')}`, { headers: { authorization: 'Bearer a1' } })).status).toBe(404)
+    const plain = await target.request('/repos/x', { headers: { authorization: 'Bearer a1' } })
     expect([plain.status, await plain.json()]).toEqual([426, { reason: 'websocket-required' }])
     expect((await connect('/repos/x/pointers', 'a1')).status).toBe(404)
+  })
+
+  test('a repository name that could escape its directory is not a route', async () => {
+    for (const name of ['..', '.', '.hidden', 'a%2Fb', 'x'.repeat(129)]) expect((await connect(`/repos/${name}`, 'a1')).status).toBe(404)
+    const longest = await connect(`/repos/${'x'.repeat(128)}`, 'a1')
+    expect(longest.status).toBe(101)
+    longest.socket!.close()
+  })
+
+  test('the health check answers without a token, and nothing else does', async () => {
+    const res = await target.request('/healthz')
+    expect([res.status, await res.json()]).toEqual([200, { ok: true }])
+    expect((await target.request('/repos/x/objects/' + (await hashOf('x')))).status).toBe(401)
   })
 
   test('a request without a known token is refused', async () => {

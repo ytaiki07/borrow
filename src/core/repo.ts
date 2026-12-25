@@ -1,6 +1,5 @@
-import { DurableObject } from 'cloudflare:workers'
-
-import { asText, isHash, Store, treeHash, type Env, type Files } from './blobs.ts'
+import type { Caller, Host, Peer, Role } from './host.ts'
+import { asText, isHash, isRepoName, Store, treeHash, type Files } from './objects.ts'
 import {
   covers,
   lineCount,
@@ -13,14 +12,9 @@ import {
   regionPath,
   splice,
   touchesInside,
-} from './generated/core.js'
+} from '../generated/core.js'
 
-export type Role = 'agent' | 'checker' | 'admin'
-
-export interface Caller {
-  role: Role
-  name: string
-}
+export type { Caller, Role } from './host.ts'
 
 type Kind = 'mut' | 'shared'
 
@@ -114,9 +108,6 @@ interface Plan {
 }
 
 const SYS_FREEZE = 'sys:freeze'
-const DEFAULT_LEASE_MS = 30_000
-const DEFAULT_MAX_BORROW_MS = 3_600_000
-const DEFAULT_GC_GRACE_MS = 86_400_000
 
 class Refusal extends Error {
   constructor(
@@ -129,9 +120,6 @@ class Refusal extends Error {
 }
 
 const now = () => Temporal.Now.instant().epochMilliseconds
-
-const json = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS trees (hash TEXT PRIMARY KEY, files TEXT NOT NULL)`,
@@ -153,28 +141,47 @@ const SCHEMA = [
 const regionOf = (b: Pick<Borrow, 'path' | 'start' | 'end'>) =>
   b.start === null || b.end === null ? b.path : lineRegion(b.path, b.start, b.end)!
 
-export class Repo extends DurableObject<Env> {
-  private readonly sql: SqlStorage
+export type Admission = { ok: true } | { ok: false; status: number; reason: string }
+
+export class Repo {
   private chain: Promise<unknown> = Promise.resolve()
 
-  constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, env)
-    this.sql = ctx.storage.sql
+  constructor(private readonly host: Host) {
     for (const statement of SCHEMA) this.sql.exec(statement)
   }
 
+  private get sql() {
+    return this.host.sql
+  }
+
   private get leaseMs() {
-    return Number(this.env.LEASE_MS ?? DEFAULT_LEASE_MS)
+    return this.host.settings.leaseMs
   }
 
   private get maxBorrowMs() {
-    return Number(this.env.MAX_BORROW_MS ?? DEFAULT_MAX_BORROW_MS)
+    return this.host.settings.maxBorrowMs
+  }
+
+  get name(): string | undefined {
+    return this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'name'`)?.value
   }
 
   private get store(): Store {
-    const name = this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'name'`)?.value
+    const name = this.name
     if (!name) throw new Error('the repository does not know its name')
-    return new Store(this.env.OBJECTS, name)
+    return new Store(this.host.bucket, name)
+  }
+
+  admit(name: string): Admission {
+    if (!isRepoName(name)) return { ok: false, status: 400, reason: 'bad-repository-name' }
+    const known = this.name
+    if (known && known !== name) return { ok: false, status: 409, reason: 'repository-name-mismatch' }
+    if (!known) this.sql.exec(`INSERT INTO meta (key, value) VALUES ('name', ?)`, name)
+    return { ok: true }
+  }
+
+  idle(): Promise<void> {
+    return this.chain.then(() => undefined)
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -196,42 +203,27 @@ export class Repo extends DurableObject<Env> {
   }
 
   private notify(agent: string, message: unknown) {
-    for (const ws of this.ctx.getWebSockets(agent)) {
+    for (const peer of this.host.peers(agent)) {
       try {
-        ws.send(JSON.stringify(message))
+        peer.send(JSON.stringify(message))
       } catch {}
     }
   }
 
-  override async fetch(request: Request): Promise<Response> {
-    const caller = JSON.parse(request.headers.get('x-borrow-caller') ?? 'null') as Caller | null
-    if (!caller) return json(401, { reason: 'unauthenticated' })
-    if (request.headers.get('upgrade') !== 'websocket') return json(426, { reason: 'websocket-required' })
-    const name = request.headers.get('x-borrow-repo')
-    if (!name) return json(400, { reason: 'no-repository-name' })
-    const known = this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'name'`)?.value
-    if (known && known !== name) return json(409, { reason: 'repository-name-mismatch' })
-    if (!known) this.sql.exec(`INSERT INTO meta (key, value) VALUES ('name', ?)`, name)
-    const pair = new WebSocketPair()
-    this.ctx.acceptWebSocket(pair[1], [caller.name])
-    pair[1].serializeAttachment(caller)
-    return new Response(null, { status: 101, webSocket: pair[0] })
-  }
-
-  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+  async receive(peer: Peer, message: string | ArrayBuffer | Uint8Array) {
     if (message === 'ping') {
-      ws.send('pong')
+      peer.send('pong')
       return
     }
-    const caller = ws.deserializeAttachment() as Caller
+    const caller = peer.caller
     const msg = typeof message === 'string' ? parseJson(message) : null
     const req = msg && typeof msg === 'object' && typeof (msg as { req?: unknown }).req === 'string' ? (msg as { req: string }).req : null
-    const reply = (status: number, body: unknown) => ws.send(JSON.stringify({ type: 'reply', req, status, body }))
+    const reply = (status: number, body: unknown) => peer.send(JSON.stringify({ type: 'reply', req, status, body }))
     if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) return reply(400, { reason: 'bad-message' })
     try {
       const [status, body] = await this.serial(async () => {
         await this.sweep()
-        const result = await this.message(caller, msg as Record<string, unknown>, ws)
+        const result = await this.message(caller, msg as Record<string, unknown>, peer)
         await this.grant()
         this.schedule()
         return result
@@ -243,7 +235,7 @@ export class Repo extends DurableObject<Env> {
     }
   }
 
-  override async alarm() {
+  async alarm() {
     await this.serial(async () => {
       await this.sweep()
       await this.drain()
@@ -256,7 +248,7 @@ export class Repo extends DurableObject<Env> {
     if (caller.role !== 'admin' && !roles.includes(caller.role)) throw new Refusal(403, 'forbidden')
   }
 
-  private async message(caller: Caller, m: Record<string, unknown>, from: WebSocket): Promise<[number, unknown]> {
+  private async message(caller: Caller, m: Record<string, unknown>, from: Peer): Promise<[number, unknown]> {
     const ok = (body: unknown): [number, unknown] => [200, body]
     switch (m.type) {
       case 'init':
@@ -304,7 +296,7 @@ export class Repo extends DurableObject<Env> {
         return ok(await this.approve(num(m.pending, 'pending')))
       case 'gc':
         this.need(caller)
-        return ok(await this.gc(m.graceMs === undefined ? Number(this.env.GC_GRACE_MS ?? DEFAULT_GC_GRACE_MS) : num(m.graceMs, 'graceMs')))
+        return ok(await this.gc(m.graceMs === undefined ? this.host.settings.gcGraceMs : num(m.graceMs, 'graceMs')))
       case 'destroy':
         this.need(caller)
         if (m.confirm !== 'destroy') throw new Refusal(400, 'confirm-required')
@@ -344,7 +336,7 @@ export class Repo extends DurableObject<Env> {
       for (const part of JSON.parse(p.parts) as Part[]) for (const h of Object.values(part.changes)) if (h !== null) referenced.add(h)
     }
     let trees = 0
-    this.ctx.storage.transactionSync(() => {
+    this.host.transaction(() => {
       for (const { hash } of this.rows<{ hash: string }>(`SELECT hash FROM trees`)) {
         if (keep.has(hash)) continue
         this.sql.exec(`DELETE FROM trees WHERE hash = ?`, hash)
@@ -369,19 +361,19 @@ export class Repo extends DurableObject<Env> {
     return { deleted: doomed.length, kept, freedBytes: freed, trees }
   }
 
-  private async destroy(from: WebSocket) {
+  private async destroy(from: Peer) {
     const store = this.store
-    await this.ctx.storage.deleteAlarm()
-    await this.ctx.storage.deleteAll()
+    this.host.setAlarm(null)
+    await this.host.wipe()
     for (const statement of SCHEMA) this.sql.exec(statement)
     this.sql.exec(`INSERT INTO meta (key, value) VALUES ('name', ?)`, store.repo)
     const all: string[] = []
     for await (const o of store.list()) all.push(o.hash)
     await store.delete(all)
-    for (const ws of this.ctx.getWebSockets()) {
+    for (const peer of this.host.peers()) {
       try {
-        ws.send(JSON.stringify({ event: 'destroyed' }))
-        if (ws !== from) ws.close(1000, 'destroyed')
+        peer.send(JSON.stringify({ event: 'destroyed' }))
+        if (peer !== from) peer.close(1000, 'destroyed')
       } catch {}
     }
     return { destroyed: true, objects: all.length }
@@ -423,7 +415,7 @@ export class Repo extends DurableObject<Env> {
     if (this.row(`SELECT 1 FROM versions LIMIT 1`)) throw new Refusal(409, 'already-initialized')
     await this.requireObjects(Object.values(files))
     const tree = await this.storeTree(files)
-    this.ctx.storage.transactionSync(() => {
+    this.host.transaction(() => {
       this.sql.exec(`INSERT INTO versions (parent, tree, at) VALUES (NULL, ?, ?)`, tree, now())
       const id = this.row<{ id: number }>(`SELECT last_insert_rowid() AS id`)!.id
       this.sql.exec(`INSERT INTO pointers (name, version) VALUES (?, ?)`, pointer, id)
@@ -483,7 +475,7 @@ export class Repo extends DurableObject<Env> {
     const borrow = body.borrow ?? 'allow'
     if (borrow !== 'allow' && borrow !== 'reject') throw new Refusal(400, 'bad-borrow-policy')
     const until = body.until === undefined ? null : Temporal.Instant.from(str(body.until, 'until')).epochMilliseconds
-    this.ctx.storage.transactionSync(() => {
+    this.host.transaction(() => {
       this.sql.exec(
         `INSERT INTO freezes (pointer, paths, borrow, until, since) VALUES (?, ?, ?, ?, ?)`,
         pointer,
@@ -509,7 +501,7 @@ export class Repo extends DurableObject<Env> {
 
   private thaw(f: Freeze) {
     const t = now()
-    this.ctx.storage.transactionSync(() => {
+    this.host.transaction(() => {
       this.sql.exec(
         `UPDATE borrows SET frozen_ms = frozen_ms + (? - MAX(since, ?)) WHERE pointer = ?`,
         t,
@@ -770,7 +762,7 @@ export class Repo extends DurableObject<Env> {
   }
 
   private insertRows(rows: Row[]) {
-    this.ctx.storage.transactionSync(() => {
+    this.host.transaction(() => {
       for (const r of rows) {
         this.sql.exec(
           `INSERT INTO borrows (task, agent, pointer, kind, path, start, "end", base, bstart, bend, blob, since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -908,7 +900,7 @@ export class Repo extends DurableObject<Env> {
     }
     const remaps = await Promise.all(plans.map((pl) => this.remapPlan(pl.pointer, pl.changed, task)))
     const versions: Record<string, number> = {}
-    this.ctx.storage.transactionSync(() => {
+    this.host.transaction(() => {
       plans.forEach((pl, i) => {
         this.sql.exec(`INSERT INTO versions (parent, tree, task, agent, at) VALUES (?, ?, ?, ?, ?)`, pl.from, pl.tree, task, agent, now())
         const id = this.row<{ id: number }>(`SELECT last_insert_rowid() AS id`)!.id
@@ -1035,7 +1027,7 @@ export class Repo extends DurableObject<Env> {
     for (const path of new Set([...Object.keys(before), ...Object.keys(target.files)]))
       if (before[path] !== target.files[path]) changed.set(path, { before: before[path], after: target.files[path] })
     const remap = await this.remapPlan(pointer, changed, null)
-    this.ctx.storage.transactionSync(() => {
+    this.host.transaction(() => {
       this.sql.exec(`UPDATE pointers SET version = ? WHERE name = ?`, to, pointer)
       this.log('move', { pointer, from, version: to })
       this.applyRemap(remap)
@@ -1113,7 +1105,7 @@ export class Repo extends DurableObject<Env> {
     }
     const dead = this.rows<{ task: string }>(`SELECT task FROM tasks WHERE lease_until < ?`, t)
     const frozenPointers = new Set(this.rows<{ pointer: string }>(`SELECT pointer FROM freezes`).map((r) => r.pointer))
-    this.ctx.storage.transactionSync(() => {
+    this.host.transaction(() => {
       for (const { task } of dead) {
         for (const b of this.rows<Borrow>(`SELECT * FROM borrows WHERE task = ?`, task)) this.dropBorrow(b, 'expired', true)
         for (const p of this.rows<Pending>(`SELECT * FROM pending WHERE task = ?`, task)) {
@@ -1144,8 +1136,7 @@ export class Repo extends DurableObject<Env> {
       `SELECT MIN(since + frozen_ms) AS t FROM borrows WHERE pointer NOT IN (SELECT pointer FROM freezes)`,
     )?.t
     if (stall != null) candidates.push(stall + this.maxBorrowMs + 1)
-    if (candidates.length === 0) void this.ctx.storage.deleteAlarm()
-    else void this.ctx.storage.setAlarm(Math.min(...candidates))
+    this.host.setAlarm(candidates.length === 0 ? null : Math.min(...candidates))
   }
 }
 

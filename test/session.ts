@@ -1,28 +1,28 @@
-import { exports } from 'cloudflare:workers'
+import { target as defaultTarget } from '#target'
 
 import type { Token } from './client.ts'
+import type { Target } from './targets/types.ts'
 
 export interface Reply<T = any> {
   status: number
   body: T
 }
 
-export async function connect(repoPath: string, token: Token | null): Promise<Response> {
-  const headers: Record<string, string> = { upgrade: 'websocket' }
+export async function connect(repoPath: string, token: Token | null, target: Target = defaultTarget) {
+  const headers: Record<string, string> = {}
   if (token) headers.authorization = `Bearer ${token}`
-  return exports.default.fetch(new Request(`https://borrow.test${repoPath}`, { headers }))
+  return target.socket(repoPath, headers)
 }
 
-export async function session(repoPath: string, token: Token) {
-  const res = await connect(repoPath, token)
-  if (!res.webSocket) throw new Error(`connect failed: ${res.status}`)
-  const ws = res.webSocket
-  ws.accept()
+export async function session(repoPath: string, token: Token, target: Target = defaultTarget) {
+  const res = await connect(repoPath, token, target)
+  if (!res.socket) throw new Error(`connect failed: ${res.status}`)
+  const ws = res.socket
   const events: any[] = []
   const replies: any[] = []
   const waiters: (() => void)[] = []
-  ws.addEventListener('message', (e: MessageEvent) => {
-    const m = JSON.parse(e.data as string)
+  ws.onMessage((data) => {
+    const m = JSON.parse(data)
     if (m.type === 'reply') replies.push(m)
     else events.push(m)
     for (const w of waiters.splice(0)) w()

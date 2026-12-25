@@ -1,23 +1,29 @@
 # borrow
 
-多数のエージェントが同じリポジトリを並列に変更するための、借用ベースの VCS。競合をマージのときに解くのではなく、Rust の借用のように編集の前に防ぐ。Cloudflare Workers の上で動き、リポジトリごとに 1 つの Durable Object（DO）が借用マネージャーになる。
+多数のエージェントが同じリポジトリを並列に変更するための、借用ベースの VCS。競合をマージのときに解くのではなく、Rust の借用のように編集の前に防ぐ。同じ本体が 2 つの土台で動く。
+
+- **Cloudflare Workers**：リポジトリごとに 1 つの Durable Object（DO）が借用マネージャーになり、中身は R2 に置く
+- **普通の VM**：1 つの実行ファイル（`borrow serve`）がすべてのリポジトリを持ち、状態はリポジトリごとの SQLite、中身はディスクに置く
 
 browser-runtime の `packages/borrow` を一般化したもの。作業領域（サンドボックス）からは切り離してあり、エージェントはどこで作業してもよい。サーバーが持つのは版・ポインター・借用・統合の待ちの列だけ。
 
 ## 構成
 
-| 場所       | 中身                                                                                                                                       |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `src/`     | Worker（認証と振り分け、`index.ts`）と DO（`repo.ts`）。DO の SQLite に版・ポインター・タグ・凍結・条件・借用・待ちの列・記録を置く        |
-| `core/`    | MoonBit で書いた純粋な計算：領域の判定（`region.mbt`）と行の差分・行番号の写し・`splice`（`lines.mbt`）。JS に出して Worker から呼ぶ       |
-| `proofs/`  | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                         |
-| `spec/`    | TLA+ の仕様。借用・統合・凍結・ポインターの移動・リース切れを状態遷移として書き、TLC で検査する                                             |
-| `test/`    | 境界値と、受け付けてはいけない入力・状態だけを確かめる（workerd の中で動く）                                                               |
-| `e2e/`     | 正常系をすべて確かめる（workerd の中で、Worker の WebSocket の接続と `/objects` から）。`e2e/timing/` はリースと時間に関わるもので、短い期限で別に動かす          |
+| 場所            | 中身                                                                                                                                          |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/core/`     | 土台によらない本体。借用・統合・凍結の規則（`repo.ts`）、HTTP の口と認証（`http.ts`）、中身のストア（`objects.ts`）、設定（`settings.ts`）。土台には `host.ts` の `Host`（SQL・トランザクション・alarm・接続・バケット）だけを求める |
+| `src/workers/`  | Workers の土台。Worker の入口（`index.ts`）、`Host` を DO の SQLite と alarm と Hibernation の WebSocket で満たす DO（`repo.ts`）、R2（`r2.ts`）  |
+| `src/vm/`       | VM の土台。Bun のサーバー（`server.ts`）、リポジトリごとの SQLite とタイマーの alarm（`registry.ts`）、ディスクの中身（`fs-bucket.ts`）、トークン（`tokens.ts`）、バックアップ（`backup.ts`）、コマンド（`main.ts`） |
+| `core/`         | MoonBit で書いた純粋な計算：領域の判定（`region.mbt`）と行の差分・行番号の写し・`splice`（`lines.mbt`）。JS に出して本体から呼ぶ               |
+| `proofs/`       | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                             |
+| `spec/`         | TLA+ の仕様。借用・統合・凍結・ポインターの移動・リース切れを状態遷移として書き、TLC で検査する                                                 |
+| `test/`         | 境界値と、受け付けてはいけない入力・状態だけを確かめる。`test/vm/` は VM だけのもの（起動を断る設定、トークンの管理、バックアップを断る場合）    |
+| `e2e/`          | 正常系をすべて確かめる。同じテストを Workers（workerd の中）と VM（実際に `borrow serve` を起動して）の両方で流す。`e2e/timing/` は Workers の alarm を直接動かすもの、`e2e/vm/` は再起動・停止・トークンの読み直し・バックアップ |
+| `deploy/`       | VM に置く systemd のユニットと環境変数の例                                                                                                     |
 
-- 中身（ファイルの内容）は R2 に、リポジトリごとの名前空間（`<リポジトリ>/<SHA-256>`）で置き、DO はハッシュしか持たない。同じリポジトリの中で同じ中身は 1 つだけ置く。版はファイルのパスからハッシュへの表（木）で、木もハッシュで指す
-- 中身は gzip で縮むときだけ縮めて置き（R2 のメタデータ `encoding: gzip`）、読むときに戻してからハッシュを確かめる
-- DO は 1 つの ID につき世界で 1 つしか動かないので、マネージャーが 2 つになることはない（browser-runtime のリースと fencing token は要らない）。DO の中の操作は 1 つずつ順に行い、書き込みは `transactionSync` でまとめる
+- 中身（ファイルの内容）は、リポジトリごとの名前空間（`<リポジトリ>/<SHA-256>`）で置き、本体はハッシュしか持たない。同じリポジトリの中で同じ中身は 1 つだけ置く。版はファイルのパスからハッシュへの表（木）で、木もハッシュで指す
+- 中身は gzip で縮むときだけ縮めて置き、読むときに戻してからハッシュを確かめる
+- 1 つのリポジトリの操作は 1 つずつ順に行い、書き込みはトランザクションでまとめる。Workers では DO が ID ごとに世界で 1 つしか動かないこと、VM ではデータディレクトリのロックが 1 つのプロセスしか持てないことで、マネージャーが 2 つになることはない
 
 ## セットアップ
 
@@ -33,11 +39,17 @@ bun install
 bun run test
 ```
 
-- `bun run test`：MoonBit をビルドし、unit・e2e・e2e-timing を流す
+- `bun run test`：MoonBit をビルドし、Workers（unit・e2e・e2e-timing）と VM（unit-vm・e2e-vm）のテストを流す。片方だけなら `test:workers` か `test:vm`
 - `bun run check:proofs`：Lean の証明をビルドし、表を作り直し（コミット済みの表と食い違えば失敗）、MoonBit の実装と突き合わせる
 - `bun run check:spec`：TLC で仕様の安全性（`Borrow.cfg`）と活性（`Liveness.cfg`）を検査する
 - `bun run check`：型検査・テスト・証明・仕様をまとめて行う
 - `bun run deploy`：Cloudflare にデプロイする（`wrangler login` と R2 のバケット `borrow-objects` が要る）
+- `bun run build:vm`：VM に置く 1 つの実行ファイル `dist/borrow` を作る（Bun も Node も要らない、glibc の Linux で動く）
+- `bun run serve`：VM の土台を手元で動かす
+
+役割は 3 つ。`agent` はタスクを開いて借用し統合する。`checker` は統合を待っている木を取ってきて検査の結果を返す。`admin` はそれに加えて、初期化・ポインター・タグ・凍結・条件・承認・掃除・削除を扱う。どのトークンもすべてのリポジトリに使える。
+
+### Workers に置く
 
 トークンは Worker の secret `TOKENS` に JSON で置く。どのトークンもすべてのリポジトリに使える。キーがトークン、値が役割と名前。
 
@@ -46,7 +58,65 @@ bunx wrangler r2 bucket create borrow-objects
 echo '{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"checker","name":"ci"},"<admin-token>":{"role":"admin","name":"admin"}}' | bunx wrangler secret put TOKENS
 ```
 
-役割は 3 つ。`agent` はタスクを開いて借用し統合する。`checker` は統合を待っている木を取ってきて検査の結果を返す。`admin` はそれに加えて、初期化・ポインター・タグ・凍結・条件・承認を扱う。リースの長さ（`LEASE_MS`、既定 30 秒）と借用を持っていられる長さ（`MAX_BORROW_MS`、既定 1 時間）は環境変数で変えられる。
+リースの長さ（`LEASE_MS`、既定 30 秒）、借用を持っていられる長さ（`MAX_BORROW_MS`、既定 1 時間）、`gc` の猶予（`GC_GRACE_MS`、既定 24 時間）は Worker の vars で変えられる。
+
+### VM に置く
+
+```sh
+bun run build:vm
+scp dist/borrow deploy/borrow.service deploy/borrow.env vm:
+ssh vm
+sudo install -m 755 borrow /usr/local/bin/borrow
+sudo useradd --system --home /var/lib/borrow --shell /usr/sbin/nologin borrow
+sudo install -d -m 700 -o borrow -g borrow /var/lib/borrow
+sudo install -D -m 644 borrow.env /etc/borrow/borrow.env
+sudo install -m 644 borrow.service /etc/systemd/system/borrow.service
+sudo -u borrow BORROW_DATA=/var/lib/borrow borrow token add admin admin
+sudo -u borrow BORROW_DATA=/var/lib/borrow borrow token add agent agent-1
+sudo systemctl daemon-reload && sudo systemctl enable --now borrow
+curl -s http://127.0.0.1:8787/healthz
+```
+
+`token add` はトークンを一度だけ表示する。トークンの追加と取り消し（`token revoke <名前>`）は、動いているサーバーが 1 秒以内に読み直すので、止めなくてよい。読めない形に書き換えられたときは、前のトークンのまま動き続けて `tokens-reload-failed` を記録する。
+
+Docker で動かすときは、先に作った実行ファイルをイメージに入れる。
+
+```sh
+bun run build:vm && docker build -t borrow .
+docker run -d --name borrow -p 127.0.0.1:8787:8787 -v borrow-data:/data borrow
+docker exec borrow borrow token add admin admin
+```
+
+設定はすべて環境変数で渡す。おかしな値のときは起動を断る。
+
+| 変数                       | 既定                         | 意味                                                                                    |
+| -------------------------- | ---------------------------- | --------------------------------------------------------------------------------------- |
+| `BORROW_HOST`              | `127.0.0.1`                  | 待ち受けるアドレス。ループバック以外で TLS なしのときは警告を記録する                    |
+| `BORROW_PORT`              | `8787`                       | 待ち受けるポート。`0` なら空いているものを使う                                          |
+| `BORROW_DATA`              | `./data`                     | データディレクトリ                                                                      |
+| `BORROW_TOKENS_FILE`       | `$BORROW_DATA/tokens.json`   | トークンのファイル（形は Workers の `TOKENS` と同じ）                                    |
+| `BORROW_TOKENS`            | なし                         | トークンを JSON で直接渡す（ファイルの代わり。`BORROW_TOKENS_FILE` とは一緒に使えない） |
+| `BORROW_TLS_CERT` / `_KEY` | なし                         | 2 つそろえて渡すと、サーバー自身が TLS で待ち受ける                                     |
+| `BORROW_LEASE_MS`          | `30000`                      | リースの長さ                                                                            |
+| `BORROW_MAX_BORROW_MS`     | `3600000`                    | 借用を持っていられる長さ                                                                |
+| `BORROW_GC_GRACE_MS`       | `86400000`                   | `gc` が置いたばかりの中身を消さない猶予                                                  |
+| `BORROW_MAX_OBJECT_BYTES`  | `104857600`                  | 1 つの中身の大きさの上限（超えると 413）                                                 |
+
+トークンは平文の HTTP では盗み見られるので、ネットワークに出すときは TLS を付ける。前に置くリバースプロキシは WebSocket を通せるものなら何でもよい（Caddy なら `reverse_proxy 127.0.0.1:8787` だけでよい）。
+
+データディレクトリの中身：
+
+| 場所                                         | 中身                                                                                         |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `repos/<名前>.sqlite`                         | リポジトリの状態（WAL、`synchronous=FULL`）                                                  |
+| `objects/<名前>/<先頭 2 文字>/<ハッシュ>[.gz]` | 中身。一時ファイルに書いて fsync してから名前を付けるので、途中で落ちても壊れた中身は残らない |
+| `lock.sqlite`                                 | 1 つのサーバーだけが持てる排他ロック。プロセスが死ねば OS が外す                              |
+| `tokens.json`                                 | トークン（`token add` が 600 で作る）                                                          |
+
+起動するとすべてのリポジトリを開き、期限が来ているリースや凍結を片付けて、次の alarm を掛け直す。SIGTERM を受けると、新しい接続を断り、処理中のメッセージを終え、全員に `1001` を送って切ってから止まる（5 秒で閉じない接続は切る）。
+
+`borrow backup <ディレクトリ>` は、動かしたまま、各リポジトリの SQLite を `VACUUM INTO` で写し、中身とトークンを写す。中身は変わらないので、前のバックアップと同じディレクトリに取れば新しい中身だけを写す。戻すときは、そのディレクトリを `BORROW_DATA` にして起動するだけでよい。バックアップの途中に `gc` を呼ばない。
+
 
 ## 考え方
 
@@ -64,9 +134,10 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 
 | HTTP                        | 役割   | 中身                                                                                         |
 | --------------------------- | ------ | -------------------------------------------------------------------------------------------- |
+| `GET /healthz` | 不要 | `{ ok: true }` を返す。ロードバランサーや監視が使う |
 | `PUT /repos/<名前>/objects/<sha256>` | 誰でも | 中身を置く。名前とハッシュが合わなければ断る。Worker が R2 に直接置き、DO は通らない |
 | `GET /repos/<名前>/objects/<sha256>` | 誰でも | 中身を取る。読むたびにハッシュを確かめる。中身は変わらないので、長く持てるキャッシュの指定を付ける |
-| `GET /repos/<名前>`         | 誰でも | WebSocket につなぐ（`Upgrade: websocket` が要り、ないと `426`）。名前は英数字と `._-`          |
+| `GET /repos/<名前>`         | 誰でも | WebSocket につなぐ（`Upgrade: websocket` が要り、ないと `426`）。名前は英数字と `._-` の 1〜128 文字で、`.` では始まらない |
 
 リポジトリは最初の `init` で作られる。接続の上では JSON を送り、`{ type: 'reply', req, status, body }` が返る。`req` は送ったものと同じで、`status` は HTTP と同じ番号（`200` 成功、`202` 待ち、`400` 形の誤り、`403` 役割が足りない、`404` ない、`409` 断られた）。
 
@@ -168,3 +239,6 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 - 行の差分は MoonBit の標準の Myers 差分で、git の差分とは hunk の切り方が違うことがある
 - 中身は版ごとにファイル全体を置く（gzip で縮めるだけ）。Git の packfile のように、似た中身を差分で詰めることはまだしない
 - `gc` は手で呼ぶ。決まった間隔で自動で動かすことはまだしない
+- VM の土台は 1 台で動く。複数台に分けたり、別の台に写し続けたりすることはまだしない（バックアップを取って戻すだけ）
+- VM の土台は起動のときにすべてのリポジトリを開く。リポジトリが数万を超えるような使い方はまだ考えていない
+- Docker のイメージは、このリポジトリの検証（`bun run check`）では作っていない

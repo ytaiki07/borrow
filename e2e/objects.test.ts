@@ -1,9 +1,9 @@
-import { env } from 'cloudflare:workers'
+import { target } from '#target'
 import { describe, expect, test } from 'vitest'
 
 import { hashOf, lines, objects, Repo } from '../test/client.ts'
 
-const stored = (repo: Repo, hash: string) => env.OBJECTS.head(`${repo.name}/${hash}`)
+const stored = (repo: Repo, hash: string) => target.stored(repo.name, hash)
 
 describe('storing contents', () => {
   test('a compressible file is stored gzipped and comes back byte for byte', async () => {
@@ -11,7 +11,7 @@ describe('storing contents', () => {
     const repo = await Repo.create({ 'big.txt': big })
     const hash = await hashOf(big)
     const head = await stored(repo, hash)
-    expect(head!.customMetadata).toEqual({ encoding: 'gzip' })
+    expect(head!.encoding).toBe('gzip')
     expect(head!.size).toBeLessThan(big.length / 10)
     expect(await repo.text(hash)).toBe(big)
   })
@@ -20,7 +20,7 @@ describe('storing contents', () => {
     const noise = crypto.getRandomValues(new Uint8Array(4096))
     const repo = await Repo.create({ 'noise.bin': noise })
     const head = await stored(repo, await hashOf(noise))
-    expect(head!.customMetadata).toEqual({})
+    expect(head!.encoding).toBeNull()
     expect(head!.size).toBe(4096)
     const back = new Uint8Array(await (await objects(repo.path, 'GET', await hashOf(noise))).arrayBuffer())
     expect(back).toEqual(noise)

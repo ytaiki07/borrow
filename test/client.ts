@@ -1,4 +1,6 @@
-import { exports } from 'cloudflare:workers'
+import { target as defaultTarget } from '#target'
+
+import type { Target } from './targets/types.ts'
 
 import { session, type Reply, type Session } from './session.ts'
 
@@ -10,10 +12,10 @@ export async function hashOf(data: string | Uint8Array): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-export function objects(repoPath: string, method: string, hash: string, body?: string | Uint8Array, token: Token | null = 'a1') {
+export function objects(repoPath: string, method: string, hash: string, body?: string | Uint8Array, token: Token | null = 'a1', target: Target = defaultTarget) {
   const headers: Record<string, string> = {}
   if (token) headers.authorization = `Bearer ${token}`
-  return exports.default.fetch(new Request(`https://borrow.test${repoPath}/objects/${hash}`, { method, headers, body }))
+  return target.request(`${repoPath}/objects/${hash}`, { method, headers, body })
 }
 
 export const lines = (n: number, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i + 1}\n`).join('')
@@ -25,11 +27,18 @@ export function closeAll() {
 }
 
 export class Repo {
-  readonly path = `/repos/r-${crypto.randomUUID()}`
+  readonly path: string
   private readonly sessions = new Map<Token, Promise<Session>>()
 
-  static async create(files: Record<string, string | Uint8Array>, pointer = 'main'): Promise<Repo> {
-    const repo = new Repo()
+  constructor(
+    readonly target: Target = defaultTarget,
+    name = `r-${crypto.randomUUID()}`,
+  ) {
+    this.path = `/repos/${name}`
+  }
+
+  static async create(files: Record<string, string | Uint8Array>, pointer = 'main', target: Target = defaultTarget): Promise<Repo> {
+    const repo = new Repo(target)
     const hashes: Record<string, string> = {}
     for (const [p, data] of Object.entries(files)) hashes[p] = await repo.put(data)
     const r = await repo.send('admin', 'init', { pointer, files: hashes })
@@ -43,19 +52,19 @@ export class Repo {
 
   async put(data: string | Uint8Array): Promise<string> {
     const hash = await hashOf(data)
-    const res = await objects(this.path, 'PUT', hash, data)
+    const res = await objects(this.path, 'PUT', hash, data, 'a1', this.target)
     if (res.status !== 200) throw new Error(`put failed: ${res.status}`)
     return hash
   }
 
   async text(hash: string): Promise<string> {
-    return (await objects(this.path, 'GET', hash)).text()
+    return (await objects(this.path, 'GET', hash, undefined, 'a1', this.target)).text()
   }
 
   connection(token: Token): Promise<Session> {
     let s = this.sessions.get(token)
     if (!s) {
-      s = session(this.path, token).then((x) => {
+      s = session(this.path, token, this.target).then((x) => {
         open.push(x)
         return x
       })

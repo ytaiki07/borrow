@@ -8,3 +8,5 @@ core/target/
 proofs/.lake/
 spec/states/
 spec/*_TTrace_*.tla
+dist/
+data/

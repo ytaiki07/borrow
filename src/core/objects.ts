@@ -1,10 +1,15 @@
-export interface Env {
-  REPO: DurableObjectNamespace
-  OBJECTS: R2Bucket
-  TOKENS: string
-  LEASE_MS?: string
-  MAX_BORROW_MS?: string
-  GC_GRACE_MS?: string
+export interface StoredObject {
+  size: number
+  uploaded: number
+  encoding: string | null
+}
+
+export interface Bucket {
+  head(key: string): Promise<StoredObject | null>
+  get(key: string): Promise<{ bytes: Uint8Array; encoding: string | null } | null>
+  put(key: string, bytes: Uint8Array, encoding: string | null): Promise<void>
+  list(prefix: string, cursor?: string): Promise<{ objects: (StoredObject & { key: string })[]; cursor?: string }>
+  delete(keys: string[]): Promise<void>
 }
 
 export type Files = Record<string, string>
@@ -17,12 +22,12 @@ const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString
 
 export async function sha256(data: Uint8Array | string): Promise<string> {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
-  return hex(await crypto.subtle.digest('SHA-256', bytes))
+  return hex(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>))
 }
 
 export const isHash = (s: string) => /^[0-9a-f]{64}$/.test(s)
 
-export const isRepoName = (s: string) => /^[A-Za-z0-9._-]+$/.test(s)
+export const isRepoName = (s: string) => /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(s)
 
 async function through(data: Uint8Array, stream: CompressionStream | DecompressionStream): Promise<Uint8Array> {
   return new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(stream)).arrayBuffer())
@@ -32,9 +37,11 @@ export class CorruptObjectError extends Error {}
 
 export class Store {
   constructor(
-    private readonly bucket: R2Bucket,
+    private readonly bucket: Bucket,
     readonly repo: string,
-  ) {}
+  ) {
+    if (!isRepoName(repo)) throw new Error(`not a repository name: ${repo}`)
+  }
 
   get prefix() {
     return `${this.repo}/`
@@ -52,16 +59,15 @@ export class Store {
     const h = hash ?? (await sha256(data))
     if (await this.has(h)) return h
     const packed = await through(data, new CompressionStream(GZIP))
-    if (packed.length < data.length) await this.bucket.put(this.key(h), packed, { customMetadata: { encoding: GZIP } })
-    else await this.bucket.put(this.key(h), data)
+    if (packed.length < data.length) await this.bucket.put(this.key(h), packed, GZIP)
+    else await this.bucket.put(this.key(h), data, null)
     return h
   }
 
   async get(hash: string): Promise<Uint8Array | null> {
     const obj = await this.bucket.get(this.key(hash))
     if (!obj) return null
-    const raw = new Uint8Array(await obj.arrayBuffer())
-    const data = obj.customMetadata?.encoding === GZIP ? await through(raw, new DecompressionStream(GZIP)) : raw
+    const data = obj.encoding === GZIP ? await through(obj.bytes, new DecompressionStream(GZIP)) : obj.bytes
     if ((await sha256(data)) !== hash) throw new CorruptObjectError(`object ${hash} does not match its hash`)
     return data
   }
@@ -69,9 +75,9 @@ export class Store {
   async *list(): AsyncGenerator<{ hash: string; uploaded: number; size: number }> {
     let cursor: string | undefined
     do {
-      const page = await this.bucket.list({ prefix: this.prefix, cursor })
-      for (const o of page.objects) yield { hash: o.key.slice(this.prefix.length), uploaded: o.uploaded.getTime(), size: o.size }
-      cursor = page.truncated ? page.cursor : undefined
+      const page = await this.bucket.list(this.prefix, cursor)
+      for (const o of page.objects) yield { hash: o.key.slice(this.prefix.length), uploaded: o.uploaded, size: o.size }
+      cursor = page.cursor
     } while (cursor)
   }
 
