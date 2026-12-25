@@ -294,3 +294,13 @@ describe('waiting for borrows', () => {
     expect(await s.request({ req: 'r1', type: 'heartbeat', task: 't1' })).toMatchObject({ status: 403 })
   })
 })
+
+describe('destroying a repository', () => {
+  test('only an admin can destroy a repository, and only by saying so', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    expect((await repo.send('a1', 'destroy', { confirm: 'destroy' })).status).toBe(403)
+    expect((await repo.send('admin', 'destroy')).body.reason).toBe('confirm-required')
+    expect((await repo.send('admin', 'destroy', { confirm: 'yes' })).body.reason).toBe('confirm-required')
+    expect(await repo.version()).toBe(1)
+  })
+})

@@ -218,7 +218,7 @@ export class Repo extends DurableObject<Env> {
     try {
       const [status, body] = await this.serial(async () => {
         await this.sweep()
-        const result = await this.message(caller, msg as Record<string, unknown>)
+        const result = await this.message(caller, msg as Record<string, unknown>, ws)
         await this.grant()
         this.schedule()
         return result
@@ -243,7 +243,7 @@ export class Repo extends DurableObject<Env> {
     if (caller.role !== 'admin' && !roles.includes(caller.role)) throw new Refusal(403, 'forbidden')
   }
 
-  private async message(caller: Caller, m: Record<string, unknown>): Promise<[number, unknown]> {
+  private async message(caller: Caller, m: Record<string, unknown>, from: WebSocket): Promise<[number, unknown]> {
     const ok = (body: unknown): [number, unknown] => [200, body]
     switch (m.type) {
       case 'init':
@@ -289,6 +289,10 @@ export class Repo extends DurableObject<Env> {
       case 'approve':
         this.need(caller)
         return ok(await this.approve(num(m.pending, 'pending')))
+      case 'destroy':
+        this.need(caller)
+        if (m.confirm !== 'destroy') throw new Refusal(400, 'confirm-required')
+        return ok(await this.destroy(from))
     }
     this.need(caller, 'agent')
     const task = str(m.task, 'task')
@@ -312,6 +316,19 @@ export class Repo extends DurableObject<Env> {
       default:
         throw new Refusal(400, 'bad-message')
     }
+  }
+
+  private async destroy(from: WebSocket) {
+    await this.ctx.storage.deleteAlarm()
+    await this.ctx.storage.deleteAll()
+    for (const statement of SCHEMA) this.sql.exec(statement)
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.send(JSON.stringify({ event: 'destroyed' }))
+        if (ws !== from) ws.close(1000, 'destroyed')
+      } catch {}
+    }
+    return { destroyed: true }
   }
 
   private files(version: number): Files {

@@ -93,6 +93,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `pending`       | checker | 待っている統合と、それぞれに足りない検査                                                                                                   |
 | `check`         | checker | `{ tree, name, passed }`。待っている統合を流し直す                                                                                         |
 | `approve`       | admin   | `{ pending }`。凍結中の統合を承認して通す                                                                                                  |
+| `destroy`       | admin   | `{ confirm: 'destroy' }`。リポジトリの状態（版・ポインター・借用・記録）をすべて消し、つないでいる全員に `destroyed` を送り、送ってきた接続のほかはすべて切る。R2 の中身は全リポジトリで共有しているので消さない |
 
 ### 借用
 

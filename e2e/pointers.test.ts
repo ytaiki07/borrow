@@ -141,3 +141,17 @@ describe('code freeze', () => {
     expect(await repo.file('a.txt')).toBe('A\n')
   })
 })
+
+describe('destroying a repository', () => {
+  test('a destroyed repository forgets everything, tells the connected agents, and can be initialized again', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const agent = await repo.connection('a1')
+    expect((await repo.send('admin', 'destroy', { confirm: 'destroy' })).body).toEqual({ destroyed: true })
+    expect(await agent.next((e) => e.event === 'destroyed')).toEqual({ event: 'destroyed' })
+    expect((await repo.send('admin', 'pointers')).body).toEqual([])
+    expect((await repo.send('admin', 'log')).body).toEqual([])
+    expect((await repo.send('admin', 'init', { pointer: 'main', files: {} })).status).toBe(200)
+  })
+})
