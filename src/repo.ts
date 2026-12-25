@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers'
 
-import { asText, getBytes, isHash, putBytes, treeHash, type Env, type Files } from './blobs.ts'
+import { asText, isHash, Store, treeHash, type Env, type Files } from './blobs.ts'
 import {
   covers,
   lineCount,
@@ -116,6 +116,7 @@ interface Plan {
 const SYS_FREEZE = 'sys:freeze'
 const DEFAULT_LEASE_MS = 30_000
 const DEFAULT_MAX_BORROW_MS = 3_600_000
+const DEFAULT_GC_GRACE_MS = 86_400_000
 
 class Refusal extends Error {
   constructor(
@@ -145,6 +146,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL UNIQUE, task TEXT NOT NULL, agent TEXT NOT NULL, parts TEXT NOT NULL, reason TEXT NOT NULL, trees TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS ops (op TEXT PRIMARY KEY, outcome TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY AUTOINCREMENT, req TEXT UNIQUE, task TEXT NOT NULL UNIQUE, agent TEXT NOT NULL, targets TEXT NOT NULL, at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)`,
 ]
 
@@ -167,6 +169,12 @@ export class Repo extends DurableObject<Env> {
 
   private get maxBorrowMs() {
     return Number(this.env.MAX_BORROW_MS ?? DEFAULT_MAX_BORROW_MS)
+  }
+
+  private get store(): Store {
+    const name = this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'name'`)?.value
+    if (!name) throw new Error('the repository does not know its name')
+    return new Store(this.env.OBJECTS, name)
   }
 
   private serial<T>(fn: () => Promise<T>): Promise<T> {
@@ -199,6 +207,11 @@ export class Repo extends DurableObject<Env> {
     const caller = JSON.parse(request.headers.get('x-borrow-caller') ?? 'null') as Caller | null
     if (!caller) return json(401, { reason: 'unauthenticated' })
     if (request.headers.get('upgrade') !== 'websocket') return json(426, { reason: 'websocket-required' })
+    const name = request.headers.get('x-borrow-repo')
+    if (!name) return json(400, { reason: 'no-repository-name' })
+    const known = this.row<{ value: string }>(`SELECT value FROM meta WHERE key = 'name'`)?.value
+    if (known && known !== name) return json(409, { reason: 'repository-name-mismatch' })
+    if (!known) this.sql.exec(`INSERT INTO meta (key, value) VALUES ('name', ?)`, name)
     const pair = new WebSocketPair()
     this.ctx.acceptWebSocket(pair[1], [caller.name])
     pair[1].serializeAttachment(caller)
@@ -289,6 +302,9 @@ export class Repo extends DurableObject<Env> {
       case 'approve':
         this.need(caller)
         return ok(await this.approve(num(m.pending, 'pending')))
+      case 'gc':
+        this.need(caller)
+        return ok(await this.gc(m.graceMs === undefined ? Number(this.env.GC_GRACE_MS ?? DEFAULT_GC_GRACE_MS) : num(m.graceMs, 'graceMs')))
       case 'destroy':
         this.need(caller)
         if (m.confirm !== 'destroy') throw new Refusal(400, 'confirm-required')
@@ -318,17 +334,57 @@ export class Repo extends DurableObject<Env> {
     }
   }
 
+  private async gc(graceMs: number) {
+    if (graceMs < 0) throw new Refusal(400, 'bad-graceMs')
+    const t = now()
+    const keep = new Set(this.rows<{ tree: string }>(`SELECT tree FROM versions`).map((r) => r.tree))
+    const referenced = new Set<string>()
+    for (const p of this.rows<Pending>(`SELECT * FROM pending`)) {
+      for (const tree of Object.values(JSON.parse(p.trees) as Record<string, string>)) keep.add(tree)
+      for (const part of JSON.parse(p.parts) as Part[]) for (const h of Object.values(part.changes)) if (h !== null) referenced.add(h)
+    }
+    let trees = 0
+    this.ctx.storage.transactionSync(() => {
+      for (const { hash } of this.rows<{ hash: string }>(`SELECT hash FROM trees`)) {
+        if (keep.has(hash)) continue
+        this.sql.exec(`DELETE FROM trees WHERE hash = ?`, hash)
+        this.sql.exec(`DELETE FROM checks WHERE tree = ?`, hash)
+        trees++
+      }
+    })
+    for (const { files } of this.rows<{ files: string }>(`SELECT files FROM trees`))
+      for (const h of Object.values(JSON.parse(files) as Files)) referenced.add(h)
+    const doomed: string[] = []
+    let kept = 0
+    let freed = 0
+    for await (const o of this.store.list()) {
+      if (referenced.has(o.hash) || t - o.uploaded < graceMs) kept++
+      else {
+        doomed.push(o.hash)
+        freed += o.size
+      }
+    }
+    await this.store.delete(doomed)
+    this.log('gc', { graceMs, objects: doomed.length, trees })
+    return { deleted: doomed.length, kept, freedBytes: freed, trees }
+  }
+
   private async destroy(from: WebSocket) {
+    const store = this.store
     await this.ctx.storage.deleteAlarm()
     await this.ctx.storage.deleteAll()
     for (const statement of SCHEMA) this.sql.exec(statement)
+    this.sql.exec(`INSERT INTO meta (key, value) VALUES ('name', ?)`, store.repo)
+    const all: string[] = []
+    for await (const o of store.list()) all.push(o.hash)
+    await store.delete(all)
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.send(JSON.stringify({ event: 'destroyed' }))
         if (ws !== from) ws.close(1000, 'destroyed')
       } catch {}
     }
-    return { destroyed: true }
+    return { destroyed: true, objects: all.length }
   }
 
   private files(version: number): Files {
@@ -379,7 +435,7 @@ export class Repo extends DurableObject<Env> {
   private async requireObjects(hashes: string[]) {
     for (const h of new Set(hashes)) {
       if (!isHash(h)) throw new Refusal(400, 'bad-hash', { hash: h })
-      if (!(await this.env.OBJECTS.head(h))) throw new Refusal(400, 'missing-object', { hash: h })
+      if (!(await this.store.has(h))) throw new Refusal(400, 'missing-object', { hash: h })
     }
   }
 
@@ -576,7 +632,7 @@ export class Repo extends DurableObject<Env> {
 
   private async text(hash: string | undefined): Promise<string | null> {
     if (hash === undefined) return null
-    const data = await getBytes(this.env, hash)
+    const data = await this.store.get(hash)
     if (!data) throw new Error(`object ${hash} is missing`)
     return asText(data)
   }
@@ -916,7 +972,7 @@ export class Repo extends DurableObject<Env> {
           return { reason: 'uncovered', detail: { pointer: part.pointer, path } }
         const merged = curText === null ? undefined : splice(baseText, ourText, curText, flat)
         if (merged === undefined) return { reason: 'stale-path', detail: { pointer: part.pointer, path } }
-        result = merged === curText ? cur : await putBytes(this.env, new TextEncoder().encode(merged))
+        result = merged === curText ? cur : await this.store.put(new TextEncoder().encode(merged))
       }
       if (result === cur) continue
       if (result === undefined) delete files[path]

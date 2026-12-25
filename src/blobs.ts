@@ -4,12 +4,14 @@ export interface Env {
   TOKENS: string
   LEASE_MS?: string
   MAX_BORROW_MS?: string
+  GC_GRACE_MS?: string
 }
 
 export type Files = Record<string, string>
 
 export const MAX_LINE_BYTES = 1 << 20
 const BINARY_PROBE = 8000
+const GZIP = 'gzip'
 
 const hex = (buf: ArrayBuffer) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('')
 
@@ -20,18 +22,62 @@ export async function sha256(data: Uint8Array | string): Promise<string> {
 
 export const isHash = (s: string) => /^[0-9a-f]{64}$/.test(s)
 
-export async function putBytes(env: Env, data: Uint8Array): Promise<string> {
-  const hash = await sha256(data)
-  if (!(await env.OBJECTS.head(hash))) await env.OBJECTS.put(hash, data)
-  return hash
+export const isRepoName = (s: string) => /^[A-Za-z0-9._-]+$/.test(s)
+
+async function through(data: Uint8Array, stream: CompressionStream | DecompressionStream): Promise<Uint8Array> {
+  return new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(stream)).arrayBuffer())
 }
 
-export async function getBytes(env: Env, hash: string): Promise<Uint8Array | null> {
-  const obj = await env.OBJECTS.get(hash)
-  if (!obj) return null
-  const data = new Uint8Array(await obj.arrayBuffer())
-  if ((await sha256(data)) !== hash) throw new Error(`object ${hash} does not match its hash`)
-  return data
+export class CorruptObjectError extends Error {}
+
+export class Store {
+  constructor(
+    private readonly bucket: R2Bucket,
+    readonly repo: string,
+  ) {}
+
+  get prefix() {
+    return `${this.repo}/`
+  }
+
+  private key(hash: string) {
+    return `${this.prefix}${hash}`
+  }
+
+  async has(hash: string): Promise<boolean> {
+    return (await this.bucket.head(this.key(hash))) !== null
+  }
+
+  async put(data: Uint8Array, hash?: string): Promise<string> {
+    const h = hash ?? (await sha256(data))
+    if (await this.has(h)) return h
+    const packed = await through(data, new CompressionStream(GZIP))
+    if (packed.length < data.length) await this.bucket.put(this.key(h), packed, { customMetadata: { encoding: GZIP } })
+    else await this.bucket.put(this.key(h), data)
+    return h
+  }
+
+  async get(hash: string): Promise<Uint8Array | null> {
+    const obj = await this.bucket.get(this.key(hash))
+    if (!obj) return null
+    const raw = new Uint8Array(await obj.arrayBuffer())
+    const data = obj.customMetadata?.encoding === GZIP ? await through(raw, new DecompressionStream(GZIP)) : raw
+    if ((await sha256(data)) !== hash) throw new CorruptObjectError(`object ${hash} does not match its hash`)
+    return data
+  }
+
+  async *list(): AsyncGenerator<{ hash: string; uploaded: number; size: number }> {
+    let cursor: string | undefined
+    do {
+      const page = await this.bucket.list({ prefix: this.prefix, cursor })
+      for (const o of page.objects) yield { hash: o.key.slice(this.prefix.length), uploaded: o.uploaded.getTime(), size: o.size }
+      cursor = page.truncated ? page.cursor : undefined
+    } while (cursor)
+  }
+
+  async delete(hashes: string[]) {
+    for (let i = 0; i < hashes.length; i += 1000) await this.bucket.delete(hashes.slice(i, i + 1000).map((h) => this.key(h)))
+  }
 }
 
 export function asText(data: Uint8Array): string | null {

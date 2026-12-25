@@ -10,21 +10,10 @@ export async function hashOf(data: string | Uint8Array): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-export function objects(method: string, hash: string, body?: string | Uint8Array, token: Token | null = 'a1') {
+export function objects(repoPath: string, method: string, hash: string, body?: string | Uint8Array, token: Token | null = 'a1') {
   const headers: Record<string, string> = {}
   if (token) headers.authorization = `Bearer ${token}`
-  return exports.default.fetch(new Request(`https://borrow.test/objects/${hash}`, { method, headers, body }))
-}
-
-export async function put(data: string | Uint8Array): Promise<string> {
-  const hash = await hashOf(data)
-  const res = await objects('PUT', hash, data)
-  if (res.status !== 200) throw new Error(`put failed: ${res.status}`)
-  return hash
-}
-
-export async function text(hash: string): Promise<string> {
-  return (await objects('GET', hash)).text()
+  return exports.default.fetch(new Request(`https://borrow.test${repoPath}/objects/${hash}`, { method, headers, body }))
 }
 
 export const lines = (n: number, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i + 1}\n`).join('')
@@ -42,10 +31,25 @@ export class Repo {
   static async create(files: Record<string, string | Uint8Array>, pointer = 'main'): Promise<Repo> {
     const repo = new Repo()
     const hashes: Record<string, string> = {}
-    for (const [p, data] of Object.entries(files)) hashes[p] = await put(data)
+    for (const [p, data] of Object.entries(files)) hashes[p] = await repo.put(data)
     const r = await repo.send('admin', 'init', { pointer, files: hashes })
     if (r.status !== 200) throw new Error(`init failed: ${JSON.stringify(r.body)}`)
     return repo
+  }
+
+  get name() {
+    return this.path.split('/')[2]!
+  }
+
+  async put(data: string | Uint8Array): Promise<string> {
+    const hash = await hashOf(data)
+    const res = await objects(this.path, 'PUT', hash, data)
+    if (res.status !== 200) throw new Error(`put failed: ${res.status}`)
+    return hash
+  }
+
+  async text(hash: string): Promise<string> {
+    return (await objects(this.path, 'GET', hash)).text()
   }
 
   connection(token: Token): Promise<Session> {
@@ -70,7 +74,7 @@ export class Repo {
 
   async file(path: string, pointer = 'main'): Promise<string | undefined> {
     const hash = (await this.send('admin', 'version', { version: await this.version(pointer) })).body.files[path]
-    return hash === undefined ? undefined : text(hash)
+    return hash === undefined ? undefined : this.text(hash)
   }
 
   async task(token: Token, task: string) {
@@ -85,7 +89,7 @@ export class Repo {
 
   async integrate(token: Token, task: string, base: number, edits: Record<string, string | null>, pointer = 'main', op = crypto.randomUUID()) {
     const changes: Record<string, string | null> = {}
-    for (const [p, data] of Object.entries(edits)) changes[p] = data === null ? null : await put(data)
+    for (const [p, data] of Object.entries(edits)) changes[p] = data === null ? null : await this.put(data)
     return this.send(token, 'integrate', { task, op, pointer, base, changes })
   }
 }

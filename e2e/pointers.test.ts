@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 
-import { lines, put, Repo } from '../test/client.ts'
+import { lines, Repo } from '../test/client.ts'
 
 describe('pointers and tags', () => {
   test('a release pointer is promoted to a version of main by compare-and-swap and keeps its own history', async () => {
@@ -40,7 +40,7 @@ describe('pointers and tags', () => {
     await repo.task('a1', 't1')
     const b = await repo.borrow('a1', 't1', [{ tag: 'supported', region: 'a.txt#L2-2' }])
     expect(b.body.borrows.map((x: any) => x.pointer)).toEqual(['main', 'release/1', 'release/2'])
-    const fixed = await put(lines(3).replace('line 2', 'fixed'))
+    const fixed = await repo.put(lines(3).replace('line 2', 'fixed'))
     const parts = ['main', 'release/1', 'release/2'].map((pointer) => ({ pointer, base: 1, changes: { 'a.txt': fixed } }))
     const r = await repo.send('a1', 'integrate', { task: 't1', op: 'fix', parts })
     expect(Object.keys(r.body.versions)).toEqual(['main', 'release/1', 'release/2'])
@@ -148,7 +148,7 @@ describe('destroying a repository', () => {
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const agent = await repo.connection('a1')
-    expect((await repo.send('admin', 'destroy', { confirm: 'destroy' })).body).toEqual({ destroyed: true })
+    expect((await repo.send('admin', 'destroy', { confirm: 'destroy' })).body).toEqual({ destroyed: true, objects: 1 })
     expect(await agent.next((e) => e.event === 'destroyed')).toEqual({ event: 'destroyed' })
     expect((await repo.send('admin', 'pointers')).body).toEqual([])
     expect((await repo.send('admin', 'log')).body).toEqual([])

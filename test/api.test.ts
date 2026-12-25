@@ -1,13 +1,14 @@
+import { exports } from 'cloudflare:workers'
 import { describe, expect, test } from 'vitest'
 
-import { hashOf, lines, objects, put, Repo } from './client.ts'
+import { hashOf, lines, objects, Repo } from './client.ts'
 import { connect } from './session.ts'
 
 describe('authentication and roles', () => {
   test('a repository is reached only by a WebSocket connection, and only at its own path', async () => {
-    const res = await objects('GET', 'x')
-    expect(res.status).toBe(400)
-    const { exports } = await import('cloudflare:workers')
+    expect((await objects('/repos/x', 'GET', 'x')).status).toBe(400)
+    expect((await objects('/repos/a%20b', 'GET', await hashOf('x'))).status).toBe(404)
+    expect((await exports.default.fetch(new Request(`https://borrow.test/objects/${await hashOf('x')}`, { headers: { authorization: 'Bearer a1' } }))).status).toBe(404)
     const plain = await exports.default.fetch(new Request('https://borrow.test/repos/x', { headers: { authorization: 'Bearer a1' } }))
     expect([plain.status, await plain.json()]).toEqual([426, { reason: 'websocket-required' }])
     expect((await connect('/repos/x/pointers', 'a1')).status).toBe(404)
@@ -16,7 +17,7 @@ describe('authentication and roles', () => {
   test('a request without a known token is refused', async () => {
     expect((await connect('/repos/x', null)).status).toBe(401)
     expect((await connect('/repos/x', 'nobody' as never)).status).toBe(401)
-    expect((await objects('GET', await hashOf('x'), undefined, null)).status).toBe(401)
+    expect((await objects('/repos/x', 'GET', await hashOf('x'), undefined, null)).status).toBe(401)
   })
 
   test('an agent cannot initialize a repository, move pointers, tag or freeze', async () => {
@@ -39,8 +40,17 @@ describe('authentication and roles', () => {
 describe('objects and initialization', () => {
   test('an object whose bytes do not match its name is refused', async () => {
     const hash = await hashOf('x')
-    expect(await (await objects('PUT', hash, 'y')).json()).toEqual({ reason: 'hash-mismatch' })
-    expect(await (await objects('PUT', 'abc', 'y')).json()).toEqual({ reason: 'bad-hash' })
+    expect(await (await objects('/repos/x', 'PUT', hash, 'y')).json()).toEqual({ reason: 'hash-mismatch' })
+    expect(await (await objects('/repos/x', 'PUT', 'abc', 'y')).json()).toEqual({ reason: 'bad-hash' })
+  })
+
+  test('an object stored in one repository cannot be used by another', async () => {
+    const a = await Repo.create({ 'a.txt': 'shared\n' })
+    const b = new Repo()
+    const hash = await hashOf('shared\n')
+    expect((await objects(a.path, 'GET', hash)).status).toBe(200)
+    expect((await objects(b.path, 'GET', hash)).status).toBe(404)
+    expect((await b.send('admin', 'init', { pointer: 'main', files: { 'a.txt': hash } })).body.reason).toBe('missing-object')
   })
 
   test('a repository is initialized only once and only from stored objects', async () => {
@@ -196,7 +206,7 @@ describe('integrating', () => {
     expect((await send({ op: 'x', pointer: 'main', base: 1, changes: { 'a.txt#L1': null } })).body.reason).toBe('bad-path')
     expect((await send({ op: 'x', pointer: 'main', base: 1, changes: { 'a.txt': 'zz' } })).body.reason).toBe('bad-hash')
     expect((await send({ op: 'x', parts: [] })).body.reason).toBe('bad-parts')
-    const part = { pointer: 'main', base: 1, changes: { 'a.txt': await put('b\n') } }
+    const part = { pointer: 'main', base: 1, changes: { 'a.txt': await repo.put('b\n') } }
     expect((await send({ op: 'x', parts: [part, part] })).body.reason).toBe('duplicate-pointer')
   })
 })
@@ -302,5 +312,21 @@ describe('destroying a repository', () => {
     expect((await repo.send('admin', 'destroy')).body.reason).toBe('confirm-required')
     expect((await repo.send('admin', 'destroy', { confirm: 'yes' })).body.reason).toBe('confirm-required')
     expect(await repo.version()).toBe(1)
+  })
+})
+
+describe('collecting garbage', () => {
+  test('only an admin can collect garbage, with a non-negative grace', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    expect((await repo.send('a1', 'gc')).status).toBe(403)
+    expect((await repo.send('admin', 'gc', { graceMs: -1 })).body.reason).toBe('bad-graceMs')
+    expect((await repo.send('admin', 'gc', { graceMs: 1.5 })).body.reason).toBe('bad-graceMs')
+  })
+
+  test('an object younger than the grace is kept even when nothing refers to it', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const loose = await repo.put('not yet used\n')
+    expect((await repo.send('admin', 'gc', { graceMs: 60_000 })).body).toMatchObject({ deleted: 0, kept: 2 })
+    expect((await objects(repo.path, 'GET', loose)).status).toBe(200)
   })
 })
