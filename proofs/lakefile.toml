@@ -1,0 +1,9 @@
+name = "proofs"
+defaultTargets = ["Proofs"]
+
+[[lean_lib]]
+name = "Proofs"
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

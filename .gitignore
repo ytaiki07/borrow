@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.dev.vars
+src/generated/
+core/_build/
+core/.mooncakes/
+core/target/
+proofs/.lake/
+spec/states/
+spec/*_TTrace_*.tla
