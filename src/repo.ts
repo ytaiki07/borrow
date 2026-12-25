@@ -57,6 +57,31 @@ interface Target {
   base?: number
 }
 
+interface Resolved {
+  pointer: string
+  region: string
+  base?: number
+}
+
+type Row = Omit<Borrow, 'id' | 'frozen_ms' | 'stale'>
+
+interface Wait {
+  id: number
+  req: string | null
+  task: string
+  agent: string
+  targets: string
+  at: number
+}
+
+interface Blocker {
+  pointer: string
+  region: string
+  task: string
+  agent: string
+  waiting: boolean
+}
+
 interface Part {
   pointer: string
   base: number
@@ -119,6 +144,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS borrows (id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, start INTEGER, "end" INTEGER, base INTEGER NOT NULL, bstart INTEGER, bend INTEGER, blob TEXT, since INTEGER NOT NULL, frozen_ms INTEGER NOT NULL DEFAULT 0, stale INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL UNIQUE, task TEXT NOT NULL, agent TEXT NOT NULL, parts TEXT NOT NULL, reason TEXT NOT NULL, trees TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS ops (op TEXT PRIMARY KEY, outcome TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY AUTOINCREMENT, req TEXT UNIQUE, task TEXT NOT NULL UNIQUE, agent TEXT NOT NULL, targets TEXT NOT NULL, at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)`,
 ]
 
@@ -177,6 +203,7 @@ export class Repo extends DurableObject<Env> {
     if (parts[0] === 'events' && request.headers.get('upgrade') === 'websocket') {
       const pair = new WebSocketPair()
       this.ctx.acceptWebSocket(pair[1], [caller.name])
+      pair[1].serializeAttachment(caller)
       return new Response(null, { status: 101, webSocket: pair[0] })
     }
     const raw = request.method === 'GET' || request.method === 'DELETE' ? '' : await request.text()
@@ -186,6 +213,7 @@ export class Repo extends DurableObject<Env> {
       return await this.serial(async () => {
         await this.sweep()
         const result = await this.route(caller, request.method, parts, body as Record<string, unknown>, url)
+        await this.grant()
         this.schedule()
         return result
       })
@@ -196,13 +224,50 @@ export class Repo extends DurableObject<Env> {
   }
 
   override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
-    if (message === 'ping') ws.send('pong')
+    if (message === 'ping') {
+      ws.send('pong')
+      return
+    }
+    const caller = ws.deserializeAttachment() as Caller
+    const msg = typeof message === 'string' ? parseJson(message) : null
+    const req = msg && typeof msg === 'object' && typeof (msg as { req?: unknown }).req === 'string' ? (msg as { req: string }).req : null
+    const reply = (status: number, body: unknown) => ws.send(JSON.stringify({ type: 'reply', req, status, body }))
+    if (msg === null || typeof msg !== 'object') return reply(400, { reason: 'bad-message' })
+    try {
+      const [status, body] = await this.serial(async () => {
+        await this.sweep()
+        const result = await this.message(caller, msg as Record<string, unknown>)
+        await this.grant()
+        this.schedule()
+        return result
+      })
+      reply(status, body)
+    } catch (e) {
+      if (!(e instanceof Refusal)) throw e
+      reply(e.status, { reason: e.reason, detail: e.detail })
+    }
+  }
+
+  private async message(caller: Caller, msg: Record<string, unknown>): Promise<[number, unknown]> {
+    this.need(caller, 'agent')
+    const task = str(msg.task, 'task')
+    switch (msg.type) {
+      case 'heartbeat':
+        return [200, this.heartbeat(caller, task)]
+      case 'borrow':
+        return this.borrow(caller, task, msg)
+      case 'cancel':
+        return [200, this.cancelWait(caller, task, num(msg.wait, 'wait'))]
+      default:
+        throw new Refusal(400, 'bad-message')
+    }
   }
 
   override async alarm() {
     await this.serial(async () => {
       await this.sweep()
       await this.drain()
+      await this.grant()
       this.schedule()
     })
   }
@@ -255,9 +320,14 @@ export class Repo extends DurableObject<Env> {
       case 'GET tasks/:':
         this.need(caller, 'agent')
         return json(200, this.taskInfo(caller, p[1]!))
-      case 'POST tasks/:/borrow':
+      case 'POST tasks/:/borrow': {
         this.need(caller, 'agent')
-        return json(200, await this.borrow(caller, p[1]!, body))
+        const [status, result] = await this.borrow(caller, p[1]!, body)
+        return json(status, result)
+      }
+      case 'DELETE tasks/:/waits/:':
+        this.need(caller, 'agent')
+        return json(200, this.cancelWait(caller, p[1]!, Number(p[3])))
       case 'POST tasks/:/release':
         this.need(caller, 'agent')
         return json(200, this.release(caller, p[1]!, body))
@@ -500,11 +570,16 @@ export class Repo extends DurableObject<Env> {
       stale: b.stale === 1,
     }))
     const pending = this.rows<Pending>(`SELECT * FROM pending WHERE task = ? ORDER BY id`, task).map((r) => ({ id: r.id, reason: r.reason }))
-    return { task, agent: t.agent, leaseUntil: t.lease_until, borrows, pending }
+    const waits = this.rows<Wait>(`SELECT * FROM waits WHERE task = ?`, task).map((w) => ({
+      id: w.id,
+      req: w.req,
+      targets: JSON.parse(w.targets) as Resolved[],
+    }))
+    return { task, agent: t.agent, leaseUntil: t.lease_until, borrows, pending, waits }
   }
 
-  private expand(targets: Target[]): { pointer: string; region: string; base?: number }[] {
-    const out: { pointer: string; region: string; base?: number }[] = []
+  private expand(targets: Target[]): Resolved[] {
+    const out: Resolved[] = []
     for (const t of targets) {
       const region = normalizeRegion(str(t.region, 'region'))
       if (region === undefined) throw new Refusal(400, 'bad-region', { region: t.region })
@@ -527,20 +602,58 @@ export class Repo extends DurableObject<Env> {
     return asText(data)
   }
 
-  private async borrow(caller: Caller, task: string, body: Record<string, unknown>) {
+  private async borrow(caller: Caller, task: string, body: Record<string, unknown>): Promise<[number, unknown]> {
     this.touch(caller, task)
+    const req = body.req === undefined ? null : str(body.req, 'req')
+    if (req !== null) {
+      const done = this.row<{ outcome: string }>(`SELECT outcome FROM ops WHERE op = ?`, `borrow:${task}:${req}`)
+      if (done) return JSON.parse(done.outcome) as [number, unknown]
+      const waiting = this.row<Wait>(`SELECT * FROM waits WHERE req = ?`, req)
+      if (waiting) return [202, { status: 'waiting', wait: waiting.id, req }]
+    }
+    if (this.row(`SELECT 1 FROM waits WHERE task = ?`, task)) throw new Refusal(409, 'waiting')
     const kind = body.kind ?? 'mut'
     if (kind !== 'mut' && kind !== 'shared') throw new Refusal(400, 'bad-kind')
+    if (kind === 'shared' && body.wait === true) throw new Refusal(400, 'shared-never-waits')
     if (!Array.isArray(body.targets) || body.targets.length === 0) throw new Refusal(400, 'bad-targets')
     const targets = this.expand(body.targets as Target[])
-    const rows: Omit<Borrow, 'id' | 'frozen_ms' | 'stale'>[] = []
+    const rows = await this.resolve(task, caller.name, kind, targets)
+    const graph = kind === 'mut' ? await this.waitGraph() : []
+    const blockers = kind === 'mut' ? this.blockersOf(task, rows, graph) : []
+    if (blockers.length === 0) {
+      this.insertRows(rows)
+      return this.remember(task, req, [200, this.taskInfo(caller, task)])
+    }
+    if (body.wait !== true) throw new Refusal(409, 'busy', { holders: blockers.filter((b) => !b.waiting), waiting: blockers.filter((b) => b.waiting) })
+    if (this.reaches(new Set(blockers.map((b) => b.task)), task, graph))
+      throw new Refusal(409, 'deadlock', { blockers })
+    this.sql.exec(
+      `INSERT INTO waits (req, task, agent, targets, at) VALUES (?, ?, ?, ?, ?)`,
+      req,
+      task,
+      caller.name,
+      JSON.stringify(targets.map((t) => ({ ...t, base: t.base ?? this.pointer(t.pointer) }))),
+      now(),
+    )
+    const id = this.row<{ id: number }>(`SELECT last_insert_rowid() AS id`)!.id
+    this.log('wait', { task, wait: id, regions: rows.map((r) => `${r.pointer}:${regionOf(r)}`) })
+    return [202, { status: 'waiting', wait: id, req, blockers }]
+  }
+
+  private remember(task: string, req: string | null, outcome: [number, unknown]): [number, unknown] {
+    if (req !== null) this.sql.exec(`INSERT OR REPLACE INTO ops (op, outcome) VALUES (?, ?)`, `borrow:${task}:${req}`, JSON.stringify(outcome))
+    return outcome
+  }
+
+  private async resolve(task: string, agent: string, kind: Kind, targets: Resolved[]): Promise<Row[]> {
+    const rows: Row[] = []
     for (const t of targets) {
       const current = this.pointer(t.pointer)
       const base = t.base ?? current
       const path = regionPath(t.region)!
       const lines = regionLines(t.region)
       const baseFiles = this.files(base)
-      const row = { task, agent: caller.name, pointer: t.pointer, kind, path, base, since: now() } as const
+      const row = { task, agent, pointer: t.pointer, kind, path, base, since: now() } as const
       if (kind === 'shared') {
         rows.push({ ...row, start: null, end: null, bstart: null, bend: null, blob: baseFiles[path] ?? null })
         continue
@@ -568,20 +681,60 @@ export class Repo extends DurableObject<Env> {
       }
       rows.push({ ...row, start: cur[0]!, end: cur[1]!, bstart: bstart!, bend: bend!, blob: null })
     }
-    if (kind === 'mut') {
-      const held = this.rows<Borrow>(`SELECT * FROM borrows WHERE kind = 'mut'`)
-      const conflicts: { pointer: string; region: string; task: string; agent: string }[] = []
+    if (kind === 'mut')
       rows.forEach((r, i) => {
-        const region = regionOf(r)
-        for (const h of held)
-          if (h.pointer === r.pointer && h.task !== task && overlaps(regionOf(h), region))
-            conflicts.push({ pointer: h.pointer, region: regionOf(h), task: h.task, agent: h.agent })
         rows.slice(0, i).forEach((o) => {
-          if (o.pointer === r.pointer && overlaps(regionOf(o), region)) throw new Refusal(400, 'overlapping-targets')
+          if (o.pointer === r.pointer && overlaps(regionOf(o), regionOf(r))) throw new Refusal(400, 'overlapping-targets')
         })
       })
-      if (conflicts.length > 0) throw new Refusal(409, 'busy', { holders: conflicts })
+    return rows
+  }
+
+  private async waitGraph(): Promise<{ wait: Wait; rows: Row[] }[]> {
+    const out: { wait: Wait; rows: Row[] }[] = []
+    for (const w of this.rows<Wait>(`SELECT * FROM waits ORDER BY id`)) {
+      try {
+        out.push({ wait: w, rows: await this.resolve(w.task, w.agent, 'mut', JSON.parse(w.targets) as Resolved[]) })
+      } catch (e) {
+        if (!(e instanceof Refusal)) throw e
+      }
     }
+    return out
+  }
+
+  private blockersOf(task: string, rows: Row[], earlier: { wait: Wait; rows: Row[] }[]): Blocker[] {
+    const out: Blocker[] = []
+    const held = this.rows<Borrow>(`SELECT * FROM borrows WHERE kind = 'mut' AND task != ?`, task)
+    for (const r of rows) {
+      const region = regionOf(r)
+      for (const h of held)
+        if (h.pointer === r.pointer && overlaps(regionOf(h), region))
+          out.push({ pointer: h.pointer, region: regionOf(h), task: h.task, agent: h.agent, waiting: false })
+      for (const e of earlier)
+        if (e.wait.task !== task)
+          for (const w of e.rows)
+            if (w.pointer === r.pointer && overlaps(regionOf(w), region))
+              out.push({ pointer: w.pointer, region: regionOf(w), task: w.task, agent: w.agent, waiting: true })
+    }
+    return out
+  }
+
+  private reaches(from: Set<string>, target: string, graph: { wait: Wait; rows: Row[] }[]): boolean {
+    const seen = new Set<string>()
+    const stack = [...from]
+    while (stack.length > 0) {
+      const t = stack.pop()!
+      if (t === target) return true
+      if (seen.has(t)) continue
+      seen.add(t)
+      const i = graph.findIndex((g) => g.wait.task === t)
+      if (i < 0) continue
+      for (const b of this.blockersOf(t, graph[i]!.rows, graph.slice(0, i))) stack.push(b.task)
+    }
+    return false
+  }
+
+  private insertRows(rows: Row[]) {
     this.ctx.storage.transactionSync(() => {
       for (const r of rows) {
         this.sql.exec(
@@ -599,9 +752,45 @@ export class Repo extends DurableObject<Env> {
           r.blob,
           r.since,
         )
-        this.log('borrow', { task, agent: caller.name, pointer: r.pointer, kind: r.kind, region: regionOf(r), base: r.base })
+        this.log('borrow', { task: r.task, agent: r.agent, pointer: r.pointer, kind: r.kind, region: regionOf(r), base: r.base })
       }
     })
+  }
+
+  private async grant() {
+    const earlier: { wait: Wait; rows: Row[] }[] = []
+    for (const w of this.rows<Wait>(`SELECT * FROM waits ORDER BY id`)) {
+      let rows: Row[]
+      try {
+        rows = await this.resolve(w.task, w.agent, 'mut', JSON.parse(w.targets) as Resolved[])
+      } catch (e) {
+        if (!(e instanceof Refusal)) throw e
+        this.sql.exec(`DELETE FROM waits WHERE id = ?`, w.id)
+        this.remember(w.task, w.req, [e.status, { reason: e.reason, detail: e.detail }])
+        this.log('refuse', { task: w.task, wait: w.id, reason: e.reason })
+        this.notify(w.agent, { event: 'refused', task: w.task, wait: w.id, req: w.req, reason: e.reason, detail: e.detail })
+        continue
+      }
+      if (this.blockersOf(w.task, rows, earlier).length > 0) {
+        earlier.push({ wait: w, rows })
+        continue
+      }
+      this.sql.exec(`DELETE FROM waits WHERE id = ?`, w.id)
+      this.insertRows(rows)
+      const info = this.taskInfo({ role: 'agent', name: w.agent }, w.task)
+      this.remember(w.task, w.req, [200, info])
+      this.log('grant', { task: w.task, wait: w.id })
+      this.notify(w.agent, { event: 'granted', task: w.task, wait: w.id, req: w.req, borrows: info.borrows })
+    }
+  }
+
+  private cancelWait(caller: Caller, task: string, id: number) {
+    this.ownTask(caller, task)
+    const w = this.row<Wait>(`SELECT * FROM waits WHERE id = ? AND task = ?`, id, task)
+    if (!w) throw new Refusal(404, 'no-such-wait')
+    this.sql.exec(`DELETE FROM waits WHERE id = ?`, id)
+    this.remember(task, w.req, [409, { reason: 'cancelled' }])
+    this.log('cancel', { task, wait: id })
     return this.taskInfo(caller, task)
   }
 
@@ -897,6 +1086,10 @@ export class Repo extends DurableObject<Env> {
           this.sql.exec(`DELETE FROM pending WHERE id = ?`, p.id)
           this.sql.exec(`INSERT INTO ops (op, outcome) VALUES (?, ?)`, p.op, JSON.stringify(outcome))
           this.log('settle', { op: p.op, task, outcome: 'rejected' })
+        }
+        for (const w of this.rows<Wait>(`SELECT * FROM waits WHERE task = ?`, task)) {
+          this.sql.exec(`DELETE FROM waits WHERE id = ?`, w.id)
+          this.remember(task, w.req, [409, { reason: 'expired' }])
         }
         this.sql.exec(`DELETE FROM tasks WHERE task = ?`, task)
         this.log('expire', { task })

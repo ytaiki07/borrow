@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 
 import { lines, put, Repo } from '../test/client.ts'
-import { listen } from './events.ts'
+import { session } from '../test/session.ts'
 
 describe('pointers and tags', () => {
   test('a release pointer is promoted to a version of main by compare-and-swap and keeps its own history', async () => {
@@ -22,7 +22,7 @@ describe('pointers and tags', () => {
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L1-1' }])
     const v2 = (await repo.integrate('a1', 't1', 1, { 'a.txt': `zero\n${lines(4)}` })).body.versions.main
     await repo.task('a2', 't2')
-    const events = await listen(repo.path, 'a2')
+    const events = await session(repo.path, 'a2')
     await repo.borrow('a2', 't2', [
       { pointer: 'main', region: 'a.txt#L4-4' },
       { pointer: 'main', region: 'a.txt#L1-1' },
@@ -55,7 +55,7 @@ describe('checks', () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.call('admin', 'PUT', '/pointers/main/tags/protected')
     await repo.call('admin', 'PUT', '/conditions', { tag: 'protected', check: 'ci' })
-    const events = await listen(repo.path, 'a1')
+    const events = await session(repo.path, 'a1')
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const q = await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' }, 'main', 'op-ci')
@@ -99,7 +99,7 @@ describe('code freeze', () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
-    const events = await listen(repo.path, 'a1')
+    const events = await session(repo.path, 'a1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
     const frozen = await repo.call('admin', 'POST', '/pointers/main/freeze', {})

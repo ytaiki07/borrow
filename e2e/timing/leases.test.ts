@@ -3,7 +3,7 @@ import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test'
 import { describe, expect, test } from 'vitest'
 
 import { Repo } from '../../test/client.ts'
-import { listen } from '../events.ts'
+import { session } from '../../test/session.ts'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -28,7 +28,7 @@ async function keepAlive(repo: Repo, ms: number) {
 describe('leases', () => {
   test('when an agent stops sending heartbeats its borrows are revoked and another task can take them', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const events = await listen(repo.path, 'a1')
+    const events = await session(repo.path, 'a1')
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
@@ -53,7 +53,7 @@ describe('leases', () => {
 
   test('a borrow held longer than the limit is revoked as stalled even with heartbeats', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const events = await listen(repo.path, 'a1')
+    const events = await session(repo.path, 'a1')
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     await keepAlive(repo, 1400)
@@ -89,5 +89,23 @@ describe('freezes and time', () => {
     await afterAlarm(repo, 150)
     expect(await stored(repo, `SELECT name, version FROM pointers`)).toEqual([{ name: 'main', version: 2 }])
     expect(await stored(repo, `SELECT * FROM freezes`)).toEqual([])
+  })
+})
+
+describe('waiting and leases', () => {
+  test('when the holder stops sending heartbeats, the waiting task is granted what it held', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const s = await session(repo.path, 'a2')
+    await s.request({ type: 'borrow', task: 't2', req: 'w1', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
+    for (let i = 0; i < 4; i++) {
+      await sleep(150)
+      await s.request({ type: 'heartbeat', task: 't2', req: `h${i}` })
+    }
+    await runDurableObjectAlarm(stub(repo))
+    expect(await s.next((e) => e.event === 'granted')).toMatchObject({ task: 't2', req: 'w1' })
+    s.close()
   })
 })

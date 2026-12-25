@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 
 import { lines, Repo } from '../test/client.ts'
-import { listen } from './events.ts'
+import { session } from '../test/session.ts'
 
 describe('borrowing lines and integrating', () => {
   test('a task borrows lines, changes them and the pointer moves to a new version with the change', async () => {
@@ -92,7 +92,7 @@ describe('shared borrows and notices', () => {
   test('a task that read a file hears when another task changes it, and can integrate after reading again', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     const base = await repo.version()
-    const a1 = await listen(repo.path, 'a1')
+    const a1 = await session(repo.path, 'a1')
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'b.txt' }], 'shared')

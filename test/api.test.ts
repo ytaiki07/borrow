@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest'
 
 import { call, hashOf, lines, put, Repo } from './client.ts'
+import { session } from './session.ts'
 
 describe('authentication and roles', () => {
   test('a request without a known token is refused', async () => {
@@ -50,7 +51,10 @@ describe('borrowing', () => {
     expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L3-5' }])).status).toBe(200)
     const r = await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L5-6' }])
     expect(r.status).toBe(409)
-    expect(r.body).toEqual({ reason: 'busy', detail: { holders: [{ pointer: 'main', region: 'a.txt#L3-5', task: 't1', agent: 'agent-1' }] } })
+    expect(r.body).toEqual({
+      reason: 'busy',
+      detail: { holders: [{ pointer: 'main', region: 'a.txt#L3-5', task: 't1', agent: 'agent-1', waiting: false }], waiting: [] },
+    })
   })
 
   test('borrowing several regions takes none of them when one is busy', async () => {
@@ -230,5 +234,55 @@ describe('pointers, tags and freezes', () => {
     expect((await repo.call('admin', 'POST', '/pointers/main/move', { expect: 1, to: 1 })).body.reason).toBe('frozen')
     await repo.call('admin', 'DELETE', '/pointers/main/freeze')
     expect((await repo.call('admin', 'DELETE', '/pointers/main/freeze')).body.reason).toBe('not-frozen')
+  })
+})
+
+describe('waiting for borrows', () => {
+  test('a task already waiting cannot borrow anything else until the wait ends', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    await repo.call('a2', 'POST', '/tasks/t2/borrow', { targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
+    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])).body.reason).toBe('waiting')
+  })
+
+  test('a wait that would close a cycle of tasks waiting on each other is refused as a deadlock', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
+    const w1 = await repo.call('a1', 'POST', '/tasks/t1/borrow', { targets: [{ pointer: 'main', region: 'b.txt' }], wait: true })
+    expect(w1.status).toBe(202)
+    const w2 = await repo.call('a2', 'POST', '/tasks/t2/borrow', { targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
+    expect(w2.status).toBe(409)
+    expect(w2.body.reason).toBe('deadlock')
+  })
+
+  test('a & never waits, and only an existing wait of the task can be cancelled', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    await repo.task('a1', 't1')
+    const r = await repo.call('a1', 'POST', '/tasks/t1/borrow', { kind: 'shared', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
+    expect(r.body.reason).toBe('shared-never-waits')
+    expect((await repo.call('a1', 'DELETE', '/tasks/t1/waits/99')).body.reason).toBe('no-such-wait')
+  })
+
+  test('a message on the connection that is not JSON, of an unknown type or for no task is refused', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    await repo.task('a1', 't1')
+    const s = await session(repo.path, 'a1')
+    expect(await s.request('not json')).toMatchObject({ status: 400, body: { reason: 'bad-message' } })
+    expect(await s.request({ req: 'r1', type: 'dance', task: 't1' })).toMatchObject({ req: 'r1', status: 400, body: { reason: 'bad-message' } })
+    expect(await s.request({ req: 'r2', type: 'heartbeat' })).toMatchObject({ status: 400, body: { reason: 'bad-task' } })
+    expect(await s.request({ req: 'r3', type: 'heartbeat', task: 'nope' })).toMatchObject({ status: 404, body: { reason: 'no-such-task' } })
+    s.close()
+  })
+
+  test('a checker cannot use the connection to borrow', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const s = await session(repo.path, 'ci')
+    expect(await s.request({ req: 'r1', type: 'heartbeat', task: 't1' })).toMatchObject({ status: 403 })
+    s.close()
   })
 })

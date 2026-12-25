@@ -1,5 +1,5 @@
 ---------------------------- MODULE Borrow ----------------------------
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, FiniteSets, Sequences
 
 CONSTANTS Tasks, Pointers, Cells, NoTask
 
@@ -7,9 +7,9 @@ Regions == Pointers \X Cells
 
 Pending == [t : Tasks, p : Pointers, cells : SUBSET Cells, approved : BOOLEAN]
 
-VARIABLES held, alive, frozen, owner, queue
+VARIABLES held, alive, frozen, owner, queue, waiting, order
 
-vars == <<held, alive, frozen, owner, queue>>
+vars == <<held, alive, frozen, owner, queue, waiting, order>>
 
 TypeOK ==
   /\ held \in [Tasks -> SUBSET Regions]
@@ -17,6 +17,8 @@ TypeOK ==
   /\ frozen \subseteq Pointers
   /\ owner \in [Pointers -> [Cells -> Tasks \cup {NoTask}]]
   /\ queue \subseteq Pending
+  /\ waiting \in [Tasks -> SUBSET Regions]
+  /\ order \in Seq(Tasks)
 
 Init ==
   /\ held = [t \in Tasks |-> {}]
@@ -24,29 +26,85 @@ Init ==
   /\ frozen = {}
   /\ owner = [p \in Pointers |-> [c \in Cells |-> NoTask]]
   /\ queue = {}
+  /\ waiting = [t \in Tasks |-> {}]
+  /\ order = <<>>
+
+Position(t) == CHOOSE i \in 1..Len(order) : order[i] = t
+
+Before(u, t) == u \in {order[i] : i \in 1..Len(order)} /\ Position(u) < Position(t)
+
+Without(t) == SelectSeq(order, LAMBDA u : u # t)
+
+Blocks(t, u) ==
+  /\ t # u
+  /\ waiting[t] # {}
+  /\ \/ waiting[t] \cap held[u] # {}
+     \/ Before(u, t) /\ waiting[t] \cap waiting[u] # {}
+
+RECURSIVE Reach(_, _)
+Reach(S, k) == IF k = 0 THEN S ELSE Reach(S \cup {u \in Tasks : \E s \in S : Blocks(s, u)}, k - 1)
+
+Cycle == \E t \in Tasks : t \in Reach({u \in Tasks : Blocks(t, u)}, Cardinality(Tasks))
+
+Free(t, S) == \A u \in Tasks \ {t} : held[u] \cap S = {} /\ waiting[u] \cap S = {}
 
 Open(t) ==
   /\ t \notin alive
   /\ alive' = alive \cup {t}
-  /\ UNCHANGED <<held, frozen, owner, queue>>
+  /\ UNCHANGED <<held, frozen, owner, queue, waiting, order>>
 
 Borrow(t, S) ==
   /\ t \in alive
+  /\ waiting[t] = {}
   /\ S # {}
-  /\ \A u \in Tasks \ {t} : held[u] \cap S = {}
+  /\ Free(t, S)
   /\ held' = [held EXCEPT ![t] = @ \cup S]
+  /\ UNCHANGED <<alive, frozen, owner, queue, waiting, order>>
+
+Wait(t, S) ==
+  /\ t \in alive
+  /\ waiting[t] = {}
+  /\ S # {}
+  /\ S \cap held[t] = {}
+  /\ ~Free(t, S)
+  /\ waiting' = [waiting EXCEPT ![t] = S]
+  /\ order' = Append(order, t)
+  /\ UNCHANGED <<held, alive, frozen, owner, queue>>
+  /\ ~Cycle'
+
+Grant(t) ==
+  /\ waiting[t] # {}
+  /\ \A u \in Tasks \ {t} : held[u] \cap waiting[t] = {}
+  /\ \A u \in Tasks : Before(u, t) => waiting[u] \cap waiting[t] = {}
+  /\ held' = [held EXCEPT ![t] = @ \cup waiting[t]]
+  /\ waiting' = [waiting EXCEPT ![t] = {}]
+  /\ order' = Without(t)
   /\ UNCHANGED <<alive, frozen, owner, queue>>
+
+Cancel(t) ==
+  /\ waiting[t] # {}
+  /\ waiting' = [waiting EXCEPT ![t] = {}]
+  /\ order' = Without(t)
+  /\ UNCHANGED <<held, alive, frozen, owner, queue>>
 
 Release(t) ==
   /\ held[t] # {}
   /\ held' = [held EXCEPT ![t] = {}]
-  /\ UNCHANGED <<alive, frozen, owner, queue>>
+  /\ UNCHANGED <<alive, frozen, owner, queue, waiting, order>>
+
+Stall(t) ==
+  /\ held[t] # {}
+  /\ \A r \in held[t] : r[1] \notin frozen
+  /\ held' = [held EXCEPT ![t] = {}]
+  /\ UNCHANGED <<alive, frozen, owner, queue, waiting, order>>
 
 Expire(t) ==
   /\ t \in alive
   /\ alive' = alive \ {t}
   /\ held' = [held EXCEPT ![t] = {}]
   /\ queue' = {q \in queue : q.t # t}
+  /\ waiting' = [waiting EXCEPT ![t] = {}]
+  /\ order' = Without(t)
   /\ UNCHANGED <<frozen, owner>>
 
 Apply(t, p, C) ==
@@ -65,13 +123,13 @@ Integrate(t, p, C) ==
             /\ UNCHANGED <<held, owner>>
        ELSE /\ Apply(t, p, C)
             /\ UNCHANGED queue
-  /\ UNCHANGED <<alive, frozen>>
+  /\ UNCHANGED <<alive, frozen, waiting, order>>
 
 Approve(q) ==
   /\ q \in queue
   /\ ~q.approved
   /\ queue' = (queue \ {q}) \cup {[q EXCEPT !.approved = TRUE]}
-  /\ UNCHANGED <<held, alive, frozen, owner>>
+  /\ UNCHANGED <<held, alive, frozen, owner, waiting, order>>
 
 Settle(q) ==
   /\ q \in queue
@@ -80,17 +138,17 @@ Settle(q) ==
   /\ IF q.cells \subseteq Mine(q.t, q.p)
        THEN Apply(q.t, q.p, q.cells)
        ELSE UNCHANGED <<held, owner>>
-  /\ UNCHANGED <<alive, frozen>>
+  /\ UNCHANGED <<alive, frozen, waiting, order>>
 
 Freeze(p) ==
   /\ p \notin frozen
   /\ frozen' = frozen \cup {p}
-  /\ UNCHANGED <<held, alive, owner, queue>>
+  /\ UNCHANGED <<held, alive, owner, queue, waiting, order>>
 
 Unfreeze(p) ==
   /\ p \in frozen
   /\ frozen' = frozen \ {p}
-  /\ UNCHANGED <<held, alive, owner, queue>>
+  /\ UNCHANGED <<held, alive, owner, queue, waiting, order>>
 
 Changed(p, q) == {c \in Cells : owner[p][c] # owner[q][c]}
 
@@ -100,11 +158,11 @@ Move(p, q) ==
   /\ Changed(p, q) # {}
   /\ owner' = [owner EXCEPT ![p] = owner[q]]
   /\ held' = [t \in Tasks |-> held[t] \ ({p} \X Changed(p, q))]
-  /\ UNCHANGED <<alive, frozen, queue>>
+  /\ UNCHANGED <<alive, frozen, queue, waiting, order>>
 
 Next ==
-  \/ \E t \in Tasks : Open(t) \/ Release(t) \/ Expire(t)
-  \/ \E t \in Tasks, S \in SUBSET Regions : Borrow(t, S)
+  \/ \E t \in Tasks : Open(t) \/ Release(t) \/ Stall(t) \/ Expire(t) \/ Grant(t) \/ Cancel(t)
+  \/ \E t \in Tasks, S \in SUBSET Regions : Borrow(t, S) \/ Wait(t, S)
   \/ \E t \in Tasks, p \in Pointers, C \in SUBSET Cells : Integrate(t, p, C)
   \/ \E q \in queue : Approve(q) \/ Settle(q)
   \/ \E p \in Pointers : Freeze(p) \/ Unfreeze(p)
@@ -112,13 +170,25 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+Fairness ==
+  /\ \A t \in Tasks : WF_vars(Grant(t)) /\ SF_vars(Stall(t))
+  /\ \A p \in Pointers : WF_vars(Unfreeze(p))
+
+LiveSpec == Spec /\ Fairness
+
 NoOverlap == \A t, u \in Tasks : t # u => held[t] \cap held[u] = {}
 
-DeadHoldNothing == \A t \in Tasks \ alive : held[t] = {}
+DeadHoldNothing == \A t \in Tasks \ alive : held[t] = {} /\ waiting[t] = {}
 
 QueuedTasksAlive == \A q \in queue : q.t \in alive
 
 OnePendingPerTask == \A q, r \in queue : q.t = r.t => q = r
+
+NoWaitCycle == ~Cycle
+
+OrderIsWaiting ==
+  /\ {order[i] : i \in 1..Len(order)} = {t \in Tasks : waiting[t] # {}}
+  /\ Len(order) = Cardinality({t \in Tasks : waiting[t] # {}})
 
 WritesAreBorrowed ==
   [][\A p \in Pointers, c \in Cells :
@@ -132,4 +202,8 @@ FrozenChangesOnlyWhenApproved ==
 
 BorrowsSurviveFreezes ==
   [][\A t \in Tasks : (\E p \in Pointers : Freeze(p) \/ Unfreeze(p)) => held'[t] = held[t]]_vars
+
+WaitsEnd == \A t \in Tasks : waiting[t] # {} ~> waiting[t] = {}
+
+GrantedAsAsked == \A t \in Tasks : \A S \in SUBSET Regions : (waiting[t] = S /\ S # {}) ~> (S \subseteq held[t] \/ t \notin alive \/ waiting[t] = {})
 =============================================================================

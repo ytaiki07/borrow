@@ -34,7 +34,7 @@ bun run test
 
 - `bun run test`：MoonBit をビルドし、unit・e2e・e2e-timing を流す
 - `bun run check:proofs`：Lean の証明をビルドし、表を作り直し（コミット済みの表と食い違えば失敗）、MoonBit の実装と突き合わせる
-- `bun run check:spec`：TLC で仕様を検査する（16 コアで 1 分半、457 万状態）
+- `bun run check:spec`：TLC で仕様の安全性（`Borrow.cfg`）と活性（`Liveness.cfg`）を検査する
 - `bun run check`：型検査・テスト・証明・仕様をまとめて行う
 - `bun run deploy`：Cloudflare にデプロイする（`wrangler login` と R2 のバケット `borrow-objects` が要る）
 
@@ -76,14 +76,15 @@ echo '{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"c
 | `GET /repos/r/versions/n`、`/trees/h`    | 誰でも  | 版と木                                                                                                                                   |
 | `POST /repos/r/tasks`                    | agent   | `{ task }` でタスクを開く（リースを取る）                                                                                                |
 | `POST /repos/r/tasks/t/heartbeat`        | agent   | リースを延ばす。借用・統合・返却でも延びる                                                                                               |
-| `POST /repos/r/tasks/t/borrow`           | agent   | `{ kind?: 'mut' \| 'shared', targets: [{ pointer \| tag, region, base? }] }`。全部取るか何も取らない                                      |
+| `POST /repos/r/tasks/t/borrow`           | agent   | `{ kind?: 'mut' \| 'shared', targets: [{ pointer \| tag, region, base? }], wait?, req? }`。全部取るか何も取らない。`wait: true` なら空くまで待つ（`202`） |
+| `DELETE /repos/r/tasks/t/waits/n`        | agent   | 待っている借用を取り下げる                                                                                                               |
 | `POST /repos/r/tasks/t/release`          | agent   | `{ pointer? }` の借用を返す                                                                                                              |
 | `POST /repos/r/tasks/t/integrate`        | agent   | `{ op, pointer, base, changes: { path: hash \| null } }` か `{ op, parts: [...] }`（複数のポインターに 1 度に入れる）                     |
 | `GET /repos/r/pending`                   | checker | 待っている統合と、それぞれに足りない検査                                                                                                 |
 | `POST /repos/r/checks`                   | checker | `{ tree, name, passed }`。待っている統合を流し直す                                                                                       |
 | `POST /repos/r/pending/n/approve`        | admin   | 凍結中の統合を承認して通す                                                                                                               |
 | `GET /repos/r/log?after=n`               | 誰でも  | 状態を変えた出来事の記録（TLA+ の仕様とのトレースの突き合わせに使う）                                                                     |
-| `GET /repos/r/events`（WebSocket）       | 誰でも  | 自分の借用への通知：`changed`（`&` で読んだものが変わった）・`revoked`・`settled`（待っていた統合の結果）・`frozen`・`unfrozen`            |
+| `GET /repos/r/events`（WebSocket）       | 誰でも  | タスクのセッション。下の「接続」を参照                                                                                                   |
 
 ### 借用
 
@@ -92,6 +93,35 @@ echo '{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"c
 - `&` は読んだ版のファイルのハッシュを記録し、ほかのタスクがそこを変えると `changed` を送る。そのまま統合しようとすると `dependency-changed` で断る
 - バイナリ（先頭 8000 バイトに NUL を含む）、1 MiB を超えるもの、UTF-8 でないものは行で借りられず、ファイルごとに借りる
 - タグで借りる（`{ tag: 'supported', region }`）と、そのタグが付いたすべてのポインターの同じ領域を、全部取るか何も取らないかで取る
+
+### 接続
+
+エージェントはタスクを開いたら `GET /repos/r/events` に WebSocket でつなぎ、この接続でハートビートを送り、借用を出し、通知を受ける。ファイルの中身の put/get、借用の返却、統合は HTTP で行う。
+
+送るもの（JSON。`req` を付けると返事に同じ `req` が付く）：
+
+- `{ type: 'heartbeat', task }`：リースを延ばす
+- `{ type: 'borrow', task, req, targets, kind?, wait? }`：HTTP の `borrow` と同じ。`wait: true` なら、取れないときに待ちの列に入る
+- `{ type: 'cancel', task, wait }`：待っている借用を取り下げる
+
+届くもの：
+
+- `{ type: 'reply', req, status, body }`：送ったものへの返事（`status` は HTTP と同じ番号）
+- `granted`：待っていた借用が取れた（`borrows` に今持っている借用）
+- `refused`：待っている間に、借りようとした行が書き換えられた（`stale-base`）などで、取れなくなった
+- `changed`：`&` で読んだものが変わった
+- `revoked`：借用が取り消された（`why` は `expired`・`stalled`・`overwritten`）
+- `settled`：待っていた統合の結果
+- `frozen`・`unfrozen`：借用を持っているポインターが凍結された、または凍結が外れた
+
+待ちの決まり：
+
+- 待っている間は何も持たず、全部が空いた時点で全部を取る。持ったまま待つことはない
+- 先着順。待っている借用と重なる領域は、あとから来た借用（待つものも待たないものも）に渡さない。持ち主が返すかリースが切れれば、待っているものはいつか取れる
+- 待つと、待ちの輪（タスクが互いに相手の持つものか、先に並んでいるものを待つ）ができるときは、`deadlock` で断る。借用はそのまま残る
+- 1 つのタスクが待てるのは 1 つまでで、待っている間はほかの借用を出せない（`waiting`）
+- 行の範囲は、待ち始めたときの版の行番号で受け取り、取れたときの版に写して渡す。その間に範囲の内側が書き換えられたら `refused` になる
+- `req` が同じ再送は、待っている間は `waiting` を、取れたあとは取れた結果を返す。つなぎ直しても同じ `req` で確かめられる
 
 ### 統合
 
@@ -116,12 +146,13 @@ echo '{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"c
 ## 検証
 
 - **Lean**（`proofs/Proofs/Region.lean`）：`covers` が反射的で推移的、`overlaps` が対称、同じパス・同じ 1 行を含む 2 つの領域は必ず重なる（重ならない `&mut` どうしは同じ行を決して持たない）、重なる領域の祖先も重なる、行番号の写しが書き換えられた行の内側を写さない。`test/lean-conformance.test.ts` が、40 通りのパスと 33 通りの行の範囲付きの領域のすべての組み合わせ、2952 通りの行番号の写しで、MoonBit の実装が同じ答えを返すことを確かめる
-- **TLA+**（`spec/Borrow.tla`）：タスク 2 つ・ポインター 2 つ・セル 2 つで、開く・借りる・返す・リース切れ・統合・待ち・承認・凍結・凍結の解除・ポインターの移動のすべての組み合わせを調べる。不変条件は、違うタスクが同じポインターの同じセルを同時に `&mut` で持たない／リースの切れたタスクは何も持たない／待っている統合のタスクは生きている。性質は、ポインターの中身を変えるのはそのセルを持っていたタスクの統合かポインターの移動だけ／凍結中のポインターが変わるのは承認された統合だけ／凍結と解除は借用を変えない
+- **TLA+**（`spec/Borrow.tla`）：開く・借りる・待つ・取れる・取り下げる・返す・持ちすぎによる取り消し・リース切れ・統合・統合の待ち・承認・凍結・凍結の解除・ポインターの移動を状態遷移として書く
+  - `Borrow.cfg`（タスク 2 つ・ポインター 2 つ・セル 2 つ）の不変条件：違うタスクが同じポインターの同じセルを同時に `&mut` で持たない／リースの切れたタスクは何も持たず何も待たない／待っている統合のタスクは生きている／借用の待ちに輪がない。性質：ポインターの中身を変えるのはそのセルを持っていたタスクの統合かポインターの移動だけ／凍結中のポインターが変わるのは承認された統合だけ／凍結と解除は借用を変えない
+  - `Liveness.cfg`（タスク 3 つ・ポインター 1 つ・セル 2 つ）：凍結がいつかは外れ、持ちすぎた借用がいつかは取り消されるなら、待っている借用はいつか終わる（取れるか、取り下げるか、リースが切れる）
 
 ## 現時点の制限
 
 - 統合の前にテストを流すのは外の `checker` の役目で、サーバーは結果を記録するだけ。browser-runtime の統合器のような、まとめてテストして落ちたら半分に分ける処理や、先行してテストを始める処理はまだない
-- `&mut` が取れないときは `busy` で断るだけで、空くのを待つ列はない。持ち主は返ってくる `holders` に載る
 - 追記するファイル（CHANGELOG）や再生成するファイルの特別な扱い、`lend`（借用の一部を貸す）、断片で取る `&` はまだない
-- TLA+ の仕様は `MAX_BORROW_MS` による取り消しと行番号の写しを持たない。実装の記録（`/log`）を仕様と突き合わせるトレースの検証はまだない
+- TLA+ の仕様は行番号の写しを持たず、行を「セル」として扱う。実装の記録（`/log`）を仕様と突き合わせるトレースの検証はまだない
 - 行の差分は MoonBit の標準の Myers 差分で、git の差分とは hunk の切り方が違うことがある
