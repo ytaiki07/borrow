@@ -193,11 +193,11 @@ async function fulfil(io: Io, a: Attempt) {
           got.set(data, 1)
         }
       } else if (q.op === 'list') {
-        const all: { key: string; size: number; uploaded: number }[] = []
+        const all: { key: string; size: number; uploaded: number; encoding: string }[] = []
         let cursor: string | undefined
         do {
-          const page = await bucket!.list({ prefix: q.prefix!, cursor })
-          for (const o of page.objects) all.push({ key: o.key, size: o.size, uploaded: o.uploaded.getTime() })
+          const page = await bucket!.list({ prefix: q.prefix!, cursor, include: ['customMetadata'] })
+          for (const o of page.objects) all.push({ key: o.key, size: o.size, uploaded: o.uploaded.getTime(), encoding: o.customMetadata?.encoding ?? '' })
           cursor = page.truncated ? page.cursor : undefined
         } while (cursor)
         got = utf8(JSON.stringify(all))

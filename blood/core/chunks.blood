@@ -1,0 +1,165 @@
+namespace bcore
+
+// Content-defined chunks, as restic and borg cut large files: a gear hash rolls over the bytes and
+// a chunk ends where its low bits are all zero (but never before `min` bytes, and always at
+// `max`). An edit moves only the cuts near it, so the chunks of two versions of a large file are
+// mostly the same and are stored once. proofs/Proofs/Chunks.lean proves that the cuts split the
+// file into pieces of the allowed sizes, and test/lean-conformance.test.ts holds this code against
+// that model.
+
+@derive(Copy, Eq, Show)
+pub struct ChunkSizes {
+    min: u64,
+    // A chunk ends where `hash & mask == 0`: one cut every `mask + 1` bytes or so past `min`.
+    mask: u64,
+    max: u64,
+}
+
+// The sizes the command and the server use: chunks of 1 MiB to 4 MiB, 2 MiB on average.
+pub const CHUNKS: ChunkSizes = ChunkSizes { min: 1048576, mask: 1048575, max: 4194304 }
+
+// Files up to this size are one object; larger ones are a manifest of chunks.
+pub const WHOLE_LIMIT: u64 = 4194304
+
+// SplitMix64, which fills the gear table without a table of 256 constants in the source.
+pub fn splitmix(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9e3779b97f4a7c15u64)
+    let a = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    let b = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111ebu64)
+    b ^ (b >> 31)
+}
+
+pub fn gear_table() -> Vec<u64> {
+    let t: Vec<u64> = []
+    for i in 0..256u64 { t.push(splitmix(i)) }
+    t
+}
+
+// Where each chunk of `data` ends, the last being `data.len()`; none for empty data.
+pub fn chunk_ends(data: [u8], s: ChunkSizes) -> Vec<u64> {
+    let gear = gear_table()
+    let ends: Vec<u64> = []
+    let start: u64 = 0
+    let h: u64 = 0
+    for i in 0..data.len() {
+        h = (h << 1).wrapping_add(gear[data[i].to_u64()])
+        let len = i + 1 - start
+        if (len >= s.min && (h & s.mask) == 0) || len >= s.max {
+            ends.push(i + 1)
+            start = i + 1
+            h = 0
+        }
+    }
+    if start < data.len() { ends.push(data.len()) }
+    ends
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+// The manifest of a large file: its chunks, each named by its SHA-256.
+pub fn manifest_for(data: [u8]) -> Vec<u8> {
+    let chunks: Vec<Chunk> = []
+    let start: u64 = 0
+    for end in chunk_ends(data, CHUNKS) {
+        chunks.push(Chunk { hash: sha256_hex(data[start..end]), size: end - start })
+        start = end
+    }
+    manifest_of(chunks.view_of())
+}
+
+// What a version's tree calls a file: the SHA-256 of its bytes, or for a file larger than
+// WHOLE_LIMIT, the SHA-256 of its manifest.
+pub fn file_id(data: [u8]) -> str {
+    if data.len() <= WHOLE_LIMIT { sha256_hex(data) } else { sha256_hex(manifest_for(data).view_of()) }
+}
+
+// A manifest names the chunks of a large file in order: a first line that no text file has (it
+// starts with NUL, so the file reads as binary and is borrowed whole), then "<sha256> <size>" for
+// each chunk.
+pub const MANIFEST_MAGIC: str = "\u{0}borrow-chunks 1\n"
+
+@derive(Eq, Show)
+pub struct Chunk {
+    hash: str,
+    size: u64,
+}
+
+pub fn is_manifest(data: [u8]) -> bool {
+    let m = std.bytes.of_str(MANIFEST_MAGIC)
+    data.len() >= m.len() && std.bytes.eq(data[0..m.len()], m.view_of())
+}
+
+pub fn manifest_of(chunks: [Chunk]) -> Vec<u8> {
+    let s = MANIFEST_MAGIC.clone()
+    for c in chunks {
+        s.push(c.hash)
+        s.push(" ")
+        std.text.push_u64(mut s, c.size)
+        s.push("\n")
+    }
+    std.bytes.of_str(s)
+}
+
+priv fn hex_hash(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+// The chunks a manifest names, or none when it is not one or is malformed.
+pub fn parse_manifest(data: [u8]) -> Option<Vec<Chunk>> {
+    if !is_manifest(data) { return .None }
+    let m = std.bytes.of_str(MANIFEST_MAGIC).len()
+    let rest = data[m..data.len()]
+    if !std.bytes.is_valid_utf8(rest) { return .None }
+    let text = std.text.from_utf8_lossy(rest)
+    let out: Vec<Chunk> = []
+    let line = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 128 { return .None }
+        if c != '\n' {
+            line.push_byte(c)
+            continue
+        }
+        if line.len() < 66 || line.byte(64) != ' ' { return .None }
+        let hash = line[0..64].clone()
+        let digits = line[65..line.len()].clone()
+        if !hex_hash(hash) || digits.len() == 0 || digits.len() > 12 { return .None }
+        for j in 0..digits.len() { if digits.byte(j) < '0' || digits.byte(j) > '9' { return .None } }
+        let size = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        if size == 0 { return .None }
+        out.push(Chunk { hash, size })
+        line = ""
+    }
+    if line.len() > 0 || out.len() == 0 { return .None }
+    .Some(out)
+}
+
+test "chunks split data into pieces of the allowed sizes, and a manifest reads back" {
+    let s = ChunkSizes { min: 4, mask: 7, max: 16 }
+    let data: Vec<u8> = []
+    for i in 0..1000u64 { data.push((splitmix(i) & 255u64).to_u8()) }
+    let ends = chunk_ends(data.view_of(), s)
+    let start: u64 = 0
+    for k in 0..ends.len() {
+        let len = ends[k] - start
+        assert(len <= 16)
+        if k + 1 < ends.len() { assert(len >= 4) }
+        start = ends[k]
+    }
+    assert(start == 1000)
+    assert(chunk_ends([], s).len() == 0)
+    assert(splitmix(0) == 0xe220a8397b1dcdafu64)
+    let m = manifest_of([Chunk { hash: "ab".repeat(32), size: 5 }, Chunk { hash: "cd".repeat(32), size: 7 }])
+    assert(is_manifest(m.view_of()))
+    let back = parse_manifest(m.view_of()) ?? []
+    assert(back.len() == 2 && back[1].size == 7)
+    assert(parse_manifest(std.bytes.of_str("hello").view_of()).is_none())
+    assert(parse_manifest(std.bytes.of_str("${MANIFEST_MAGIC}é").view_of()).is_none())
+}

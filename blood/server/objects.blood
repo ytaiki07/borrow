@@ -6,6 +6,7 @@ namespace bserver
 pub const MAX_LINE_BYTES: u64 = 1048576
 priv const BINARY_PROBE: u64 = 8000
 priv const GZIP: str = "gzip"
+pub const MANIFEST: str = "manifest"
 
 pub fn sha256_hex(data: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(data))
@@ -68,6 +69,8 @@ pub struct Stored {
     hash: str,
     size: i64,
     uploaded: i64,
+    // "manifest" for the list of chunks of a large file (see blood/core/chunks.blood).
+    encoding: str,
 }
 
 pub struct Store {
@@ -96,6 +99,25 @@ pub fn Store.put(s: Store, data: [u8], hash: Option<str>) -> str needs { bhost.H
         put_object(s.key(h), "", data)
     }
     h
+}
+
+// Keeps a manifest as it is, marked so that `gc` knows to keep its chunks.
+pub fn Store.put_manifest(s: Store, data: [u8], hash: str) needs { bhost.Host } fails { Need } {
+    if s.has(hash)? { return }
+    put_object(s.key(hash), MANIFEST, data)
+}
+
+// Which of `hashes` the store does not have. Asks for all of them before waiting, so one round
+// trip answers them all.
+pub fn Store.missing(s: Store, hashes: [str]) -> Vec<str> needs { bhost.Host } fails { Need } {
+    let need = false
+    let out: Vec<str> = []
+    for h in hashes {
+        let there = try { s.has(h)? } catch { Need {} => { need = true; true } }
+        if !there { out.push(h.clone()) }
+    }
+    if need { fail Need {} }
+    out
 }
 
 // The bytes of an object, checked against its hash; .None when there is no such object.
@@ -128,6 +150,7 @@ pub fn Store.list(s: Store) -> Vec<Stored> needs { bhost.Host } fails { Need, Br
                 hash: key[prefix.len()..key.len()].clone(),
                 size: as_int(field(o, "size")) ?? 0,
                 uploaded: as_int(field(o, "uploaded")) ?? 0,
+                encoding: as_str(field(o, "encoding")) ?? "",
             })
         }
     }

@@ -82,3 +82,48 @@ describe('collecting garbage', () => {
     expect(await b.file('a.txt')).toBe('same\n')
   })
 })
+
+const MAGIC = '\u0000borrow-chunks 1\n'
+const manifest = async (...chunks: Uint8Array[]) => MAGIC + (await Promise.all(chunks.map(async (c) => `${await hashOf(c)} ${c.length}\n`))).join('')
+const bytes = (n: number, seed: number) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed * 7 + (i >> 3)) & 255)
+
+describe('large files as chunks', () => {
+  test('a manifest is taken only once all its chunks are there, and HEAD says what is stored', async () => {
+    const repo = new Repo()
+    const [a, b] = [bytes(3000, 1), bytes(5000, 2)]
+    const m = await manifest(a, b)
+    const mh = await hashOf(m)
+    const early = await objects(repo.path, 'PUT', mh, m)
+    expect([early.status, ((await early.json()) as { reason: string }).reason]).toEqual([409, 'missing-chunk'])
+    for (const c of [a, b]) expect((await objects(repo.path, 'PUT', await hashOf(c), c)).status).toBe(200)
+    expect((await objects(repo.path, 'HEAD', await hashOf(a))).status).toBe(200)
+    expect((await objects(repo.path, 'HEAD', await hashOf('nothing'))).status).toBe(404)
+    expect((await objects(repo.path, 'PUT', mh, m)).status).toBe(200)
+    expect((await stored(repo, mh))!.encoding).toBe('manifest')
+    expect(await (await objects(repo.path, 'GET', mh)).text()).toBe(m)
+  })
+
+  test('a manifest that does not list chunks properly, or lists one larger than 4 MiB, is refused', async () => {
+    const repo = new Repo()
+    const a = bytes(100, 3)
+    await objects(repo.path, 'PUT', await hashOf(a), a)
+    for (const bad of [MAGIC, `${MAGIC}zz 1\n`, `${MAGIC}é\n`, `${MAGIC}${await hashOf(a)} 100`, `${MAGIC}${await hashOf(a)} 0\n`, `${MAGIC}${await hashOf(a)} ${4 * 1024 * 1024 + 1}\n`]) {
+      const r = await objects(repo.path, 'PUT', await hashOf(bad), bad)
+      expect([r.status, ((await r.json()) as { reason: string }).reason], JSON.stringify(bad)).toEqual([400, 'bad-manifest'])
+    }
+  })
+
+  test('gc keeps the chunks of a manifest that a version names, and collects those of one nobody uses', async () => {
+    const repo = new Repo()
+    const [a, b, loose] = [bytes(2000, 4), bytes(2000, 5), bytes(2000, 6)]
+    for (const c of [a, b, loose]) await objects(repo.path, 'PUT', await hashOf(c), c)
+    const used = await manifest(a, b)
+    const unused = await manifest(loose)
+    for (const m of [used, unused]) await objects(repo.path, 'PUT', await hashOf(m), m)
+    expect((await repo.send('admin', 'init', { pointer: 'main', files: { 'big.bin': await hashOf(used) } })).status).toBe(200)
+    const r = await repo.send('admin', 'gc', { graceMs: 0 })
+    expect(r.body).toMatchObject({ deleted: 2, kept: 3 })
+    for (const kept of [used, a, b]) expect(await stored(repo, await hashOf(kept))).not.toBeNull()
+    for (const gone of [unused, loose]) expect(await stored(repo, await hashOf(gone))).toBeNull()
+  })
+})
