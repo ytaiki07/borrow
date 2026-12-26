@@ -93,7 +93,7 @@ borrow pull
 | `borrow switch <ポインター>` | 変更のない作業コピーを別のポインターの版にする |
 | `borrow remote [set-url <URL>]` | リポジトリの URL を見る・変える |
 
-- 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から）が使える。否定（`!`）はまだない
+- 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から、`!` で前の行が外したものを戻す）が使える。`.gitignore` と同じく最後に当てはまった行が決め、外したディレクトリの中は戻せない
 - 同じ行を変えていて `push` が断られたら、変更を控えて `borrow restore <パス>`、`borrow pull` して変え直す。マージの印は入れない
 
 ## API
