@@ -182,6 +182,9 @@ describe('reading the record', () => {
     const rest = (await repo.send('admin', 'log', { after: first[1].seq })).body
     expect(rest.map((e: any) => e.kind)).toEqual(['open', 'open'])
     for (const limit of [0, 1001, 1.5]) expect((await repo.send('admin', 'log', { limit })).body.reason).toBe('bad-limit')
+  })
+})
+
 describe('withdrawing a waiting integration', () => {
   test('the task can take back its own waiting integration, which then settles as withdrawn and keeps the borrows', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
