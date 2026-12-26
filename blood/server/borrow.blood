@@ -225,7 +225,7 @@ priv fn insert_rows(rows: [Borrow]) needs { bhost.Host } fails { Broken } {
                 aint(r.since),
             ],
         )?
-        log("borrow", jo([("task", jq(r.task)), ("agent", jq(r.agent)), ("pointer", jq(r.pointer)), ("kind", jq(r.kind)), ("region", jq(region_of(r))), ("base", ji(r.base))]))?
+        log("borrow", jo([("id", ji(last_id()?)), ("task", jq(r.task)), ("agent", jq(r.agent)), ("pointer", jq(r.pointer)), ("kind", jq(r.kind)), ("region", jq(region_of(r))), ("base", ji(r.base))]))?
     }
 }
 
@@ -362,7 +362,7 @@ pub fn release_borrows(task: str, pointer: Option<str>, why: str) needs { bhost.
 pub fn drop_borrow(b: Borrow, why: str, tell: bool) needs { bhost.Host } fails { Broken } {
     exec("DELETE FROM borrows WHERE id = ?", [aint(b.id)])?
     let kind = if why == "released" || why == "integrated" { "release" } else { "revoke" }
-    log(kind, jo([("task", jq(b.task)), ("pointer", jq(b.pointer)), ("kind", jq(b.kind)), ("region", jq(region_of(b))), ("why", jq(why))]))?
+    log(kind, jo([("id", ji(b.id)), ("task", jq(b.task)), ("pointer", jq(b.pointer)), ("kind", jq(b.kind)), ("region", jq(region_of(b))), ("why", jq(why))]))?
     if tell {
         notify(b.agent, jo([("event", jq("revoked")), ("task", jq(b.task)), ("pointer", jq(b.pointer)), ("region", jq(region_of(b))), ("why", jq(why))]))
     }

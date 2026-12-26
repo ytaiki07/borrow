@@ -291,6 +291,7 @@ pub fn receive(c: Ctx, caller: Caller, text: Option<str>) needs { bhost.Host } f
 
 pub fn alarm(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
     sweep(c)?
+    auto_gc(c)?
     drain()?
     try { grant()? } catch {
         Refusal { reason, .. } => fail Broken { message: "a wait could not be granted: $reason" },

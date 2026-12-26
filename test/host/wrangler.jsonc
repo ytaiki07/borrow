@@ -12,5 +12,5 @@
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Repo"] }],
   "r2_buckets": [{ "binding": "OBJECTS", "bucket_name": "borrow-objects" }],
   // Empty means the default (see blood/server/http.blood).
-  "vars": { "LEASE_MS": "", "MAX_BORROW_MS": "", "GC_GRACE_MS": "", "MAX_OBJECT_BYTES": "" }
+  "vars": { "LEASE_MS": "", "MAX_BORROW_MS": "", "GC_GRACE_MS": "", "MAX_OBJECT_BYTES": "", "GC_INTERVAL_MS": "" }
 }

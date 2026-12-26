@@ -13,10 +13,12 @@ pub struct Settings {
     max_borrow_ms: i64,
     gc_grace_ms: i64,
     max_object_bytes: i64,
+    // How often each repository runs `gc` by itself; 0 turns that off.
+    gc_interval_ms: i64,
 }
 
 pub fn Settings.defaults() -> Settings {
-    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 104857600 }
+    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 104857600, gc_interval_ms: 86400000 }
 }
 
 pub struct SettingsError {
@@ -51,6 +53,7 @@ pub fn read_settings(env: std.json.Value) -> Settings fails { SettingsError } {
         max_borrow_ms: whole(as_str(field(env, "MAX_BORROW_MS")), "MAX_BORROW_MS", d.max_borrow_ms, 1, MAX_SAFE_INTEGER)?,
         gc_grace_ms: whole(as_str(field(env, "GC_GRACE_MS")), "GC_GRACE_MS", d.gc_grace_ms, 0, MAX_SAFE_INTEGER)?,
         max_object_bytes: whole(as_str(field(env, "MAX_OBJECT_BYTES")), "MAX_OBJECT_BYTES", d.max_object_bytes, 1, 2147483647)?,
+        gc_interval_ms: whole(as_str(field(env, "GC_INTERVAL_MS")), "GC_INTERVAL_MS", d.gc_interval_ms, 0, MAX_SAFE_INTEGER)?,
     }
 }
 
@@ -86,6 +89,7 @@ pub fn Settings.to_json(s: Settings) -> str {
         ("maxBorrowMs", ji(s.max_borrow_ms)),
         ("gcGraceMs", ji(s.gc_grace_ms)),
         ("maxObjectBytes", ji(s.max_object_bytes)),
+        ("gcIntervalMs", ji(s.gc_interval_ms)),
     ])
 }
 

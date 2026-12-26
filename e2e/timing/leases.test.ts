@@ -104,4 +104,18 @@ describe('waiting and leases', () => {
     await runDurableObjectAlarm(stub(repo))
     expect(await s.next((e) => e.event === 'granted')).toMatchObject({ task: 't2', req: 'w1' })
   })
+
+  test('a repository runs gc by itself once GC_INTERVAL_MS has passed since the last one', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    await repo.put('never integrated\n')
+    await afterAlarm(repo, 300)
+    expect((await stored<{ kind: string }>(repo, `SELECT kind FROM log`)).map((e) => e.kind)).not.toContain('gc')
+    await afterAlarm(repo, 2000)
+    const log = await stored<{ kind: string; data: string }>(repo, `SELECT kind, data FROM log WHERE kind = 'gc'`)
+    expect(log).toHaveLength(1)
+    // The grace (GC_GRACE_MS, a day by default) still keeps what was uploaded just now.
+    expect(JSON.parse(log[0]!.data)).toMatchObject({ objects: 0 })
+    await afterAlarm(repo, 300)
+    expect(await stored(repo, `SELECT kind FROM log WHERE kind = 'gc'`)).toHaveLength(1)
+  })
 })
