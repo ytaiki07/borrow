@@ -1,0 +1,57 @@
+namespace bcli
+
+// A repository is named by the URL of its WebSocket route: http(s)://host[:port][/prefix]/repos/<name>.
+pub struct Address {
+    url: str,
+    server: str,
+    repo: str,
+}
+
+pub fn is_repo_name(s: view str) -> bool {
+    if s.len() == 0 || s.len() > 128 || s.byte(0) == '.' { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn parse_address(raw: str) -> Address fails { Fail } {
+    let bad = "not a repository URL: $raw (expected http(s)://host/repos/<name>)"
+    let rest_at: u64 = if raw.starts_with("https://") { 8 } else if raw.starts_with("http://") { 7 } else { fail usage(bad) }
+    let trimmed_end = raw.len()
+    while trimmed_end > rest_at && raw.byte(trimmed_end - 1) == '/' { trimmed_end = trimmed_end - 1 }
+    let s: view str = raw[0..trimmed_end]
+    // The last "/repos/" splits the server from the name.
+    let marker = "/repos/"
+    let found: u64 = 0
+    let has = false
+    let i = rest_at
+    while i + marker.len() <= s.len() {
+        if s[i..i + marker.len()] == marker {
+            found = i
+            has = true
+        }
+        i = i + 1
+    }
+    if !has { fail usage(bad) }
+    let name: view str = s[found + marker.len()..s.len()]
+    if !is_repo_name(name) { fail usage(bad) }
+    let host_end = found
+    let slash = rest_at
+    while slash < found && s.byte(slash) != '/' { slash = slash + 1 }
+    if slash == rest_at { fail usage(bad) }
+    let server: str = s[0..host_end].clone()
+    Address { url: "$server/repos/$name", server, repo: name.to_owned() }
+}
+
+test "repository URLs" {
+    let a = parse_address("http://127.0.0.1:8787/repos/demo")?
+    assert a.server == "http://127.0.0.1:8787" && a.repo == "demo" && a.url == "http://127.0.0.1:8787/repos/demo"
+    let b = parse_address("https://x.example/borrow/repos/app/")?
+    assert b.server == "https://x.example/borrow" && b.repo == "app"
+    for bad in ["ftp://x/repos/a", "http://x/a", "http://x/repos/.hidden", "http:///repos/a", "http://x/repos/a/b"] {
+        assert (try { let _ = parse_address(bad)?; false } catch { Fail { .. } => true })
+    }
+}

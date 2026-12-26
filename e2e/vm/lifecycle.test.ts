@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 
 import { Repo } from '../../test/client.ts'
 import { vmTarget } from '../../test/targets/vm.ts'
-import { run, start, tempDir, TOKENS, type Server } from '../../test/vm/server.ts'
+import { bun, run, start, tempDir, TOKENS, type Server } from '../../test/vm/server.ts'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => {
@@ -46,13 +46,32 @@ describe('a server on a machine of its own', () => {
     expect(second.output()).toContain('"repositories":1')
   })
 
+  test('a repository stored before versions had messages opens, keeps its versions and takes messages from then on', async () => {
+    const data = await dir()
+    const first = await server(data)
+    const repo = await Repo.create({ 'a.txt': 'a\n' }, 'main', vmTarget(first.url, data))
+    await first.stop()
+    const script = `const { Database } = require('bun:sqlite'); new Database(process.argv[1]).exec('ALTER TABLE versions DROP COLUMN message')`
+    const old = await bun(['-e', script, join(data, 'repos', `${repo.name}.sqlite`)])
+    expect(old.code).toBe(0)
+
+    const second = await server(data)
+    const again = at(second, repo.name)
+    expect((await again.send('a1', 'version', { version: 1 })).body.message).toBeNull()
+    await again.task('a1', 't1')
+    await again.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const changes = { 'a.txt': await again.put('b\n') }
+    const r = await again.send('a1', 'integrate', { task: 't1', op: 'op-1', pointer: 'main', base: 1, changes, message: 'after the upgrade' })
+    expect((await again.send('a1', 'version', { version: r.body.versions.main })).body.message).toBe('after the upgrade')
+  })
+
   test('a timed freeze set before a restart still lifts itself afterwards, with nobody sending anything', async () => {
     const data = await dir()
     const first = await server(data)
     const repo = await Repo.create({ 'a.txt': 'a\n' }, 'main', vmTarget(first.url, data))
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    const until = Temporal.Now.instant().add({ milliseconds: 1500 }).toString()
+    const until = new Date(Date.now() + 1500).toISOString()
     await repo.send('admin', 'freeze', { pointer: 'main', until })
     expect((await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' }, 'main', 'op-1')).body.reason).toBe('frozen')
     await first.stop()

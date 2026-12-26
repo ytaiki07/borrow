@@ -12,7 +12,7 @@ import {
   regionPath,
   splice,
   touchesInside,
-} from '../generated/core.js'
+} from './regions.ts'
 
 export type { Caller, Role } from './host.ts'
 
@@ -80,7 +80,13 @@ interface Part {
   pointer: string
   base: number
   changes: Record<string, string | null>
+  message?: string
 }
+
+const MAX_MESSAGE_LENGTH = 4096
+
+// Repositories created before versions had a message gain the column here; the statement fails harmlessly once it exists.
+const MIGRATIONS = [`ALTER TABLE versions ADD COLUMN message TEXT`]
 
 interface Pending {
   id: number
@@ -123,7 +129,7 @@ const now = () => Temporal.Now.instant().epochMilliseconds
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS trees (hash TEXT PRIMARY KEY, files TEXT NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER, tree TEXT NOT NULL, task TEXT, agent TEXT, at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER, tree TEXT NOT NULL, task TEXT, agent TEXT, at INTEGER NOT NULL, message TEXT)`,
   `CREATE TABLE IF NOT EXISTS pointers (name TEXT PRIMARY KEY, version INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS tags (pointer TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (pointer, tag))`,
   `CREATE TABLE IF NOT EXISTS freezes (pointer TEXT PRIMARY KEY, paths TEXT NOT NULL, borrow TEXT NOT NULL, until INTEGER, since INTEGER NOT NULL)`,
@@ -148,6 +154,11 @@ export class Repo {
 
   constructor(private readonly host: Host) {
     for (const statement of SCHEMA) this.sql.exec(statement)
+    for (const statement of MIGRATIONS) {
+      try {
+        this.sql.exec(statement)
+      } catch {}
+    }
   }
 
   private get sql() {
@@ -474,7 +485,7 @@ export class Repo {
     const paths = body.paths === undefined ? [''] : strings(body.paths, 'paths').map((s) => pathRegion(s))
     const borrow = body.borrow ?? 'allow'
     if (borrow !== 'allow' && borrow !== 'reject') throw new Refusal(400, 'bad-borrow-policy')
-    const until = body.until === undefined ? null : Temporal.Instant.from(str(body.until, 'until')).epochMilliseconds
+    const until = body.until === undefined ? null : instantMs(body.until)
     this.host.transaction(() => {
       this.sql.exec(
         `INSERT INTO freezes (pointer, paths, borrow, until, since) VALUES (?, ?, ?, ?, ?)`,
@@ -549,7 +560,7 @@ export class Repo {
   }
 
   private version(id: number) {
-    const v = this.row<{ id: number; parent: number | null; tree: string; task: string | null; agent: string | null; at: number }>(
+    const v = this.row<{ id: number; parent: number | null; tree: string; task: string | null; agent: string | null; at: number; message: string | null }>(
       `SELECT * FROM versions WHERE id = ?`,
       id,
     )
@@ -636,7 +647,9 @@ export class Repo {
       const done = this.row<{ outcome: string }>(`SELECT outcome FROM ops WHERE op = ?`, `borrow:${task}:${req}`)
       if (done) return JSON.parse(done.outcome) as [number, unknown]
       const waiting = this.row<Wait>(`SELECT * FROM waits WHERE req = ?`, req)
-      if (waiting) return [202, { status: 'waiting', wait: waiting.id, req }]
+      if (waiting && waiting.task === task) return [202, { status: 'waiting', wait: waiting.id, req }]
+      // A req names one request of one task; another task's wait must not answer for it.
+      if (waiting) throw new Refusal(409, 'req-in-use')
     }
     if (this.row(`SELECT 1 FROM waits WHERE task = ?`, task)) throw new Refusal(409, 'waiting')
     const kind = body.kind ?? 'mut'
@@ -665,6 +678,11 @@ export class Repo {
     const id = this.row<{ id: number }>(`SELECT last_insert_rowid() AS id`)!.id
     this.log('wait', { task, wait: id, regions: rows.map((r) => `${r.pointer}:${regionOf(r)}`) })
     return [202, { status: 'waiting', wait: id, req, blockers }]
+  }
+
+  private rememberOutcome(task: string, op: string, outcome: Outcome) {
+    this.sql.exec(`INSERT OR REPLACE INTO ops (op, outcome) VALUES (?, ?)`, opKey(task, op), JSON.stringify(outcome))
+    this.sql.exec(`INSERT OR IGNORE INTO ops (op, outcome) VALUES (?, ?)`, opOwnerKey(op), task)
   }
 
   private remember(task: string, req: string | null, outcome: [number, unknown]): [number, unknown] {
@@ -847,21 +865,32 @@ export class Repo {
 
   private async integrate(caller: Caller, task: string, body: Record<string, unknown>): Promise<Outcome> {
     const op = str(body.op, 'op')
-    const done = this.row<{ outcome: string }>(`SELECT outcome FROM ops WHERE op = ?`, op)
+    const done = this.row<{ outcome: string }>(`SELECT outcome FROM ops WHERE op = ?`, opKey(task, op))
     if (done) return JSON.parse(done.outcome) as Outcome
     const queued = this.row<Pending>(`SELECT * FROM pending WHERE op = ?`, op)
-    if (queued) return { status: 'queued', reason: queued.reason as 'frozen' | 'checks', pending: queued.id, trees: JSON.parse(queued.trees) }
+    if (queued && queued.task === task)
+      return { status: 'queued', reason: queued.reason as 'frozen' | 'checks', pending: queued.id, trees: JSON.parse(queued.trees) }
+    const owner = this.row<{ outcome: string }>(`SELECT outcome FROM ops WHERE op = ?`, opOwnerKey(op))
+    if (queued || (owner && owner.outcome !== task)) throw new Refusal(409, 'op-in-use')
+    // Outcomes stored before ops were kept per task are still answered as they were.
+    const legacy = this.row<{ outcome: string }>(`SELECT outcome FROM ops WHERE op = ?`, op)
+    if (legacy) return JSON.parse(legacy.outcome) as Outcome
+    // A task has at most one integration waiting (OnePendingPerTask in spec/Borrow.tla).
+    const waiting = this.row<Pending>(`SELECT * FROM pending WHERE task = ?`, task)
+    if (waiting) throw new Refusal(409, 'already-pending', { pending: waiting.id })
     this.touch(caller, task)
     const parts = this.parts(body)
     const outcome = await this.attempt(op, task, caller.name, parts, false)
     if (outcome.status === 'queued') return outcome
-    this.sql.exec(`INSERT INTO ops (op, outcome) VALUES (?, ?)`, op, JSON.stringify(outcome))
+    this.rememberOutcome(task, op, outcome)
     return outcome
   }
 
   private parts(body: Record<string, unknown>): Part[] {
     const raw = Array.isArray(body.parts) ? body.parts : [{ pointer: body.pointer, base: body.base, changes: body.changes }]
     if (raw.length === 0) throw new Refusal(400, 'bad-parts')
+    const message = body.message
+    if (message !== undefined && (typeof message !== 'string' || message.length > MAX_MESSAGE_LENGTH)) throw new Refusal(400, 'bad-commit-message')
     const seen = new Set<string>()
     return raw.map((p: Record<string, unknown>) => {
       const pointer = str(p.pointer, 'pointer')
@@ -875,7 +904,7 @@ export class Repo {
         if (hash !== null && (typeof hash !== 'string' || !isHash(hash))) throw new Refusal(400, 'bad-hash', { path })
         changes[path] = hash as string | null
       }
-      return { pointer, base: num(p.base, 'base'), changes }
+      return message === undefined || message === '' ? { pointer, base: num(p.base, 'base'), changes } : { pointer, base: num(p.base, 'base'), changes, message }
     })
   }
 
@@ -898,11 +927,20 @@ export class Repo {
       if (failed.length > 0) return { status: 'rejected', reason: 'check-failed', detail: { pointer: pl.pointer, failed } }
       if (missing.length > 0) return this.enqueue(op, task, agent, parts, 'checks', trees)
     }
+    const message = parts[0]?.message ?? null
     const remaps = await Promise.all(plans.map((pl) => this.remapPlan(pl.pointer, pl.changed, task)))
     const versions: Record<string, number> = {}
     this.host.transaction(() => {
       plans.forEach((pl, i) => {
-        this.sql.exec(`INSERT INTO versions (parent, tree, task, agent, at) VALUES (?, ?, ?, ?, ?)`, pl.from, pl.tree, task, agent, now())
+        this.sql.exec(
+          `INSERT INTO versions (parent, tree, task, agent, at, message) VALUES (?, ?, ?, ?, ?, ?)`,
+          pl.from,
+          pl.tree,
+          task,
+          agent,
+          now(),
+          message,
+        )
         const id = this.row<{ id: number }>(`SELECT last_insert_rowid() AS id`)!.id
         this.sql.exec(`UPDATE pointers SET version = ? WHERE name = ?`, id, pl.pointer)
         versions[pl.pointer] = id
@@ -1068,7 +1106,7 @@ export class Repo {
     }
     if (outcome.status === 'queued') return outcome
     this.sql.exec(`DELETE FROM pending WHERE id = ?`, p.id)
-    this.sql.exec(`INSERT INTO ops (op, outcome) VALUES (?, ?)`, p.op, JSON.stringify(outcome))
+    this.rememberOutcome(p.task, p.op, outcome)
     this.log('settle', { op: p.op, task: p.task, outcome: outcome.status })
     this.notify(p.agent, { event: 'settled', task: p.task, op: p.op, outcome })
     return outcome
@@ -1111,7 +1149,7 @@ export class Repo {
         for (const p of this.rows<Pending>(`SELECT * FROM pending WHERE task = ?`, task)) {
           const outcome: Outcome = { status: 'rejected', reason: 'expired' }
           this.sql.exec(`DELETE FROM pending WHERE id = ?`, p.id)
-          this.sql.exec(`INSERT INTO ops (op, outcome) VALUES (?, ?)`, p.op, JSON.stringify(outcome))
+          this.rememberOutcome(task, p.op, outcome)
           this.log('settle', { op: p.op, task, outcome: 'rejected' })
         }
         for (const w of this.rows<Wait>(`SELECT * FROM waits WHERE task = ?`, task)) {
@@ -1172,6 +1210,20 @@ function files(v: unknown): Files {
   }
   return out
 }
+
+function instantMs(v: unknown): number {
+  if (typeof v !== 'string') throw new Refusal(400, 'bad-until')
+  try {
+    return Temporal.Instant.from(v).epochMilliseconds
+  } catch {
+    throw new Refusal(400, 'bad-until')
+  }
+}
+
+// Integrations remember their outcome under the task as well as the op, so a task that happens to
+// reuse another task's op is refused instead of being handed that task's outcome.
+const opKey = (task: string, op: string) => `integrate:${task}:${op}`
+const opOwnerKey = (op: string) => `integrate-owner:${op}`
 
 function parseJson(raw: string): unknown {
   try {

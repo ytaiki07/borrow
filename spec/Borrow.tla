@@ -87,15 +87,18 @@ Cancel(t) ==
   /\ order' = Without(t)
   /\ UNCHANGED <<held, alive, frozen, owner, queue>>
 
-Release(t) ==
-  /\ held[t] # {}
-  /\ held' = [held EXCEPT ![t] = {}]
+\* `release` returns the borrows on one pointer, or on all of them (P = Pointers).
+Release(t, P) ==
+  /\ P # {}
+  /\ \E r \in held[t] : r[1] \in P
+  /\ held' = [held EXCEPT ![t] = {r \in @ : r[1] \notin P}]
   /\ UNCHANGED <<alive, frozen, owner, queue, waiting, order>>
 
-Stall(t) ==
-  /\ held[t] # {}
-  /\ \A r \in held[t] : r[1] \notin frozen
-  /\ held' = [held EXCEPT ![t] = {}]
+\* A borrow held too long is taken back on its own, unless its pointer is frozen.
+Stall(t, r) ==
+  /\ r \in held[t]
+  /\ r[1] \notin frozen
+  /\ held' = [held EXCEPT ![t] = @ \ {r}]
   /\ UNCHANGED <<alive, frozen, owner, queue, waiting, order>>
 
 Expire(t) ==
@@ -152,26 +155,37 @@ Unfreeze(p) ==
 
 Changed(p, q) == {c \in Cells : owner[p][c] # owner[q][c]}
 
-Move(p, q) ==
+Shift(p, q) ==
   /\ p # q
-  /\ p \notin frozen
   /\ Changed(p, q) # {}
   /\ owner' = [owner EXCEPT ![p] = owner[q]]
   /\ held' = [t \in Tasks |-> held[t] \ ({p} \X Changed(p, q))]
   /\ UNCHANGED <<alive, frozen, queue, waiting, order>>
 
+Move(p, q) ==
+  /\ p \notin frozen
+  /\ Shift(p, q)
+
+\* `move` with `approved: true`: an admin moves a frozen pointer on purpose.
+ApprovedMove(p, q) ==
+  /\ p \in frozen
+  /\ Shift(p, q)
+
 Next ==
-  \/ \E t \in Tasks : Open(t) \/ Release(t) \/ Stall(t) \/ Expire(t) \/ Grant(t) \/ Cancel(t)
+  \/ \E t \in Tasks : Open(t) \/ Expire(t) \/ Grant(t) \/ Cancel(t)
+  \/ \E t \in Tasks, P \in SUBSET Pointers : Release(t, P)
+  \/ \E t \in Tasks, r \in Regions : Stall(t, r)
   \/ \E t \in Tasks, S \in SUBSET Regions : Borrow(t, S) \/ Wait(t, S)
   \/ \E t \in Tasks, p \in Pointers, C \in SUBSET Cells : Integrate(t, p, C)
   \/ \E q \in queue : Approve(q) \/ Settle(q)
   \/ \E p \in Pointers : Freeze(p) \/ Unfreeze(p)
-  \/ \E p, q \in Pointers : Move(p, q)
+  \/ \E p, q \in Pointers : Move(p, q) \/ ApprovedMove(p, q)
 
 Spec == Init /\ [][Next]_vars
 
 Fairness ==
-  /\ \A t \in Tasks : WF_vars(Grant(t)) /\ SF_vars(Stall(t))
+  /\ \A t \in Tasks : WF_vars(Grant(t))
+  /\ \A t \in Tasks, r \in Regions : SF_vars(Stall(t, r))
   /\ \A p \in Pointers : WF_vars(Unfreeze(p))
 
 LiveSpec == Spec /\ Fairness
@@ -198,7 +212,9 @@ WritesAreBorrowed ==
 
 FrozenChangesOnlyWhenApproved ==
   [][\A p \in frozen \cap frozen' :
-       owner'[p] # owner[p] => \E q \in queue : q.p = p /\ q.approved /\ q \notin queue']_vars
+       owner'[p] # owner[p] =>
+         \/ \E q \in queue : q.p = p /\ q.approved /\ q \notin queue'
+         \/ \E q \in Pointers : ApprovedMove(p, q)]_vars
 
 BorrowsSurviveFreezes ==
   [][\A t \in Tasks : (\E p \in Pointers : Freeze(p) \/ Unfreeze(p)) => held'[t] = held[t]]_vars

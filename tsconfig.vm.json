@@ -4,5 +4,5 @@
     "types": ["bun"],
     "paths": { "#target": ["./test/targets/vm.ts"] }
   },
-  "include": ["src/core", "src/vm", "src/generated", "test/targets/vm.ts", "test/vm", "e2e/vm", "test/vm-global-setup.ts"]
+  "include": ["src/core", "src/vm", "src/cli", "src/generated", "test/targets/vm.ts", "test/vm", "e2e/vm", "test/vm-global-setup.ts"]
 }

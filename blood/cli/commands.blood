@@ -1,0 +1,245 @@
+namespace bcli
+
+pub const USAGE: str = "usage (git-like):
+  borrow login <server-url>                  save a token for a server (read from stdin)
+  borrow init <repo-url> [-p <pointer>]      create a repository from the current directory (admin token)
+  borrow clone <repo-url> [<dir>] [-p <pointer>]
+                                             download a pointer's version into a new working copy
+  borrow status                              show what changed here since the version you have
+  borrow diff [<path>...]                    show the changed lines
+  borrow pull                                bring the working copy up to the pointer's latest version
+  borrow push [-m <message>] [--wait]        borrow exactly what you changed, integrate it, and update
+  borrow hold <region>... [--wait]           borrow regions before editing them and keep them until pushed
+  borrow restore <path>...                   throw away local changes under these paths
+  borrow log [-n <count>]                    show the versions of the pointer
+  borrow pointers                            list the pointers
+  borrow switch <pointer>                    move a clean working copy to another pointer
+  borrow remote [set-url <repo-url>]         show or change the repository URL
+"
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    let l = line.clone()
+    l.push("\n")
+    try { std.sys.Stdio.write_out(std.bytes.of_str(l).view_of())? } catch { _ => () }
+}
+
+pub fn warn(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+pub struct Args {
+    args: Vec<str>,
+    flags: std.OrderedMap<str, str>,
+}
+
+priv fn among(xs: [str], x: str) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+pub fn parse_args(argv: [str], with_value: [str], boolean: [str]) -> Args fails { Fail } {
+    let args: Vec<str> = []
+    let flags = std.OrderedMap.new<str, str>()
+    let i: u64 = 0
+    let rest = false
+    while i < argv.len() {
+        let a = argv[i].clone()
+        if rest || !a.starts_with("-") || a == "-" {
+            args.push(a)
+        } else if a == "--" {
+            rest = true
+        } else if among(with_value, a) {
+            if i + 1 >= argv.len() { fail usage("$a needs a value") }
+            flags.insert(a, argv[i + 1].clone())
+            i = i + 1
+        } else if among(boolean, a) {
+            flags.insert(a, "")
+        } else {
+            fail usage("unknown option $a")
+        }
+        i = i + 1
+    }
+    Args { args, flags }
+}
+
+pub fn Args.flag(a: Args, short: str, long: str) -> Option<str> {
+    if a.flags.get_cloned(short) is .Some(v) { return .Some(v) }
+    a.flags.get_cloned(long)
+}
+
+pub fn Args.has(a: Args, name: str) -> bool {
+    a.flags.contains(name)
+}
+
+priv fn new_task() -> str needs { std.sys.Random } fails { Fail } {
+    let b = try { std.sys.Random.bytes(6)? } catch { _ => fail oops("could not get random bytes") }
+    "cli-${std.enc.hex_str(b.view_of())}"
+}
+
+priv fn version_files(mut s: Session, version: u64) -> std.OrderedMap<str, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {
+    let o = std.json.object()
+    o.push("version", jnum(version))
+    let body = s.must("version", move o)?
+    jfiles(jget(body, "files") ?? std.json.Value.Null)
+}
+
+priv fn pointer_version(mut s: Session, pointer: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {
+    let o = std.json.object()
+    o.push("pointer", jstr(pointer))
+    let body = s.must("pointer", move o)?
+    jint(body, "version") ?? 0
+}
+
+// One request on a connection of its own.
+pub fn call(r: Remote, kind: str, move fields: std.json.ObjectBuilder) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fail } {
+    let s = Session.open(r)?
+    defer Session.close(move s)
+    s.send(kind, move fields)?
+}
+
+// A pointer's version and its files.
+pub fn fetch_pointer(r: Remote, pointer: str) -> (u64, std.OrderedMap<str, str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fail } {
+    let s = Session.open(r)?
+    defer Session.close(move s)
+    let version = pointer_version(mut s, pointer)?
+    (version, version_files(mut s, version)?)
+}
+
+pub struct Moved {
+    written: u64,
+    removed: u64,
+}
+
+// Moves the working copy to `target`. A file counts as untouched when it still has the hash it
+// had in `reference`; only untouched files are rewritten. A file changed both here and in
+// `target` stops the whole update before anything is written.
+pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, reference: std.OrderedMap<str, str>) -> Moved
+    needs { std.sys.Fs, http.Client } fails { Fail } {
+    let local = w.scan()?.files
+    let paths: Vec<str> = []
+    target.for_each { k, _v => paths.push(k.clone()) }
+    reference.for_each { k, _v => if !target.contains(k) { paths.push(k.clone()) } }
+    local.for_each { k, _v => if !target.contains(k) && !reference.contains(k) { paths.push(k.clone()) } }
+    paths.sort()
+    let write: Vec<str> = []
+    let remove: Vec<str> = []
+    let conflicts: Vec<str> = []
+    for p in paths {
+        let l = local.get_cloned(p)
+        let rf = reference.get_cloned(p)
+        let t = target.get_cloned(p)
+        if l == t { continue }
+        if l == rf {
+            if t.is_none() { remove.push(p.clone()) } else { write.push(p.clone()) }
+        } else if t != rf {
+            conflicts.push(p.clone())
+        }
+    }
+    if conflicts.len() > 0 {
+        let m = "these files changed both here and on the server, so nothing was updated:"
+        for c in conflicts { m.push("\n  $c") }
+        m.push("\nrun `borrow push` first: the server joins changes to different lines of a file.")
+        m.push("\nif the same lines changed, keep a copy of your edit, run `borrow restore <path>`, then `borrow pull` and edit again.")
+        fail oops(m)
+    }
+    let contents: Vec<Vec<u8>> = []
+    for p in write { contents.push(w.object(target.get_cloned(p) ?? "", r)?) }
+    for i in 0..write.len() { w.write(write[i], contents[i].view_of())? }
+    for p in remove { w.remove(p)? }
+    let missing: Vec<str> = []
+    target.for_each { _k, v => if w.cached(v).is_none() { missing.push(v.clone()) } }
+    for h in missing { let _ = w.object(h, r)? }
+    Moved { written: write.len(), removed: remove.len() }
+}
+
+pub fn cmd_login(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let a = parse_args(argv, [], [])?
+    if a.args.len() != 1 { fail usage("usage: borrow login <server-url>") }
+    let raw = a.args[0].clone()
+    while raw.ends_with("/") { raw = raw[0..raw.len() - 1].clone() }
+    let server = if raw.contains("/repos/") { parse_address(raw)?.server } else { raw }
+    if !server.starts_with("http://") && !server.starts_with("https://") { fail usage("a server URL starts with http:// or https://") }
+    let input = try { std.sys.Stdio.read_all_bytes(65_536)? } catch { _ => fail oops("could not read the token from standard input") }
+    let text = try { input.to_str()? } catch { _ => fail usage("the token is not UTF-8") }
+    let first = text.lines()
+    let token: str = if first.len() > 0 { first[0].trim() } else { "" }
+    if token == "" { fail usage("give the token on standard input, for example: borrow login <url> < token.txt") }
+    let file = save_token(server, token)?
+    warn("saved the token for $server in $file")
+    0
+}
+
+priv fn empty_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists { return true }
+    try { std.sys.Fs.list(dir)?.len() == 0 } catch { _ => false }
+}
+
+pub fn cmd_clone(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, ["-p", "--pointer"], [])?
+    if a.args.len() < 1 || a.args.len() > 2 { fail usage("usage: borrow clone <repo-url> [<dir>] [-p <pointer>]") }
+    let pointer = a.flag("-p", "--pointer") ?? "main"
+    let r = Remote.of(a.args[0])?
+    let name = if a.args.len() == 2 { a.args[1].clone() } else { r.address.repo.clone() }
+    if !empty_dir(name) { fail oops("$name already exists and is not empty") }
+    // Ask the server first, so a refused clone leaves no empty directory behind.
+    let (version, files) = fetch_pointer(r, pointer)?
+    try { std.sys.Fs.make_dir_all(name)? } catch { e => fail io_fail(e) }
+    let dir = try { std.sys.Fs.resolve(name)? } catch { e => fail io_fail(e) }
+    let w = Workdir.create(dir, State { url: r.address.url.clone(), pointer: pointer.clone(), version, files: std.OrderedMap.new<str, str>(), task: new_task()? })?
+    let _ = checkout(w, r, files, std.OrderedMap.new<str, str>())?
+    let count = files.len()
+    w.state.files = files
+    w.save()?
+    say("cloned ${r.address.repo} ($pointer at v$version, $count files) into $dir")
+    0
+}
+
+pub fn cmd_init(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, ["-p", "--pointer"], [])?
+    if a.args.len() != 1 { fail usage("usage: borrow init <repo-url> [-p <pointer>]") }
+    let pointer = a.flag("-p", "--pointer") ?? "main"
+    let r = Remote.of(a.args[0])?
+    let root = try { std.sys.Fs.resolve(".")? } catch { e => fail io_fail(e) }
+    let inside = try { let _ = Workdir.find(root)?; true } catch { Fail { .. } => false }
+    if inside { fail oops("this directory is already inside a borrow working copy") }
+    let w = Workdir.create(root, State { url: r.address.url.clone(), pointer: pointer.clone(), version: 0, files: std.OrderedMap.new<str, str>(), task: new_task()? })?
+    let result: Result<(u64, std.OrderedMap<str, str>), Fail> = try {
+        let scan = w.scan()?
+        for sk in scan.skipped { warn("skipped $sk (not a regular file or not a path the server accepts)") }
+        let paths: Vec<str> = []
+        scan.files.for_each { k, _v => paths.push(k.clone()) }
+        for p in paths {
+            let data = w.read(p)? ?? []
+            let h = r.put(data.view_of())?
+            w.cache(h, data.view_of())?
+        }
+        let o = std.json.object()
+        o.push("pointer", jstr(pointer))
+        o.push("files", jobject_of_files(scan.files))
+        let body = call(r, "init", move o)?
+        if body.status != 200 { fail refusal("init", body) }
+        (jint(body.body, "version") ?? 0, scan.files)
+    }
+    match move result {
+        .Ok((version, files)) => {
+            w.state.version = version
+            w.state.files = files
+            w.save()?
+            say("created ${r.address.repo} with ${w.state.files.len()} files on $pointer at v$version")
+            0
+        },
+        .Err(e) => {
+            try { std.sys.Fs.remove_tree("$root/$META")? } catch { _ => () }
+            fail e
+        },
+    }
+}

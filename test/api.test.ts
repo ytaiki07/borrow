@@ -149,6 +149,48 @@ describe('borrowing', () => {
 })
 
 describe('integrating', () => {
+  test('a task whose integration is waiting cannot queue a second one under another op', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    const base = await repo.version()
+    await repo.send('admin', 'freeze', { pointer: 'main' })
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [
+      { pointer: 'main', region: 'a.txt' },
+      { pointer: 'main', region: 'b.txt' },
+    ])
+    expect((await repo.integrate('a1', 't1', base, { 'a.txt': 'A\n' }, 'main', 'op-1')).status).toBe(202)
+    const second = await repo.integrate('a1', 't1', base, { 'b.txt': 'B\n' }, 'main', 'op-2')
+    expect([second.status, second.body.reason]).toEqual([409, 'already-pending'])
+    expect((await repo.integrate('a1', 't1', base, { 'a.txt': 'A\n' }, 'main', 'op-1')).status).toBe(202)
+    expect((await repo.send('a1', 'task', { task: 't1' })).body.pending).toHaveLength(1)
+  })
+
+  test("an op another task already used is refused rather than answered with that task's outcome", async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    expect((await repo.integrate('a1', 't1', base, { 'a.txt': 'A\n' }, 'main', 'op-shared')).body.status).toBe('integrated')
+    await repo.task('a2', 't2')
+    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
+    const r = await repo.integrate('a2', 't2', base, { 'b.txt': 'B\n' }, 'main', 'op-shared')
+    expect([r.status, r.body.reason]).toEqual([409, 'op-in-use'])
+    expect(await repo.file('b.txt')).toBe('b\n')
+  })
+
+  test('a commit message that is not a string, or is longer than 4096 characters, is refused', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const changes = { 'a.txt': await repo.put('b\n') }
+    for (const message of [42, 'x'.repeat(4097)]) {
+      const r = await repo.send('a1', 'integrate', { task: 't1', op: crypto.randomUUID(), pointer: 'main', base, changes, message })
+      expect([r.status, r.body.reason]).toEqual([400, 'bad-commit-message'])
+    }
+    expect(await repo.version()).toBe(base)
+  })
+
   test('a change outside the borrowed lines is refused', async () => {
     const repo = await Repo.create({ 'a.txt': lines(5) })
     const base = await repo.version()
@@ -225,6 +267,15 @@ describe('integrating', () => {
 })
 
 describe('pointers, tags and freezes', () => {
+  test('a freeze whose end is not an ISO 8601 time is refused', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    for (const until of ['tomorrow', '2026-13-01T00:00:00Z', 42]) {
+      const r = await repo.send('admin', 'freeze', { pointer: 'main', until })
+      expect([r.status, r.body.reason]).toEqual([400, 'bad-until'])
+    }
+    expect((await repo.send('admin', 'pointer', { pointer: 'main' })).body.freeze).toBeNull()
+  })
+
   test('moving a pointer requires the version it is expected to be at', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const r = await repo.send('admin', 'move', { pointer: 'main', expect: 99, to: 1 })
@@ -271,6 +322,22 @@ describe('pointers, tags and freezes', () => {
 })
 
 describe('waiting for borrows', () => {
+  test("a req that another task already waits with is refused, and does not hand over that task's wait", async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    await repo.task('a1', 't0')
+    await repo.borrow('a1', 't0', [
+      { pointer: 'main', region: 'a.txt' },
+      { pointer: 'main', region: 'b.txt' },
+    ])
+    await repo.task('a2', 't1')
+    const first = await repo.send('a2', 'borrow', { task: 't1', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true, req: 'same' })
+    expect(first.status).toBe(202)
+    await repo.task('a1', 't2')
+    const second = await repo.send('a1', 'borrow', { task: 't2', targets: [{ pointer: 'main', region: 'b.txt' }], wait: true, req: 'same' })
+    expect([second.status, second.body.reason]).toEqual([409, 'req-in-use'])
+    expect((await repo.send('a1', 'task', { task: 't2' })).body.waits).toEqual([])
+  })
+
   test('a task already waiting cannot borrow anything else until the wait ends', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     await repo.task('a1', 't1')

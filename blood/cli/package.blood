@@ -1,0 +1,9 @@
+Package {
+    name: "bcli"
+    version: "0.1.0"
+    entry: "bcli.main"
+    deps: [
+        Dep { name: "bcore", caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

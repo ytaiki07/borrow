@@ -1,0 +1,8 @@
+namespace bcli
+
+// Trust roots from a PEM file, for SSL_CERT_FILE (a server behind a private CA).
+pub layer bcli.PemRoots(move pem: std.bytes.Bytes): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        std.sys.RootSource.Pem { bytes: pem.clone() }
+    }
+}

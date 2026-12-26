@@ -1,0 +1,288 @@
+namespace bcli
+
+// A working copy: files under `root`, and `.borrow/state.json` with the version they came from.
+// The layout is the same as the TypeScript client's, so either can work in the same copy.
+
+pub const META: str = ".borrow"
+
+pub struct State {
+    url: str,
+    pointer: str,
+    version: u64,
+    files: std.OrderedMap<str, str>,
+    task: str,
+}
+
+pub struct Workdir {
+    root: str,
+    state: State,
+}
+
+pub fn is_trackable(p: str) -> bool {
+    !p.contains("#") && bcore.region_path(p) == .Some(p.clone()) && p.len() > 0
+}
+
+priv fn state_path(root: str) -> str {
+    "$root/$META/state.json"
+}
+
+priv fn state_of(v: std.json.Value) -> Option<State> {
+    let .Some(url) = jtext(v, "url") else { return .None }
+    let .Some(pointer) = jtext(v, "pointer") else { return .None }
+    let .Some(version) = jint(v, "version") else { return .None }
+    let .Some(task) = jtext(v, "task") else { return .None }
+    let .Some(files) = jget(v, "files") else { return .None }
+    .Some(State { url, pointer, version, files: jfiles(files), task })
+}
+
+pub fn Workdir.find(from: str) -> Workdir needs { std.sys.Fs } fails { Fail } {
+    let dir = try { std.sys.Fs.resolve(from)? } catch { e => fail io_fail(e) }
+    loop {
+        let p = state_path(dir)
+        let here = try { std.sys.Fs.exists(p)? } catch { _ => false }
+        if here {
+            let text = try { std.sys.Fs.read_text(p)? } catch { _ => fail oops("cannot read $p") }
+            let .Some(v) = jparse(text) else { fail oops("$p is not JSON") }
+            let .Some(state) = state_of(v) else { fail oops("$p is missing fields") }
+            return Workdir { root: dir, state }
+        }
+        let up = try { std.path.parent(dir)? } catch { _ => dir.clone() }
+        if up == dir || up == "" { fail oops("not inside a borrow working copy (no .borrow directory here or above)") }
+        dir = up
+    }
+}
+
+pub fn Workdir.create(root: str, move state: State) -> Workdir needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.make_dir_all("$root/$META/objects")? } catch { e => fail io_fail(e) }
+    let w = Workdir { root: root.clone(), state }
+    w.save()?
+    w
+}
+
+pub fn Workdir.save(w: Workdir) needs { std.sys.Fs } fails { Fail } {
+    let o = std.json.object()
+    o.push("url", jstr(w.state.url))
+    o.push("pointer", jstr(w.state.pointer))
+    o.push("version", jnum(w.state.version))
+    o.push("files", jobject_of_files(w.state.files))
+    o.push("task", jstr(w.state.task))
+    let text = std.json.format_pretty(jtext_of(o.finish())) ?? ""
+    text.push("\n")
+    let p = state_path(w.root)
+    try {
+        std.sys.Fs.write("$p.tmp", std.bytes.of_str(text))?
+        std.sys.Fs.rename("$p.tmp", p)?
+    } catch { e => fail io_fail(e) }
+}
+
+priv fn Workdir.object_path(w: Workdir, hash: str) -> str {
+    "${w.root}/$META/objects/${hash[0..2]}/$hash"
+}
+
+pub fn Workdir.cached(w: Workdir, hash: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(w.object_path(hash))?) } catch { _ => .None }
+}
+
+pub fn Workdir.cache(w: Workdir, hash: str, data: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let p = w.object_path(hash)
+    try {
+        std.sys.Fs.make_dir_all("${w.root}/$META/objects/${hash[0..2]}")?
+        std.sys.Fs.write("$p.tmp", data.to_vec())?
+        std.sys.Fs.rename("$p.tmp", p)?
+    } catch { e => fail io_fail(e) }
+}
+
+// The content of a version's file, from the local copy of the objects or else the server.
+pub fn Workdir.object(w: Workdir, hash: str, r: Remote) -> Vec<u8> needs { std.sys.Fs, http.Client } fails { Fail } {
+    if w.cached(hash) is .Some(have) { return have }
+    let data = r.get(hash)?
+    w.cache(hash, data.view_of())?
+    data
+}
+
+priv fn Workdir.full(w: Workdir, path: str) -> str fails { Fail } {
+    if !is_trackable(path) { fail oops("refusing to touch a path outside the working copy: $path") }
+    "${w.root}/$path"
+}
+
+pub fn Workdir.read(w: Workdir, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Fail } {
+    let full = w.full(path)?
+    try { .Some(std.sys.Fs.read(full)?) } catch { _ => .None }
+}
+
+pub fn Workdir.write(w: Workdir, path: str, data: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let full = w.full(path)?
+    let dir = try { std.path.parent(full)? } catch { _ => w.root.clone() }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$full.borrow-tmp", data.to_vec())?
+        std.sys.Fs.rename("$full.borrow-tmp", full)?
+    } catch { e => fail io_fail(e) }
+}
+
+pub fn Workdir.remove(w: Workdir, path: str) needs { std.sys.Fs } fails { Fail } {
+    let full = w.full(path)?
+    try { std.sys.Fs.remove(full)? } catch { _ => () }
+    // Empty directories that held it go too.
+    let dir = try { std.path.parent(full)? } catch { _ => w.root.clone() }
+    while dir.len() > w.root.len() && dir.starts_with(w.root) {
+        let empty = try { std.sys.Fs.list(dir)?.len() == 0 } catch { _ => false }
+        if !empty { break }
+        try { std.sys.Fs.remove(dir)? } catch { _ => break }
+        dir = try { std.path.parent(dir)? } catch { _ => w.root.clone() }
+    }
+}
+
+// A small subset of .gitignore: `*`, `**`, `?`, a trailing `/` for directories only, and a
+// pattern with a `/` in it is matched from the root; otherwise it matches any name.
+pub struct Rule {
+    pattern: str,
+    dir_only: bool,
+    anchored: bool,
+}
+
+pub fn rule_of(line: str) -> Rule {
+    let p: str = line.clone()
+    let dir_only = p.ends_with("/")
+    if dir_only { p = p[0..p.len() - 1].clone() }
+    let anchored = p.contains("/")
+    if p.starts_with("/") { p = p[1..p.len()].clone() }
+    Rule { pattern: p, dir_only, anchored }
+}
+
+// Glob match of `p[pi..]` against `s[si..]`; `**` crosses `/`, `*` and `?` do not.
+pub fn glob(p: view str, pi: u64, s: view str, si: u64) -> bool {
+    if pi == p.len() { return si == s.len() }
+    let c = p.byte(pi)
+    if c == '*' {
+        if pi + 1 < p.len() && p.byte(pi + 1) == '*' {
+            let next = if pi + 2 < p.len() && p.byte(pi + 2) == '/' { pi + 3 } else { pi + 2 }
+            let k = si
+            loop {
+                if glob(p, next, s, k) { return true }
+                if k == s.len() { return false }
+                k = k + 1
+            }
+        }
+        let k = si
+        loop {
+            if glob(p, pi + 1, s, k) { return true }
+            if k == s.len() || s.byte(k) == '/' { return false }
+            k = k + 1
+        }
+    }
+    if si == s.len() { return false }
+    if c == '?' {
+        if s.byte(si) == '/' { return false }
+        return glob(p, pi + 1, s, si + 1)
+    }
+    c == s.byte(si) && glob(p, pi + 1, s, si + 1)
+}
+
+pub fn Rule.matches(r: Rule, path: str, is_dir: bool) -> bool {
+    if r.dir_only && !is_dir { return false }
+    if r.anchored { return glob(r.pattern, 0, path, 0) }
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != '/' { start = start - 1 }
+    glob(r.pattern, 0, path[start..path.len()], 0)
+}
+
+pub fn Workdir.rules(w: Workdir) -> Vec<Rule> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("${w.root}/.borrowignore")? } catch { _ => "" }
+    let out: Vec<Rule> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() > 0 && !t.starts_with("#") { out.push(rule_of(t)) }
+    }
+    out
+}
+
+pub struct Scan {
+    files: std.OrderedMap<str, str>,
+    skipped: Vec<str>,
+}
+
+priv fn ignored(rules: [Rule], path: str, is_dir: bool) -> bool {
+    for r in rules {
+        if r.matches(path, is_dir) { return true }
+    }
+    false
+}
+
+// Every trackable file under the root, with its hash. Symbolic links are left out.
+pub fn Workdir.scan(w: Workdir) -> Scan needs { std.sys.Fs } fails { Fail } {
+    let rules = w.rules()
+    let found: Vec<(str, str)> = []
+    let skipped: Vec<str> = []
+    let todo: Vec<str> = [""]
+    while todo.len() > 0 {
+        let rel = try { todo.pop()? } catch { _ => "" }
+        let dir = if rel == "" { w.root.clone() } else { "${w.root}/$rel" }
+        let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io_fail(e) }
+        for e in entries {
+            if rel == "" && (e.name == META || e.name == ".git") { continue }
+            if e.name.ends_with(".borrow-tmp") { continue }
+            let path = if rel == "" { e.name.clone() } else { "$rel/${e.name}" }
+            let is_dir = e.kind == std.sys.FileKind.Dir
+            if ignored(rules.view_of(), path, is_dir) { continue }
+            if is_dir {
+                todo.push(path)
+            } else if e.kind == std.sys.FileKind.File {
+                if !is_trackable(path) {
+                    skipped.push(path)
+                } else {
+                    let data = try { std.sys.Fs.read("${w.root}/$path")? } catch { err => fail io_fail(err) }
+                    found.push((path, sha256_hex(data.view_of())))
+                }
+            } else {
+                skipped.push(path)
+            }
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let files = std.OrderedMap.new<str, str>()
+    for f in move found { files.insert(f.0, f.1) }
+    skipped.sort()
+    Scan { files, skipped }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+pub struct Change {
+    path: str,
+    kind: Kind,
+    before: Option<str>,
+    after: Option<str>,
+}
+
+pub fn changes(base: std.OrderedMap<str, str>, local: std.OrderedMap<str, str>) -> Vec<Change> {
+    let paths: Vec<str> = []
+    base.for_each { k, _v => paths.push(k.clone()) }
+    local.for_each { k, _v => if !base.contains(k) { paths.push(k.clone()) } }
+    paths.sort()
+    let out: Vec<Change> = []
+    for p in paths {
+        let before = base.get_cloned(p)
+        let after = local.get_cloned(p)
+        if before == after { continue }
+        let kind = if before.is_none() { Kind.Added } else if after.is_none() { Kind.Deleted } else { Kind.Modified }
+        out.push(Change { path: p.clone(), kind, before, after })
+    }
+    out
+}
+
+test "ignore rules" {
+    assert rule_of("build/").matches("build", true)
+    assert !rule_of("build/").matches("build", false)
+    assert rule_of("*.log").matches("a/b/debug.log", false)
+    assert !rule_of("/x.log").matches("a/x.log", false)
+    assert rule_of("/x.log").matches("x.log", false)
+    assert rule_of("docs/**/*.md").matches("docs/a/b/c.md", false)
+    assert rule_of("docs/**/*.md").matches("docs/c.md", false)
+    assert !rule_of("a?c").matches("a/c", false)
+}

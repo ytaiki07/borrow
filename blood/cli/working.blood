@@ -1,0 +1,518 @@
+namespace bcli
+
+pub fn cmd_status(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let _ = parse_args(argv, [], [])?
+    let w = Workdir.find(".")?
+    let scan = w.scan()?
+    let latest: Option<u64> = try {
+        let r = Remote.of(w.state.url)?
+        let s = Session.open(r)?
+        defer Session.close(move s)
+        .Some(pointer_version(mut s, w.state.pointer)?)
+    } catch { Fail { .. } => .None }
+    let behind = match latest {
+        .None => " (could not reach the server)",
+        .Some(v) => if v == w.state.version { " (up to date)" } else { " (the pointer is now at v$v; run borrow pull)" },
+    }
+    say("on ${w.state.pointer} at v${w.state.version}$behind")
+    let ch = changes(w.state.files, scan.files)
+    if ch.len() == 0 { say("nothing changed") }
+    for c in ch {
+        let mark = match c.kind { .Added => "A", .Modified => "M", .Deleted => "D" }
+        say("  $mark ${c.path}")
+    }
+    for s in scan.skipped { say("  ! $s (cannot be tracked)") }
+    0
+}
+
+// The paths named on the command line, relative to the root of the working copy.
+priv fn relative_paths(w: Workdir, args: [str]) -> Vec<str> needs { std.sys.Fs } fails { Fail } {
+    let out: Vec<str> = []
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { e => fail io_fail(e) }
+    for a in args {
+        let full = if a.starts_with("/") { std.path.normalize(a) } else { std.path.normalize("$cwd/$a") }
+        if full == w.root {
+            out.push("")
+        } else if full.starts_with("${w.root}/") {
+            out.push(full[w.root.len() + 1..full.len()].clone())
+        } else {
+            fail usage("$a is outside the working copy")
+        }
+    }
+    out
+}
+
+priv fn under_any(path: str, prefixes: [str]) -> bool {
+    if prefixes.len() == 0 { return true }
+    for p in prefixes {
+        if p == "" || p == "." || path == p || path.starts_with("$p/") { return true }
+    }
+    false
+}
+
+priv fn text_or_none(data: [u8]) -> Option<str> {
+    if data.len() > 1_048_576 { return .None }
+    let probe = if data.len() < 8000 { data.len() } else { 8000 }
+    for i in 0..probe { if data[i] == 0 { return .None } }
+    try { .Some(std.text.from_utf8_slice(data)?) } catch { _ => .None }
+}
+
+priv fn show_line(sign: str, text: [u8], span: bcore.Span) needs { std.sys.Stdio } {
+    let l = sign.clone()
+    let line = std.text.from_utf8_lossy(text[span.start..span.end])
+    if line.ends_with("\n") {
+        l.push(line[0..line.len() - 1])
+        say(l)
+    } else {
+        l.push(line)
+        say(l)
+        say("\\ No newline at end of file")
+    }
+}
+
+priv fn range_text(s: u64, e: u64) -> str {
+    let out = ""
+    std.text.push_u64(mut out, if e == s { s } else { s + 1 })
+    out.push(",")
+    std.text.push_u64(mut out, e - s)
+    out
+}
+
+pub fn cmd_diff(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, [], [])?
+    let w = Workdir.find(".")?
+    let only = relative_paths(w, a.args.view_of())?
+    let scan = w.scan()?
+    for c in changes(w.state.files, scan.files) {
+        if !under_any(c.path, only.view_of()) { continue }
+        let before: Vec<u8> = if c.before is .Some(h) {
+            if w.cached(h) is .Some(d) { d } else { w.object(h, Remote.of(w.state.url)?)? }
+        } else { [] }
+        let after: Vec<u8> = if c.after.is_some() { w.read(c.path)? ?? [] } else { [] }
+        say(if c.before.is_none() { "--- /dev/null" } else { "--- a/${c.path}" })
+        say(if c.after.is_none() { "+++ /dev/null" } else { "+++ b/${c.path}" })
+        if text_or_none(before.view_of()).is_none() || text_or_none(after.view_of()).is_none() {
+            say("binary content differs")
+            continue
+        }
+        let al = bcore.split_lines(before.view_of())
+        let bl = bcore.split_lines(after.view_of())
+        for h in bcore.hunks_of(before.view_of(), after.view_of()) {
+            say("@@ -${range_text(h.a0, h.a1)} +${range_text(h.b0, h.b1)} @@")
+            for k in h.a0..h.a1 { show_line("-", before.view_of(), al[k]) }
+            for k in h.b0..h.b1 { show_line("+", after.view_of(), bl[k]) }
+        }
+    }
+    0
+}
+
+pub fn cmd_pull(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let _ = parse_args(argv, [], [])?
+    let w = Workdir.find(".")?
+    let r = Remote.of(w.state.url)?
+    let (version, files) = fetch_pointer(r, w.state.pointer)?
+    if version == w.state.version {
+        say("already up to date (${w.state.pointer} at v$version)")
+        return 0
+    }
+    let moved = checkout(w, r, files, w.state.files)?
+    w.state.version = version
+    w.state.files = files
+    w.save()?
+    say("updated to v$version: ${moved.written} written, ${moved.removed} removed")
+    0
+}
+
+// The regions a push needs: the changed lines of a text file, measured in the base version, or
+// the whole path for new, deleted and binary files.
+priv fn regions_for(w: Workdir, r: Remote, c: Change) -> Vec<str> needs { std.sys.Fs, http.Client } fails { Fail } {
+    let whole: Vec<str> = [c.path.clone()]
+    if c.kind != Kind.Modified { return whole }
+    let before = w.object(c.before ?? "", r)?
+    let .Some(now) = w.read(c.path)? else { return whole }
+    if text_or_none(before.view_of()).is_none() || text_or_none(now.view_of()).is_none() { return whole }
+    let out: Vec<str> = []
+    for h in bcore.hunks_of(before.view_of(), now.view_of()) {
+        if bcore.line_region(c.path, h.a0, h.a1) is .Some(reg) { out.push(reg) }
+    }
+    if out.len() == 0 { whole } else { out }
+}
+
+priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u64) -> Fail {
+    let reason = jtext(body, "reason") ?? ""
+    let detail = jget(body, "detail") ?? std.json.Value.Null
+    if reason == "busy" {
+        let m = "someone else holds what you changed:"
+        for key in ["holders", "waiting"] {
+            if jget(detail, key) is .Some(.List { items }) {
+                for k in 0..items.len() {
+                    let b = items[k]
+                    let verb = if key == "waiting" { "waited for" } else { "held" }
+                    m.push("\n  ${jtext(b, "region") ?? "?"} is $verb by ${jtext(b, "agent") ?? "?"} (task ${jtext(b, "task") ?? "?"})")
+                }
+            }
+        }
+        m.push("\nrun `borrow push --wait` to wait for it to be returned.")
+        return oops(m)
+    }
+    if reason == "stale-base" {
+        let reg = jtext(detail, "region") ?? "a region you changed"
+        return oops("$reg was changed on $pointer after v$base, so your edit and theirs touch the same lines.\nkeep a copy of your edit, run `borrow restore <path>`, `borrow pull`, and make it again.")
+    }
+    if reason == "frozen" { return oops("$pointer is frozen for ${jtext(detail, "region") ?? "these paths"}; try again after it is unfrozen") }
+    if reason == "deadlock" { return oops("waiting would deadlock with another task; push again later") }
+    if reason == "waiting" { return oops("this working copy already waits for a borrow (is `borrow hold --wait` running?)") }
+    refusal("borrow", Reply { status, body: body.clone() })
+}
+
+priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions: [str], wait: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fail } {
+    let targets = std.buf.new<std.json.Value>()
+    for reg in regions {
+        let t = std.json.object()
+        t.push("pointer", jstr(pointer))
+        t.push("region", jstr(reg))
+        t.push("base", jnum(base))
+        targets.push(t.finish())
+    }
+    let o = std.json.object()
+    o.push("task", jstr(task))
+    o.push("targets", .List { items: targets })
+    o.push("kind", jstr("mut"))
+    o.push("wait", jbool(wait))
+    let r = s.send("borrow", move o)?
+    if r.status == 200 { return }
+    if r.status != 202 { fail explain_borrow(r.status, r.body, pointer, base) }
+    let who = ""
+    if jget(r.body, "blockers") is .Some(.List { items }) {
+        for k in 0..items.len() {
+            let b = items[k]
+            if who.len() > 0 { who.push(", ") }
+            who.push("${jtext(b, "region") ?? "?"} (${jtext(b, "agent") ?? "?"})")
+        }
+    }
+    warn("waiting for ${if who.len() > 0 { who } else { "others" }} to be returned...")
+    let req = jtext(r.body, "req") ?? ""
+    let e = s.wait_event(task) { m => jtext(m, "task") == .Some(task.clone()) && (jtext(m, "event") == .Some("granted") || jtext(m, "event") == .Some("refused")) }?
+    if jtext(e, "event") == .Some("granted") { return }
+    let _ = req
+    let body = std.json.object()
+    body.push("reason", jget(e, "reason") ?? std.json.Value.Null)
+    body.push("detail", jget(e, "detail") ?? std.json.Value.Null)
+    fail explain_borrow(409, body.finish(), pointer, base)
+}
+
+priv fn reason_text(reason: str) -> str {
+    if reason == "stale-path" { return "a file you replaced, added or deleted as a whole was changed on the server after your version; run `borrow pull` and push again" }
+    if reason == "uncovered" { return "some changes were not covered by your borrows (the file may have changed while pushing); push again" }
+    if reason == "dependency-changed" { return "a file you read was changed by someone else; run `borrow pull` and push again" }
+    if reason == "check-failed" { return "a required check failed for the new tree" }
+    if reason == "expired" { return "the task lease ran out while waiting" }
+    if reason == "no-changes" { return "the server already has these changes" }
+    if reason == "missing-object" { return "the server is missing uploaded content; push again" }
+    reason.clone()
+}
+
+pub fn cmd_push(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, ["-m", "--message"], ["--wait"])?
+    if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait]") }
+    let message = a.flag("-m", "--message")
+    let wait = a.has("--wait")
+    let w = Workdir.find(".")?
+    let pointer = w.state.pointer.clone()
+    let base = w.state.version
+    let task = w.state.task.clone()
+    let local = w.scan()?.files
+    let ch = changes(w.state.files, local)
+    if ch.len() == 0 {
+        say("nothing to push")
+        return 0
+    }
+    let r = Remote.of(w.state.url)?
+    let needed: Vec<str> = []
+    for c in ch { for reg in move regions_for(w, r, c)? { needed.push(reg) } }
+    let pushed = local.clone()
+    let s = Session.open(r)?
+    defer Session.close(move s)
+    let open = std.json.object()
+    open.push("task", jstr(task))
+    let info = s.must("open", move open)?
+    let current = pointer_version(mut s, pointer)?
+    // Regions already held (by `borrow hold`) are not borrowed again.
+    let held: Vec<str> = []
+    if jget(info, "borrows") is .Some(.List { items }) {
+        for k in 0..items.len() {
+            let b = items[k]
+            if jtext(b, "pointer") == .Some(pointer.clone()) && jtext(b, "kind") == .Some("mut") && jint(b, "base") == .Some(base) && current == base {
+                if jtext(b, "region") is .Some(reg) { held.push(reg) }
+            }
+        }
+    }
+    let missing: Vec<str> = []
+    for reg in needed {
+        let covered = false
+        for h in held { if bcore.covers(h, reg) { covered = true } }
+        if !covered { missing.push(reg.clone()) }
+    }
+    let borrowed = missing.len() > 0
+    if borrowed { take_borrows(mut s, task, pointer, base, missing.view_of(), wait)? }
+    let edits = std.json.object()
+    for c in ch {
+        if c.kind == Kind.Deleted {
+            edits.push(c.path, std.json.Value.Null)
+            pushed.remove(c.path)
+            continue
+        }
+        let .Some(data) = w.read(c.path)? else { fail oops("${c.path} disappeared while pushing") }
+        let h = r.put(data.view_of())?
+        w.cache(h, data.view_of())?
+        edits.push(c.path, jstr(h))
+        pushed.insert(c.path.clone(), h)
+    }
+    let op_bytes = try { std.sys.Random.bytes(16)? } catch { _ => fail oops("could not get random bytes") }
+    let op = std.enc.hex_str(op_bytes.view_of())
+    let o = std.json.object()
+    o.push("task", jstr(task))
+    o.push("op", jstr(op))
+    o.push("pointer", jstr(pointer))
+    o.push("base", jnum(base))
+    o.push("changes", edits.finish())
+    if message is .Some(m) { o.push("message", jstr(m)) }
+    let reply = s.send("integrate", move o)?
+    let outcome = reply.body.clone()
+    if reply.status == 202 {
+        let why = if jtext(reply.body, "reason") == .Some("frozen") { "the freeze to be lifted or an approval" } else { "required checks" }
+        warn("waiting for $why (pending ${jint(reply.body, "pending") ?? 0})...")
+        let e = s.wait_event(task) { m => jtext(m, "event") == .Some("settled") && jtext(m, "op") == .Some(op.clone()) }?
+        outcome = jget(e, "outcome") ?? std.json.Value.Null
+    } else if reply.status != 200 && reply.status != 409 {
+        fail refusal("integrate", reply)
+    }
+    if jtext(outcome, "status") != .Some("integrated") {
+        if borrowed {
+            let rel = std.json.object()
+            rel.push("task", jstr(task))
+            rel.push("pointer", jstr(pointer))
+            let _ = s.send("release", move rel)?
+        }
+        let reason = jtext(outcome, "reason") ?? "unknown"
+        let detail = if jget(outcome, "detail") is .Some(d) { " ${jtext_of(d)}" } else { "" }
+        fail oops("the push was refused: ${reason_text(reason)}$detail")
+    }
+    let versions = jget(outcome, "versions") ?? std.json.Value.Null
+    let version = jint(versions, pointer) ?? 0
+    let files = version_files(mut s, version)?
+    let moved = checkout(w, r, files, pushed)?
+    w.state.version = version
+    w.state.files = files
+    w.save()?
+    say("pushed ${ch.len()} file(s) to $pointer: v$base -> v$version")
+    if moved.written + moved.removed > 0 { say("also brought in ${moved.written + moved.removed} file(s) that others had changed") }
+    0
+}
+
+pub fn cmd_hold(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, [], ["--wait"])?
+    if a.args.len() == 0 { fail usage("usage: borrow hold <path>[#L<from>-<to>]... [--wait]") }
+    let w = Workdir.find(".")?
+    let regions: Vec<str> = []
+    for arg in a.args {
+        let hash = arg.find("#") ?? arg.len()
+        let file = arg[0..hash].clone()
+        let lines = arg[hash..arg.len()].clone()
+        let one: Vec<str> = [file]
+        let rel = relative_paths(w, one.view_of())?
+        let .Some(reg) = bcore.normalize_region("${rel[0]}$lines") else { fail usage("not a region: $arg") }
+        regions.push(reg)
+    }
+    let r = Remote.of(w.state.url)?
+    let task = w.state.task.clone()
+    let s = Session.open(r)?
+    defer Session.close(move s)
+    let open = std.json.object()
+    open.push("task", jstr(task))
+    let _ = s.must("open", move open)?
+    take_borrows(mut s, task, w.state.pointer, w.state.version, regions.view_of(), a.has("--wait"))?
+    let joined = std.text.join(regions, ", ")
+    say("holding $joined on ${w.state.pointer} (from v${w.state.version}); edit, then run `borrow push`. The borrows end when this stops (Ctrl-C) and the lease runs out.")
+    loop {
+        // Notices that arrive while holding.
+        let i: u64 = 0
+        while i < s.events.len() {
+            let e = s.events[i].clone()
+            if jtext(e, "task") == .Some(task.clone()) {
+                if jtext(e, "event") == .Some("revoked") { warn("${jtext(e, "region") ?? "?"} was taken back (${jtext(e, "why") ?? "?"})") }
+                if jtext(e, "event") == .Some("frozen") { warn("${jtext(e, "pointer") ?? "?"} was frozen") }
+            }
+            i = i + 1
+        }
+        s.events.clear()
+        std.time.sleep(std.time.millis(1000))
+        let o = std.json.object()
+        o.push("task", jstr(task))
+        let r2 = s.send("heartbeat", move o)?
+        if r2.status == 200 {
+            if jget(r2.body, "borrows") is .Some(.List { items }) {
+                if items.len() == 0 {
+                    say("nothing is held any more (pushed or taken back)")
+                    return 0
+                }
+            }
+        }
+    }
+}
+
+pub fn cmd_restore(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, [], [])?
+    if a.args.len() == 0 { fail usage("usage: borrow restore <path>...") }
+    let w = Workdir.find(".")?
+    let only = relative_paths(w, a.args.view_of())?
+    let scan = w.scan()?
+    let n: u64 = 0
+    for c in changes(w.state.files, scan.files) {
+        if !under_any(c.path, only.view_of()) { continue }
+        if c.kind == Kind.Added {
+            warn("left ${c.path} alone: it is not in v${w.state.version}")
+            continue
+        }
+        let h = c.before ?? ""
+        let data = if w.cached(h) is .Some(d) { d } else { w.object(h, Remote.of(w.state.url)?)? }
+        w.write(c.path, data.view_of())?
+        n = n + 1
+    }
+    say("restored $n file(s) to v${w.state.version}")
+    0
+}
+
+priv fn two(n: u64) -> str {
+    let s = ""
+    if n < 10 { s.push("0") }
+    std.text.push_u64(mut s, n)
+    s
+}
+
+// A UTC time from milliseconds since 1970, as YYYY-MM-DD HH:MMZ.
+pub fn utc(ms: u64) -> str {
+    let secs = ms / 1000
+    let days = (secs / 86400).to_i64()
+    let rem = secs % 86400
+    // Civil date from days (Howard Hinnant's algorithm).
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    let out = ""
+    std.text.push_i64(mut out, year)
+    out.push("-${two(m.to_u64())}-${two(d.to_u64())} ${two(rem / 3600)}:${two(rem % 3600 / 60)}Z")
+    out
+}
+
+pub fn cmd_log(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, ["-n"], [])?
+    let limit = try { std.num.parse_u64(a.flag("-n", "-n") ?? "20")? } catch { _ => fail usage("-n takes a positive number") }
+    if limit == 0 { fail usage("-n takes a positive number") }
+    let w = Workdir.find(".")?
+    let r = Remote.of(w.state.url)?
+    let s = Session.open(r)?
+    defer Session.close(move s)
+    let v: Option<u64> = .Some(pointer_version(mut s, w.state.pointer)?)
+    let i: u64 = 0
+    while i < limit {
+        let .Some(id) = v else { break }
+        let o = std.json.object()
+        o.push("version", jnum(id))
+        let info = s.must("version", move o)?
+        let what = if jtext(info, "message") is .Some(m) { m } else if jtext(info, "task") is .Some(t) { "(task $t)" } else { "(initial version)" }
+        let mark = if id == w.state.version { "*" } else { " " }
+        say("$mark v$id  ${utc(jint(info, "at") ?? 0)}  ${jtext(info, "agent") ?? "-"}  $what")
+        v = jint(info, "parent")
+        i = i + 1
+    }
+    0
+}
+
+pub fn cmd_pointers(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let _ = parse_args(argv, [], [])?
+    let w = Workdir.find(".")?
+    let r = Remote.of(w.state.url)?
+    let reply = call(r, "pointers", std.json.object())?
+    if reply.status != 200 { fail refusal("pointers", reply) }
+    if reply.body is .List { items } {
+        for k in 0..items.len() {
+            let p = items[k]
+            let name = jtext(p, "name") ?? "?"
+            let line = if name == w.state.pointer { "* " } else { "  " }
+            line.push("$name  v${jint(p, "version") ?? 0}")
+            if jget(p, "tags") is .Some(.List { items: tags }) {
+                if tags.len() > 0 {
+                    line.push("  [")
+                    for t in 0..tags.len() {
+                        if t > 0 { line.push(", ") }
+                        if tags[t] is .Str { value } { line.push(value) }
+                    }
+                    line.push("]")
+                }
+            }
+            if jget(p, "freeze") is .Some(.Object { .. }) { line.push("  (frozen)") }
+            say(line)
+        }
+    }
+    0
+}
+
+pub fn cmd_switch(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, [], [])?
+    if a.args.len() != 1 { fail usage("usage: borrow switch <pointer>") }
+    let w = Workdir.find(".")?
+    if changes(w.state.files, w.scan()?.files).len() > 0 { fail oops("the working copy has changes; push or restore them before switching") }
+    let r = Remote.of(w.state.url)?
+    let pointer = a.args[0].clone()
+    let (version, files) = fetch_pointer(r, pointer)?
+    let _ = checkout(w, r, files, w.state.files)?
+    w.state.pointer = pointer.clone()
+    w.state.version = version
+    w.state.files = files
+    w.save()?
+    say("switched to $pointer at v$version")
+    0
+}
+
+pub fn cmd_remote(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let a = parse_args(argv, [], [])?
+    let w = Workdir.find(".")?
+    if a.args.len() == 0 {
+        say(w.state.url)
+        return 0
+    }
+    if a.args.len() == 2 && a.args[0] == "set-url" {
+        w.state.url = parse_address(a.args[1])?.url
+        w.save()?
+        say(w.state.url)
+        return 0
+    }
+    fail usage("usage: borrow remote [set-url <repo-url>]")
+}

@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'vitest'
 
-import { covers, mapPosition, normalizeRegion, overlaps } from '../src/generated/core.js'
+import { covers, mapPosition, normalizeRegion, overlaps } from '../src/core/regions.ts'
 import vectors from './lean-vectors.json'
 
-describe('the MoonBit core agrees with the model proved in proofs/Proofs/Region.lean', () => {
+describe('the Blood core agrees with the model proved in proofs/Proofs/Region.lean', () => {
   test('covers and overlaps give Region.covers and Region.overlaps for every pair of paths of up to 3 segments from a, b and ab', () => {
     const covering = vectors.regionCovers as Record<string, string>
     const disagreements: string[] = []
