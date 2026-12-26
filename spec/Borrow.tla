@@ -162,6 +162,12 @@ Shift(p, q) ==
   /\ held' = [t \in Tasks |-> held[t] \ ({p} \X Changed(p, q))]
   /\ UNCHANGED <<alive, frozen, queue, waiting, order>>
 
+\* `withdraw`: the task takes back its own waiting integration; its borrows stay.
+Withdraw(q) ==
+  /\ q \in queue
+  /\ queue' = queue \ {q}
+  /\ UNCHANGED <<held, alive, frozen, owner, waiting, order>>
+
 Move(p, q) ==
   /\ p \notin frozen
   /\ Shift(p, q)
@@ -177,7 +183,7 @@ Next ==
   \/ \E t \in Tasks, r \in Regions : Stall(t, r)
   \/ \E t \in Tasks, S \in SUBSET Regions : Borrow(t, S) \/ Wait(t, S)
   \/ \E t \in Tasks, p \in Pointers, C \in SUBSET Cells : Integrate(t, p, C)
-  \/ \E q \in queue : Approve(q) \/ Settle(q)
+  \/ \E q \in queue : Approve(q) \/ Settle(q) \/ Withdraw(q)
   \/ \E p \in Pointers : Freeze(p) \/ Unfreeze(p)
   \/ \E p, q \in Pointers : Move(p, q) \/ ApprovedMove(p, q)
 
