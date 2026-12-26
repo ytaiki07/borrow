@@ -1,7 +1,7 @@
-// The region and line calculations, written in Blood (blood/core) and run here as WebAssembly
-// (blood/wasm, built into src/generated/core.wasm by scripts/build-core.sh). Workers hand a
-// .wasm import over as a compiled module; Bun hands over the file's path.
-import wasm from '../generated/core.wasm'
+// The core's region and line calculations (blood/core), called on their own through the `bc_*`
+// exports of the server's WebAssembly module, so the tests can hold them against the Lean model.
+// The server itself calls them inside Blood; nothing here is part of it.
+import wasm from '../dist/borrow.wasm'
 
 interface Exports {
   memory: WebAssembly.Memory
@@ -25,17 +25,13 @@ interface Exports {
 const NONE = -1
 const SHORT = -2
 
-function compile(): WebAssembly.Module {
-  if (wasm instanceof WebAssembly.Module) return wasm
-  const fs = (globalThis as { process?: { getBuiltinModule(id: string): unknown } }).process!.getBuiltinModule('node:fs') as {
-    readFileSync(path: string): Uint8Array
-  }
-  // Workers' types mark the constructor abstract because Workers never compile from bytes; Bun does.
-  const Module = WebAssembly.Module as unknown as new (bytes: Uint8Array) => WebAssembly.Module
-  return new Module(fs.readFileSync(wasm))
+// The bc_* functions never call the host.
+const refuse = () => {
+  throw new Error('bc_* functions do not call the host')
 }
+const host = { env: { bh_now: refuse, bh_sql: refuse, bh_take: refuse, bh_io: refuse, bh_put: refuse, bh_effect: refuse } }
 
-const e = new WebAssembly.Instance(compile(), {}).exports as unknown as Exports
+const e = new WebAssembly.Instance(wasm as WebAssembly.Module, host).exports as unknown as Exports
 e.__wasm_call_ctors?.()
 
 const encoder = new TextEncoder()

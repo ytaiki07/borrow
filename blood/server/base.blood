@@ -1,0 +1,551 @@
+namespace bserver
+
+// The failures every part of the server can raise.
+//
+// - `Refusal`: the request is refused with an HTTP-like status and a reason; `detail` is JSON
+//   text, or none.
+// - `Need`: the host has not fetched something yet (see bhost.Host.io). The whole attempt stops,
+//   the host rolls back what it wrote, fetches, and runs it again.
+// - `Broken`: something that should not happen (a corrupt object, a failing SQL statement).
+
+pub struct Refusal {
+    status: u64,
+    reason: str,
+    detail: Option<str>,
+}
+
+@derive(Copy)
+pub struct Need {}
+
+pub struct Broken {
+    message: str,
+}
+
+pub fn refuse(status: u64, reason: str) -> Refusal {
+    Refusal { status, reason: reason.clone(), detail: .None }
+}
+
+pub fn refuse_with(status: u64, reason: str, detail: str) -> Refusal {
+    Refusal { status, reason: reason.clone(), detail: .Some(detail.clone()) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON text, written the way JavaScript's JSON.stringify writes it (tree hashes depend on it).
+
+pub fn jq(s: str) -> str {
+    let out = "\""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' || c < 0x20 {
+            if start < i { out.push(s[start..i]) }
+            if c == '"' {
+                out.push("\\\"")
+            } else if c == '\\' {
+                out.push("\\\\")
+            } else if c == 0x08 {
+                out.push("\\b")
+            } else if c == 0x0c {
+                out.push("\\f")
+            } else if c == '\n' {
+                out.push("\\n")
+            } else if c == '\r' {
+                out.push("\\r")
+            } else if c == '\t' {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                let hi = c / 16
+                let lo = c % 16
+                out.push(hex_digit(hi))
+                out.push(hex_digit(lo))
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() { out.push(s[start..s.len()]) }
+    out.push("\"")
+    out
+}
+
+priv fn hex_digit(d: u8) -> str {
+    let digits = "0123456789abcdef"
+    let i = d.to_u64()
+    digits[i..i + 1].clone()
+}
+
+pub fn ji(n: i64) -> str {
+    let t = ""
+    std.text.push_i64(mut t, n)
+    t
+}
+
+pub fn jb(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn jopt_i(n: Option<i64>) -> str {
+    if n is .Some(v) { ji(v) } else { "null" }
+}
+
+pub fn jopt_q(s: Option<str>) -> str {
+    if s is .Some(v) { jq(v) } else { "null" }
+}
+
+// An object from (key, JSON text) pairs, in that order.
+pub fn jo(fields: [(str, str)]) -> str {
+    let out = "{"
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        out.push(jq(fields[i].0))
+        out.push(":")
+        out.push(fields[i].1)
+    }
+    out.push("}")
+    out
+}
+
+// An array of JSON texts.
+pub fn ja(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+
+pub fn jstrings(items: [str]) -> str {
+    let out: Vec<str> = []
+    for s in items { out.push(jq(s)) }
+    ja(out.view_of())
+}
+
+// A value as JSON text (for echoing what a request sent in a refusal's detail).
+pub fn jv(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => jb(value),
+        .Number { value } => value.text.clone(),
+        .Str { value } => jq(value),
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() { out.push(jv(items.get(i).clone())) }
+            ja(out.view_of())
+        },
+        .Object { keys, values } => {
+            let m = Dict.from_value(.Object { keys: keys.clone(), values: values.clone() })
+            let fields: Vec<(str, str)> = []
+            for i in 0..m.keys.len() { fields.push((m.keys[i].clone(), jv(m.values[i].clone()))) }
+            jo(fields.view_of())
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading JSON values.
+
+pub fn parse_json(b: [u8]) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_value_bytes(b, 128)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+pub fn as_str(v: Option<std.json.Value>) -> Option<str> {
+    if v is .Some(x) {
+        if x is .Str { value } { return .Some(value.clone()) }
+    }
+    .None
+}
+
+pub fn is_object(v: std.json.Value) -> bool {
+    v is .Object { .. }
+}
+
+// A JSON number that JavaScript's Number.isInteger accepts (1, 1.0, 1e3), as an i64.
+pub fn as_int(v: Option<std.json.Value>) -> Option<i64> {
+    let .Some(x) = v else { return .None }
+    let .Number { value } = x else { return .None }
+    let exact: Option<i64> = try { .Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    if exact is .Some(n) { return .Some(n) }
+    let f: f64 = try { std.num.parse_f64_bytes(std.bytes.of_str(value.text).view_of())? } catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(f) || std.f64.floor(f) != f { return .None }
+    if f > 9.0e18 || f < -9.0e18 { return .None }
+    .Some(std.f64.to_i64(f))
+}
+
+pub fn is_true(v: Option<std.json.Value>) -> bool {
+    if v is .Some(x) {
+        if x is .Bool { value } { return value }
+    }
+    false
+}
+
+pub fn is_some_value(v: Option<std.json.Value>) -> bool {
+    v.is_some()
+}
+
+// JavaScript's `typeof v === 'string' && v !== ''`, refused as `bad-<name>`.
+pub fn req_str(v: Option<std.json.Value>, name: str) -> str fails { Refusal } {
+    let .Some(s) = as_str(v) else { fail refuse(400, "bad-$name") }
+    if s == "" { fail refuse(400, "bad-$name") }
+    s
+}
+
+pub fn req_int(v: Option<std.json.Value>, name: str) -> i64 fails { Refusal } {
+    let .Some(n) = as_int(v) else { fail refuse(400, "bad-$name") }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// A JavaScript object's keys and values, in the order JavaScript keeps them: keys that are array
+// indexes first, ascending, then the others in the order they were added. A key set again keeps
+// its place.
+
+pub struct Dict {
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+}
+
+pub fn Dict.new() -> Dict {
+    Dict { keys: [], values: [] }
+}
+
+priv fn array_index(k: str) -> Option<u64> {
+    if k.len() == 0 || k.len() > 10 { return .None }
+    if k.len() > 1 && k.byte(0) == '0' { return .None }
+    let n: u64 = 0
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n >= 4294967295 { return .None }
+    .Some(n)
+}
+
+pub fn Dict.find(d: Dict, k: str) -> Option<u64> {
+    for i in 0..d.keys.len() {
+        if d.keys[i] == k { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Dict.get(d: Dict, k: str) -> Option<std.json.Value> {
+    if d.find(k) is .Some(i) { .Some(d.values[i].clone()) } else { .None }
+}
+
+pub fn Dict.set(mut d: Dict, k: str, v: std.json.Value) {
+    if d.find(k) is .Some(i) {
+        d.values[i] = v.clone()
+        return
+    }
+    if array_index(k) is .Some(n) {
+        let at: u64 = 0
+        while at < d.keys.len() {
+            let .Some(m) = array_index(d.keys[at]) else { break }
+            if m > n { break }
+            at += 1
+        }
+        let keys: Vec<str> = []
+        let values: Vec<std.json.Value> = []
+        for i in 0..d.keys.len() {
+            if i == at {
+                keys.push(k.clone())
+                values.push(v.clone())
+            }
+            keys.push(d.keys[i].clone())
+            values.push(d.values[i].clone())
+        }
+        if at == d.keys.len() {
+            keys.push(k.clone())
+            values.push(v.clone())
+        }
+        d.keys = keys
+        d.values = values
+        return
+    }
+    d.keys.push(k.clone())
+    d.values.push(v.clone())
+}
+
+pub fn Dict.remove(mut d: Dict, k: str) {
+    let .Some(at) = d.find(k) else { return }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for i in 0..d.keys.len() {
+        if i != at {
+            keys.push(d.keys[i].clone())
+            values.push(d.values[i].clone())
+        }
+    }
+    d.keys = keys
+    d.values = values
+}
+
+pub fn Dict.len(d: Dict) -> u64 {
+    d.keys.len()
+}
+
+// Object.entries for an object; for an array, its indexes as keys (as JavaScript does).
+pub fn Dict.from_value(v: std.json.Value) -> Dict {
+    let d = Dict.new()
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { d.set(keys.get(i).clone(), values.get(i).clone()) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { d.set(ji(i.to_i64()), items.get(i).clone()) }
+        },
+        _ => {},
+    }
+    d
+}
+
+// path -> hash
+pub struct Files {
+    d: Dict,
+}
+
+pub fn Files.new() -> Files {
+    Files { d: Dict.new() }
+}
+
+pub fn Files.get(f: Files, path: str) -> Option<str> {
+    as_str(f.d.get(path))
+}
+
+pub fn Files.set(mut f: Files, path: str, hash: str) {
+    f.d.set(path, .Str { value: hash.clone() })
+}
+
+pub fn Files.remove(mut f: Files, path: str) {
+    f.d.remove(path)
+}
+
+pub fn Files.len(f: Files) -> u64 {
+    f.d.len()
+}
+
+pub fn Files.path(f: Files, i: u64) -> str {
+    f.d.keys[i].clone()
+}
+
+pub fn Files.hash(f: Files, i: u64) -> str {
+    as_str(.Some(f.d.values[i].clone())) ?? ""
+}
+
+pub fn Files.to_json(f: Files) -> str {
+    let fields: Vec<(str, str)> = []
+    for i in 0..f.len() { fields.push((f.path(i), jq(f.hash(i)))) }
+    jo(fields.view_of())
+}
+
+pub fn Files.parse(text: str) -> Files {
+    let .Some(v) = parse_json(std.bytes.of_str(text).view_of()) else { return Files.new() }
+    Files { d: Dict.from_value(v) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Strings as JavaScript sees them: UTF-16 code units.
+
+priv fn utf16_units(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c >= 0x10000 {
+            let v = c - 0x10000
+            out.push(0xd800 + (v >> 10))
+            out.push(0xdc00 + (v & 0x3ff))
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+// a < b as JavaScript compares strings.
+pub fn js_less(a: str, b: str) -> bool {
+    let x = utf16_units(a)
+    let y = utf16_units(b)
+    let n = std.num.min<u64>(x.len(), y.len())
+    for i in 0..n {
+        if x[i] != y[i] { return x[i] < y[i] }
+    }
+    x.len() < y.len()
+}
+
+pub fn js_sort(mut v: Vec<str>) {
+    // Insertion sort: the lists are short (check names).
+    for i in 1..v.len() {
+        let j = i
+        while j > 0 && js_less(v[j], v[j - 1]) {
+            let t = v[j].clone()
+            v[j] = v[j - 1].clone()
+            v[j - 1] = t
+            j -= 1
+        }
+    }
+}
+
+pub fn contains_str(v: [str], s: str) -> bool {
+    for x in v {
+        if x == s { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// The host.
+
+pub fn now() -> i64 needs { bhost.Host } {
+    std.f64.to_i64(bhost.Host.now())
+}
+
+priv fn take(n: i32) -> Vec<u8> needs { bhost.Host } {
+    let buf: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    if n > 0 {
+        let s: [u8] = buf.items.slice_mut(0, n.to_u64())
+        bhost.Host.take(mut s)
+    }
+    buf
+}
+
+pub enum Arg {
+    Int(i64),
+    Text(str),
+    Null,
+}
+
+pub fn aint(n: i64) -> Arg {
+    .Int(n)
+}
+
+pub fn atext(s: str) -> Arg {
+    .Text(s.clone())
+}
+
+pub fn aopt_int(n: Option<i64>) -> Arg {
+    if n is .Some(v) { .Int(v) } else { .Null }
+}
+
+pub fn aopt_text(s: Option<str>) -> Arg {
+    if s is .Some(v) { .Text(v.clone()) } else { .Null }
+}
+
+priv fn args_json(args: [Arg]) -> str {
+    let items: Vec<str> = []
+    for a in args {
+        match a {
+            .Int(n) => items.push(ji(n)),
+            .Text(s) => items.push(jq(s)),
+            .Null => items.push("null"),
+        }
+    }
+    ja(items.view_of())
+}
+
+pub struct Row {
+    v: std.json.Value,
+}
+
+// Runs one statement and answers its rows.
+pub fn sql(q: str, args: [Arg]) -> Vec<Row> needs { bhost.Host } fails { Broken } {
+    let n = bhost.Host.sql(q, args_json(args))
+    if n < 0 {
+        let msg = take(-n - 1)
+        fail Broken { message: "SQL failed (${q}): ${std.text.from_utf8_slice(msg.view_of()) ?? ""}" }
+    }
+    let bytes = take(n)
+    let .Some(v) = parse_json(bytes.view_of()) else { fail Broken { message: "the host answered rows that are not JSON" } }
+    let out: Vec<Row> = []
+    if v is .List { items } {
+        for i in 0..items.len() { out.push(Row { v: items.get(i).clone() }) }
+    }
+    out
+}
+
+pub fn exec(q: str, args: [Arg]) needs { bhost.Host } fails { Broken } {
+    let _ = sql(q, args)?
+}
+
+pub fn one(q: str, args: [Arg]) -> Option<Row> needs { bhost.Host } fails { Broken } {
+    let rows = sql(q, args)?
+    if rows.len() == 0 { return .None }
+    .Some(Row { v: rows[0].v.clone() })
+}
+
+pub fn exists(q: str, args: [Arg]) -> bool needs { bhost.Host } fails { Broken } {
+    sql(q, args)?.len() > 0
+}
+
+pub fn last_id() -> i64 needs { bhost.Host } fails { Broken } {
+    let .Some(r) = one("SELECT last_insert_rowid() AS id", [])? else { fail Broken { message: "no last_insert_rowid" } }
+    r.int("id")
+}
+
+pub fn Row.int(r: Row, k: str) -> i64 {
+    as_int(field(r.v, k)) ?? 0
+}
+
+pub fn Row.opt_int(r: Row, k: str) -> Option<i64> {
+    as_int(field(r.v, k))
+}
+
+pub fn Row.text(r: Row, k: str) -> str {
+    as_str(field(r.v, k)) ?? ""
+}
+
+pub fn Row.opt_text(r: Row, k: str) -> Option<str> {
+    as_str(field(r.v, k))
+}
+
+// The row as JSON text, columns in the order SQLite answered them.
+pub fn Row.json(r: Row) -> str {
+    jv(r.v)
+}
+
+// Asks the host for something asynchronous (see bhost.Host.io); .None when there is none.
+pub fn io(req: str) -> Option<Vec<u8>> needs { bhost.Host } fails { Need } {
+    let n = bhost.Host.io(req)
+    if n == -1 { fail Need {} }
+    if n == -2 { return .None }
+    .Some(take(n))
+}
+
+// Puts an object into the bucket before the attempt commits: the host puts what was asked for,
+// rolls back and runs the attempt again, which then finds the object there.
+pub fn put_object(key: str, encoding: str, data: [u8]) needs { bhost.Host } {
+    let _ = bhost.Host.put(key, encoding, data)
+}
+
+pub fn effect(what: str) needs { bhost.Host } {
+    bhost.Host.effect(what, [])
+}
+
+pub fn effect_with(what: str, body: [u8]) needs { bhost.Host } {
+    bhost.Host.effect(what, body)
+}
+
+// Sends `data` to every connection of `agent`.
+pub fn notify(agent: str, data: str) needs { bhost.Host } {
+    effect(jo([("t", jq("send")), ("to", jq("agent")), ("agent", jq(agent)), ("data", jq(data))]))
+}
+
+// Sends `data` on the connection the message came from.
+pub fn send_self(data: str) needs { bhost.Host } {
+    effect(jo([("t", jq("send")), ("to", jq("self")), ("data", jq(data))]))
+}
+
+pub fn console_error(line: str) needs { bhost.Host } {
+    effect(jo([("t", jq("log")), ("line", jq(line))]))
+}

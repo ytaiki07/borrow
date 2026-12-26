@@ -1,0 +1,206 @@
+namespace bserver
+
+// The server's settings and tokens, and the HTTP side of the Worker: health, authentication,
+// contents (`/repos/<name>/objects/<sha256>`) and handing a WebSocket over to the repository.
+
+@derive(Copy)
+pub struct Settings {
+    lease_ms: i64,
+    max_borrow_ms: i64,
+    gc_grace_ms: i64,
+    max_object_bytes: i64,
+}
+
+pub fn Settings.defaults() -> Settings {
+    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 104857600 }
+}
+
+pub struct SettingsError {
+    message: str,
+}
+
+priv const MAX_SAFE_INTEGER: i64 = 9007199254740991
+
+priv fn whole(raw: Option<str>, name: str, fallback: i64, min: i64, max: i64) -> i64 fails { SettingsError } {
+    let .Some(r) = raw else { return fallback }
+    if r == "" { return fallback }
+    for i in 0..r.len() {
+        let c = r.byte(i)
+        if c < '0' || c > '9' { fail SettingsError { message: "$name must be a whole number, not ${jq(r)}" } }
+    }
+    // Leading zeros are allowed (Number("007") is 7); more digits than a safe integer has are not.
+    let digits = r.clone()
+    while digits.len() > 1 && digits.byte(0) == '0' { digits = digits[1..digits.len()].clone() }
+    let n: i64 = if digits.len() > 16 { -1 } else { try { std.num.parse_i64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => -1 } }
+    if n < 0 || n > MAX_SAFE_INTEGER || n < min || n > max {
+        fail SettingsError { message: "$name must be from ${ji(min)} to ${ji(max)}, not $r" }
+    }
+    n
+}
+
+// The same names on Cloudflare (Worker vars) and on a VM; an empty or missing value means the
+// default.
+pub fn read_settings(env: std.json.Value) -> Settings fails { SettingsError } {
+    let d = Settings.defaults()
+    Settings {
+        lease_ms: whole(as_str(field(env, "LEASE_MS")), "LEASE_MS", d.lease_ms, 1, MAX_SAFE_INTEGER)?,
+        max_borrow_ms: whole(as_str(field(env, "MAX_BORROW_MS")), "MAX_BORROW_MS", d.max_borrow_ms, 1, MAX_SAFE_INTEGER)?,
+        gc_grace_ms: whole(as_str(field(env, "GC_GRACE_MS")), "GC_GRACE_MS", d.gc_grace_ms, 0, MAX_SAFE_INTEGER)?,
+        max_object_bytes: whole(as_str(field(env, "MAX_OBJECT_BYTES")), "MAX_OBJECT_BYTES", d.max_object_bytes, 1, 2147483647)?,
+    }
+}
+
+pub fn Settings.to_json(s: Settings) -> str {
+    jo([
+        ("leaseMs", ji(s.lease_ms)),
+        ("maxBorrowMs", ji(s.max_borrow_ms)),
+        ("gcGraceMs", ji(s.gc_grace_ms)),
+        ("maxObjectBytes", ji(s.max_object_bytes)),
+    ])
+}
+
+// ---------------------------------------------------------------------------------------------
+
+pub struct Caller {
+    role: str,
+    name: str,
+}
+
+pub fn Caller.to_json(c: Caller) -> str {
+    jo([("role", jq(c.role)), ("name", jq(c.name))])
+}
+
+pub fn Caller.from_value(v: std.json.Value) -> Option<Caller> {
+    let .Some(role) = as_str(field(v, "role")) else { return .None }
+    let .Some(name) = as_str(field(v, "name")) else { return .None }
+    .Some(Caller { role, name })
+}
+
+pub struct Token {
+    token: str,
+    caller: Caller,
+}
+
+priv fn is_role(r: str) -> bool {
+    r == "agent" || r == "checker" || r == "admin"
+}
+
+pub fn parse_tokens(raw: str) -> Vec<Token> fails { SettingsError } {
+    let .Some(v) = parse_json(std.bytes.of_str(raw).view_of()) else { fail SettingsError { message: "tokens must be a JSON object" } }
+    if !is_object(v) { fail SettingsError { message: "tokens must be a JSON object" } }
+    let d = Dict.from_value(v)
+    let out: Vec<Token> = []
+    for i in 0..d.len() {
+        let token = d.keys[i].clone()
+        if token == "" { fail SettingsError { message: "a token must not be empty" } }
+        let entry = d.values[i].clone()
+        let role = as_str(field(entry, "role")) ?? ""
+        let name = as_str(field(entry, "name")) ?? ""
+        if !is_object(entry) || !is_role(role) || name == "" {
+            fail SettingsError { message: "the entry of a token must be { role: agent | checker | admin, name }" }
+        }
+        out.push(Token { token, caller: Caller { role, name } })
+    }
+    out
+}
+
+pub struct Config {
+    tokens: Vec<Token>,
+    settings: Settings,
+}
+
+pub fn configure(env: std.json.Value) -> Config fails { SettingsError } {
+    let raw = as_str(field(env, "TOKENS")) ?? ""
+    if raw == "" { fail SettingsError { message: "TOKENS is not set" } }
+    Config { tokens: parse_tokens(raw)?, settings: read_settings(env)? }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+priv fn respond_json(status: u64, body: str) needs { bhost.Host } {
+    effect_with(
+        jo([("t", jq("respond")), ("status", ji(status.to_i64())), ("headers", jo([("content-type", jq("application/json"))]))]),
+        std.bytes.of_str(body).view_of(),
+    )
+}
+
+priv fn reason(r: str) -> str {
+    jo([("reason", jq(r))])
+}
+
+priv fn authenticate(authorization: str, tokens: [Token]) -> Option<Caller> {
+    if !authorization.starts_with("Bearer ") || authorization.len() <= 7 { return .None }
+    let token: str = authorization[7..authorization.len()].clone()
+    for t in tokens {
+        if t.token == token { return .Some(Caller { role: t.caller.role.clone(), name: t.caller.name.clone() }) }
+    }
+    .None
+}
+
+priv fn segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in path.split("/") {
+        if s != "" { out.push(s.clone()) }
+    }
+    out
+}
+
+// JavaScript's Number(header) > max, where an empty header is 0 and a malformed one is NaN.
+priv fn declared_too_large(header: str, max: i64) -> bool {
+    let t = header.trim()
+    if t == "" { return false }
+    let f: f64 = try { std.num.parse_f64_bytes(std.bytes.of_str(t).view_of())? } catch { std.Malformed { .. } => return false }
+    f > max.to_f64()
+}
+
+priv fn objects(method: str, content_length: str, store: Store, hash: str, max_bytes: i64) needs { bhost.Host } fails { Need, Broken } {
+    if !is_hash(hash) { return respond_json(400, reason("bad-hash")) }
+    if method == "PUT" {
+        if declared_too_large(content_length, max_bytes) { return respond_json(413, reason("too-large")) }
+        // Asks for whether the object is there along with the body, so one round trip fetches both.
+        let _ = bhost.Host.io(jo([("op", jq("head")), ("key", jq(store.key(hash)))]))
+        let data = io(jo([("op", jq("body"))]))? ?? []
+        if data.len().to_i64() > max_bytes { return respond_json(413, reason("too-large")) }
+        if sha256_hex(data.view_of()) != hash { return respond_json(400, reason("hash-mismatch")) }
+        let _ = store.put(data.view_of(), .Some(hash.clone()))?
+        return respond_json(200, jo([("hash", jq(hash))]))
+    }
+    if method == "GET" {
+        let .Some(data) = store.get(hash)? else { return respond_json(404, reason("no-such-object")) }
+        effect_with(
+            jo([("t", jq("respond")), ("status", "200"), ("headers", jo([("cache-control", jq("private, max-age=31536000, immutable"))]))]),
+            data.view_of(),
+        )
+        return
+    }
+    respond_json(405, reason("method-not-allowed"))
+}
+
+// One request to the Worker. `request` holds method, path (the URL's pathname), authorization,
+// upgrade and contentLength. It ends in a response, or in handing the connection to the
+// repository's Durable Object.
+pub fn route(env: std.json.Value, request: std.json.Value) needs { bhost.Host } fails { Need, Broken } {
+    let config = try { configure(env)? } catch {
+        SettingsError { message } => {
+            console_error(jo([("level", jq("error")), ("event", jq("misconfigured")), ("error", jq(message))]))
+            return respond_json(500, jo([("reason", jq("misconfigured")), ("error", jq(message))]))
+        },
+    }
+    let path = as_str(field(request, "path")) ?? "/"
+    if path == "/healthz" { return respond_json(200, jo([("ok", "true")])) }
+    let .Some(caller) = authenticate(as_str(field(request, "authorization")) ?? "", config.tokens.view_of()) else {
+        return respond_json(401, reason("unauthenticated"))
+    }
+    let parts = segments(path)
+    if parts.len() < 2 || parts[0] != "repos" || !is_repo_name(parts[1]) { return respond_json(404, reason("no-such-route")) }
+    let name = parts[1].clone()
+    if parts.len() == 4 && parts[2] == "objects" {
+        let method = as_str(field(request, "method")) ?? "GET"
+        let length = as_str(field(request, "contentLength")) ?? ""
+        return objects(method, length, Store { repo: name }, parts[3], config.settings.max_object_bytes)?
+    }
+    if parts.len() > 2 { return respond_json(404, reason("no-such-route")) }
+    let upgrade = as_str(field(request, "upgrade")) ?? ""
+    if upgrade.lower() != "websocket" { return respond_json(426, reason("websocket-required")) }
+    effect(jo([("t", jq("forward")), ("repo", jq(name)), ("caller", caller.to_json())]))
+}

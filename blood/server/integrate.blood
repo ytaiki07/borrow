@@ -1,0 +1,539 @@
+namespace bserver
+
+// Integrating a task's changes into pointers, the queue of integrations that wait for checks or
+// a freeze, and moving pointers.
+
+pub struct Outcome {
+    status: str,
+    json: str,
+}
+
+pub fn Outcome.rejected(reason: str, detail: Option<str>) -> Outcome {
+    let json = if detail is .Some(d) {
+        jo([("status", jq("rejected")), ("reason", jq(reason)), ("detail", d.clone())])
+    } else {
+        jo([("status", jq("rejected")), ("reason", jq(reason))])
+    }
+    Outcome { status: "rejected", json }
+}
+
+pub fn Outcome.queued(reason: str, pending: i64, trees: str) -> Outcome {
+    Outcome { status: "queued", json: jo([("status", jq("queued")), ("reason", jq(reason)), ("pending", ji(pending)), ("trees", trees.clone())]) }
+}
+
+pub fn Outcome.stored(text: str) -> Outcome {
+    let v = parse_json(std.bytes.of_str(text).view_of()) ?? .Null
+    Outcome { status: as_str(field(v, "status")) ?? "", json: text.clone() }
+}
+
+pub struct Part {
+    pointer: str,
+    base: i64,
+    // path -> hash, or null for a deleted file
+    changes: Dict,
+    message: Option<str>,
+}
+
+pub fn Part.to_json(p: Part) -> str {
+    let changes: Vec<(str, str)> = []
+    for i in 0..p.changes.len() {
+        changes.push((p.changes.keys[i].clone(), jopt_q(as_str(.Some(p.changes.values[i].clone())))))
+    }
+    if p.message is .Some(m) {
+        jo([("pointer", jq(p.pointer)), ("base", ji(p.base)), ("changes", jo(changes.view_of())), ("message", jq(m))])
+    } else {
+        jo([("pointer", jq(p.pointer)), ("base", ji(p.base)), ("changes", jo(changes.view_of()))])
+    }
+}
+
+pub fn parts_json(parts: [Part]) -> str {
+    let items: Vec<str> = []
+    for p in parts { items.push(p.to_json()) }
+    ja(items.view_of())
+}
+
+pub fn parse_parts(text: str) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let .Some(v) = parse_json(std.bytes.of_str(text).view_of()) else { return out }
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let o = items.get(i).clone()
+            out.push(Part {
+                pointer: as_str(field(o, "pointer")) ?? "",
+                base: as_int(field(o, "base")) ?? 0,
+                changes: Dict.from_value(field(o, "changes") ?? .Null),
+                message: as_str(field(o, "message")),
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_message_parts(body: std.json.Value) -> Vec<Part> fails { Refusal } {
+    let raw: Vec<std.json.Value> = []
+    if field(body, "parts") is .Some(p) {
+        if p is .List { items } {
+            for i in 0..items.len() { raw.push(items.get(i).clone()) }
+        } else {
+            raw.push(one_part(body))
+        }
+    } else {
+        raw.push(one_part(body))
+    }
+    if raw.len() == 0 { fail refuse(400, "bad-parts") }
+    let message: Option<str> = if field(body, "message") is .Some(m) {
+        let .Some(text) = as_str(.Some(m)) else { fail refuse(400, "bad-commit-message") }
+        if utf16_len(text) > MAX_MESSAGE_LENGTH { fail refuse(400, "bad-commit-message") }
+        .Some(text)
+    } else {
+        .None
+    }
+    let seen: Vec<str> = []
+    let out: Vec<Part> = []
+    for p in raw {
+        let pointer = req_str(field(p, "pointer"), "pointer")?
+        if contains_str(seen.view_of(), pointer) { fail refuse(400, "duplicate-pointer") }
+        seen.push(pointer.clone())
+        let .Some(changes_value) = field(p, "changes") else { fail refuse(400, "bad-changes") }
+        if !(changes_value is .Object { .. } || changes_value is .List { .. }) { fail refuse(400, "bad-changes") }
+        let given = Dict.from_value(changes_value)
+        let changes = Dict.new()
+        for i in 0..given.len() {
+            let path = given.keys[i].clone()
+            check_path(path)?
+            let hash = given.values[i].clone()
+            let fine = if hash is .Null { true } else { if as_str(.Some(hash.clone())) is .Some(h) { is_hash(h) } else { false } }
+            if !fine { fail refuse_with(400, "bad-hash", jo([("path", jq(path))])) }
+            changes.set(path, hash)
+        }
+        let base = req_int(field(p, "base"), "base")?
+        let m: Option<str> = if message is .Some(t) { if t == "" { .None } else { .Some(t.clone()) } } else { .None }
+        out.push(Part { pointer, base, changes, message: m })
+    }
+    out
+}
+
+priv fn one_part(body: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if field(body, "pointer") is .Some(v) { o.push("pointer", v) }
+    if field(body, "base") is .Some(v) { o.push("base", v) }
+    if field(body, "changes") is .Some(v) { o.push("changes", v) }
+    o.finish()
+}
+
+pub fn remember_outcome(task: str, op: str, outcome: Outcome) needs { bhost.Host } fails { Broken } {
+    exec("INSERT OR REPLACE INTO ops (op, outcome) VALUES (?, ?)", [atext(op_key(task, op)), atext(outcome.json)])?
+    exec("INSERT OR IGNORE INTO ops (op, outcome) VALUES (?, ?)", [atext(op_owner_key(op)), atext(task)])?
+}
+
+pub fn integrate(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> Outcome needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let op = req_str(field(body, "op"), "op")?
+    if one("SELECT outcome FROM ops WHERE op = ?", [atext(op_key(task, op))])? is .Some(done) { return Outcome.stored(done.text("outcome")) }
+    let queued = one("SELECT * FROM pending WHERE op = ?", [atext(op)])?
+    if queued is .Some(q) {
+        let p = Pending.from_row(q)
+        if p.task == task { return Outcome.queued(p.reason, p.id, p.trees) }
+    }
+    let owner = one("SELECT outcome FROM ops WHERE op = ?", [atext(op_owner_key(op))])?
+    let taken = if owner is .Some(o) { o.text("outcome") != task } else { false }
+    if queued.is_some() || taken { fail refuse(409, "op-in-use") }
+    // Outcomes stored before ops were kept per task are still answered as they were.
+    if one("SELECT outcome FROM ops WHERE op = ?", [atext(op)])? is .Some(legacy) { return Outcome.stored(legacy.text("outcome")) }
+    // A task has at most one integration waiting (OnePendingPerTask in spec/Borrow.tla).
+    if one("SELECT * FROM pending WHERE task = ?", [atext(task)])? is .Some(w) {
+        fail refuse_with(409, "already-pending", jo([("pending", ji(w.int("id")))]))
+    }
+    touch(c, caller, task)?
+    let parts = parse_message_parts(body)?
+    let outcome = attempt(op, task, caller.name, parts.view_of(), false)?
+    if outcome.status == "queued" { return outcome }
+    remember_outcome(task, op, outcome)?
+    outcome
+}
+
+pub struct Change {
+    path: str,
+    before: Option<str>,
+    after: Option<str>,
+}
+
+pub struct Plan {
+    pointer: str,
+    from: i64,
+    files: Files,
+    tree: str,
+    changed: Vec<Change>,
+}
+
+pub fn Plan.clone_plan(p: Plan) -> Plan {
+    let changed: Vec<Change> = []
+    for ch in p.changed { changed.push(Change { path: ch.path.clone(), before: ch.before.clone(), after: ch.after.clone() }) }
+    Plan { pointer: p.pointer.clone(), from: p.from, files: Files { d: Dict { keys: p.files.d.keys.clone(), values: p.files.d.values.clone() } }, tree: p.tree.clone(), changed }
+}
+
+pub enum Planned {
+    Ready(Plan),
+    Refused { reason: str, detail: Option<str> },
+}
+
+priv fn path_detail(pointer: str, path: str) -> Option<str> {
+    .Some(jo([("pointer", jq(pointer)), ("path", jq(path))]))
+}
+
+pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) -> Outcome needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let hashes: Vec<str> = []
+    for p in parts {
+        for i in 0..p.changes.len() {
+            if as_str(.Some(p.changes.values[i].clone())) is .Some(h) { hashes.push(h) }
+        }
+    }
+    require_objects(hashes.view_of())?
+    let plans: Vec<Plan> = []
+    for part in parts {
+        match plan(task, part)? {
+            .Ready(pl) => plans.push(pl),
+            .Refused { reason, detail } => return Outcome.rejected(reason, detail),
+        }
+    }
+    let is_frozen = false
+    for pl in plans {
+        if frozen(pl.pointer)? is .Some(f) {
+            let fps = f.path_list()
+            for ch in pl.changed {
+                for fp in fps {
+                    if bcore.covers(fp, ch.path) { is_frozen = true }
+                }
+            }
+        }
+    }
+    let trees = Dict.new()
+    for pl in plans { trees.set(pl.pointer, .Str { value: pl.tree.clone() }) }
+    let trees_json = jv(.Object { keys: buf_of(trees.keys.view_of()), values: buf_of_values(trees.values.view_of()) })
+    if is_frozen && !approved { return enqueue(op, task, agent, parts, "frozen", trees_json)? }
+    for pl in plans {
+        let state = check_state(pl.pointer, pl.tree)?
+        if state.failed.len() > 0 {
+            return Outcome.rejected("check-failed", .Some(jo([("pointer", jq(pl.pointer)), ("failed", jstrings(state.failed.view_of()))])))
+        }
+        if state.missing.len() > 0 { return enqueue(op, task, agent, parts, "checks", trees_json)? }
+    }
+    let message: Option<str> = if parts.len() > 0 { parts[0].message.clone() } else { .None }
+    let remaps: Vec<Vec<Remap>> = []
+    for pl in plans { remaps.push(remap_plan(pl.pointer, pl.changed.view_of(), .Some(task.clone()))?) }
+    let versions = Dict.new()
+    for i in 0..plans.len() {
+        let pl = plans[i].clone_plan()
+        exec(
+            "INSERT INTO versions (parent, tree, task, agent, at, message) VALUES (?, ?, ?, ?, ?, ?)",
+            [aint(pl.from), atext(pl.tree), atext(task), atext(agent), aint(now()), aopt_text(message)],
+        )?
+        let id = last_id()?
+        exec("UPDATE pointers SET version = ? WHERE name = ?", [aint(id), atext(pl.pointer)])?
+        versions.set(pl.pointer, .Number { value: std.json.Number { text: ji(id) } })
+        let paths: Vec<str> = []
+        for ch in pl.changed { paths.push(ch.path.clone()) }
+        log("integrate", jo([
+            ("op", jq(op)),
+            ("task", jq(task)),
+            ("agent", jq(agent)),
+            ("pointer", jq(pl.pointer)),
+            ("from", ji(pl.from)),
+            ("version", ji(id)),
+            ("paths", jstrings(paths.view_of())),
+        ]))?
+        release_borrows(task, .Some(pl.pointer.clone()), "integrated")?
+        apply_remap(remaps[i].view_of())?
+    }
+    let versions_json = jv(.Object { keys: buf_of(versions.keys.view_of()), values: buf_of_values(versions.values.view_of()) })
+    Outcome { status: "integrated", json: jo([("status", jq("integrated")), ("versions", versions_json)]) }
+}
+
+priv fn buf_of(v: [str]) -> buf<str> {
+    let b = std.buf.new<str>()
+    for s in v { b.push(s.clone()) }
+    b
+}
+
+priv fn buf_of_values(v: [std.json.Value]) -> buf<std.json.Value> {
+    let b = std.buf.new<std.json.Value>()
+    for x in v { b.push(x.clone()) }
+    b
+}
+
+priv fn enqueue(op: str, task: str, agent: str, parts: [Part], reason: str, trees: str) -> Outcome needs { bhost.Host } fails { Broken } {
+    if one("SELECT * FROM pending WHERE op = ?", [atext(op)])? is .Some(row) {
+        let id = row.int("id")
+        exec("UPDATE pending SET reason = ?, trees = ? WHERE id = ?", [atext(reason), atext(trees), aint(id)])?
+        return Outcome.queued(reason, id, trees)
+    }
+    exec(
+        "INSERT INTO pending (op, task, agent, parts, reason, trees) VALUES (?, ?, ?, ?, ?, ?)",
+        [atext(op), atext(task), atext(agent), atext(parts_json(parts)), atext(reason), atext(trees)],
+    )?
+    let id = last_id()?
+    log("queue", jo([("op", jq(op)), ("task", jq(task)), ("reason", jq(reason)), ("pending", ji(id))]))?
+    Outcome.queued(reason, id, trees)
+}
+
+// What integrating `part` would make of its pointer: the new files and tree, and what changed.
+priv fn plan(task: str, part: Part) -> Planned needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let from = pointer_version(part.pointer)?
+    let base_files = files_of(part.base)?
+    let cur_files = files_of(from)?
+    let mine = borrows_of("SELECT * FROM borrows WHERE task = ? AND pointer = ?", [atext(task), atext(part.pointer)])?
+    let stale: Vec<str> = []
+    for b in mine {
+        if b.kind == "shared" && b.stale == 1 { stale.push(jq(region_of(b))) }
+    }
+    if stale.len() > 0 { return .Refused { reason: "dependency-changed", detail: .Some(jo([("regions", ja(stale.view_of()))])) } }
+    let muts: Vec<Borrow> = []
+    for b in mine {
+        if b.kind == "mut" { muts.push(b.clone()) }
+    }
+    // The texts of every file changed by lines, fetched at once.
+    let wanted: Vec<Option<str>> = []
+    for i in 0..part.changes.len() {
+        let path = part.changes.keys[i].clone()
+        let by_lines = false
+        for b in muts {
+            if b.start.is_some() && b.path == path { by_lines = true }
+        }
+        if by_lines {
+            wanted.push(base_files.get(path))
+            wanted.push(as_str(.Some(part.changes.values[i].clone())))
+            wanted.push(cur_files.get(path))
+        }
+    }
+    prefetch_objects(store()?, wanted.view_of())?
+    let files = Files { d: Dict { keys: cur_files.d.keys.clone(), values: cur_files.d.values.clone() } }
+    let changed: Vec<Change> = []
+    for i in 0..part.changes.len() {
+        let path = part.changes.keys[i].clone()
+        let next: Option<str> = as_str(.Some(part.changes.values[i].clone()))
+        let base = base_files.get(path)
+        let cur = cur_files.get(path)
+        if next == base { continue }
+        let whole = false
+        for b in muts {
+            if b.start.is_none() && bcore.covers(b.path, path) { whole = true }
+        }
+        let result: Option<str> = .None
+        if whole {
+            if cur != base { return .Refused { reason: "stale-path", detail: path_detail(part.pointer, path) } }
+            result = next.clone()
+        } else {
+            let ranges: Vec<bcore.Lines> = []
+            let any_stale = false
+            for b in muts {
+                if b.start.is_some() && b.path == path {
+                    ranges.push(bcore.Lines { start: (b.bstart ?? 0).to_u64(), end: (b.bend ?? 0).to_u64() })
+                    if b.base != part.base { any_stale = true }
+                }
+            }
+            if ranges.len() == 0 || base.is_none() || next.is_none() {
+                return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) }
+            }
+            if any_stale { return .Refused { reason: "stale-base", detail: path_detail(part.pointer, path) } }
+            let base_text = text_of(base)?
+            let our_text = text_of(next)?
+            let cur_text = text_of(cur)?
+            let .Some(bt) = base_text else { return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) } }
+            let .Some(ot) = our_text else { return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) } }
+            if bcore.splice(bt.view_of(), ot.view_of(), bt.view_of(), ranges.view_of()).is_none() {
+                return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) }
+            }
+            let merged: Option<Vec<u8>> = if cur_text is .Some(ct) { bcore.splice(bt.view_of(), ot.view_of(), ct.view_of(), ranges.view_of()) } else { .None }
+            let .Some(m) = merged else { return .Refused { reason: "stale-path", detail: path_detail(part.pointer, path) } }
+            let same = if cur_text is .Some(ct) { ct.view_of() == m.view_of() } else { false }
+            result = if same { cur.clone() } else { .Some(store()?.put(m.view_of(), .None)?) }
+        }
+        if result == cur { continue }
+        if result is .Some(r) { files.set(path, r) } else { files.remove(path) }
+        changed.push(Change { path: path.clone(), before: cur.clone(), after: result.clone() })
+    }
+    if changed.len() == 0 { return .Refused { reason: "no-changes", detail: .None } }
+    let tree = store_tree(files)?
+    .Ready(Plan { pointer: part.pointer.clone(), from, files, tree, changed })
+}
+
+pub struct Remap {
+    b: Borrow,
+    start: i64,
+    end: i64,
+    revoke: Option<str>,
+    stale: bool,
+}
+
+// How the other tasks' borrows on `pointer` follow `changed`: line ranges move with the lines
+// around them, and are revoked when the lines inside change; `&` borrows become stale.
+pub fn remap_plan(pointer: str, changed: [Change], except: Option<str>) -> Vec<Remap> needs { bhost.Host } fails { Need, Broken } {
+    let others = borrows_of(
+        "SELECT * FROM borrows WHERE pointer = ? AND (? IS NULL OR task != ?)",
+        [atext(pointer), aopt_text(except), aopt_text(except)],
+    )?
+    let wanted: Vec<Option<str>> = []
+    for b in others {
+        if b.kind != "shared" && b.start.is_some() {
+            for ch in changed {
+                if ch.path == b.path {
+                    wanted.push(ch.before.clone())
+                    wanted.push(ch.after.clone())
+                }
+            }
+        }
+    }
+    prefetch_objects(store()?, wanted.view_of())?
+    let updates: Vec<Remap> = []
+    for b in others {
+        let touched = false
+        for ch in changed {
+            if bcore.covers(b.path, ch.path) { touched = true }
+        }
+        if !touched { continue }
+        if b.kind == "shared" {
+            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .None, stale: true })
+            continue
+        }
+        let .Some(start) = b.start else {
+            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
+            continue
+        }
+        let end = b.end ?? start
+        let before_hash: Option<str> = .None
+        let after_hash: Option<str> = .None
+        for ch in changed {
+            if ch.path == b.path {
+                before_hash = ch.before.clone()
+                after_hash = ch.after.clone()
+            }
+        }
+        let before = text_of(before_hash)?
+        let after = text_of(after_hash)?
+        let .Some(bt) = before else {
+            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
+            continue
+        }
+        let .Some(at) = after else {
+            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
+            continue
+        }
+        let .Some(m) = moved_range(bt.view_of(), at.view_of(), start, end) else {
+            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
+            continue
+        }
+        if m.0 != start || m.1 != end { updates.push(Remap { b: b.clone(), start: m.0, end: m.1, revoke: .None, stale: false }) }
+    }
+    updates
+}
+
+pub fn apply_remap(updates: [Remap]) needs { bhost.Host } fails { Broken } {
+    for u in updates {
+        if u.revoke is .Some(why) {
+            drop_borrow(u.b, why, true)?
+        } else if u.stale {
+            exec("UPDATE borrows SET stale = 1 WHERE id = ?", [aint(u.b.id)])?
+            log("stale", jo([("task", jq(u.b.task)), ("pointer", jq(u.b.pointer)), ("region", jq(region_of(u.b)))]))?
+            notify(u.b.agent, jo([("event", jq("changed")), ("task", jq(u.b.task)), ("pointer", jq(u.b.pointer)), ("region", jq(region_of(u.b)))]))
+        } else {
+            exec("UPDATE borrows SET start = ?, \"end\" = ? WHERE id = ?", [aint(u.start), aint(u.end), aint(u.b.id)])?
+        }
+    }
+}
+
+pub fn move_pointer(pointer: str, expect: i64, to: i64, approved: bool) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let from = pointer_version(pointer)?
+    if from != expect { fail refuse_with(409, "moved", jo([("version", ji(from))])) }
+    let target_tree = version_tree(to)?
+    let target_files = tree_files(target_tree)?
+    if frozen(pointer)?.is_some() && !approved { fail refuse(409, "frozen") }
+    let state = check_state(pointer, target_tree)?
+    if state.failed.len() > 0 || state.missing.len() > 0 {
+        fail refuse_with(409, "checks-required", jo([("missing", jstrings(state.missing.view_of())), ("failed", jstrings(state.failed.view_of()))]))
+    }
+    let before = files_of(from)?
+    let paths: Vec<str> = []
+    for i in 0..before.len() { paths.push(before.path(i)) }
+    for i in 0..target_files.len() {
+        let p = target_files.path(i)
+        if !contains_str(paths.view_of(), p) { paths.push(p) }
+    }
+    let changed: Vec<Change> = []
+    for p in paths {
+        let b = before.get(p)
+        let a = target_files.get(p)
+        if b != a { changed.push(Change { path: p.clone(), before: b, after: a }) }
+    }
+    let remap = remap_plan(pointer, changed.view_of(), .None)?
+    exec("UPDATE pointers SET version = ? WHERE name = ?", [aint(to), atext(pointer)])?
+    log("move", jo([("pointer", jq(pointer)), ("from", ji(from)), ("version", ji(to))]))?
+    apply_remap(remap.view_of())?
+    drain()?
+    pointer_info(pointer)?
+}
+
+pub fn list_pending() -> str needs { bhost.Host } fails { Broken } {
+    let items: Vec<str> = []
+    for p in pendings_of("SELECT * FROM pending ORDER BY id", [])? {
+        let trees = Dict.from_value(parse_json(std.bytes.of_str(p.trees).view_of()) ?? .Null)
+        let needs: Vec<(str, str)> = []
+        for i in 0..trees.len() {
+            let tree = as_str(.Some(trees.values[i].clone())) ?? ""
+            needs.push((trees.keys[i].clone(), jstrings(check_state(trees.keys[i], tree)?.missing.view_of())))
+        }
+        items.push(jo([
+            ("id", ji(p.id)),
+            ("task", jq(p.task)),
+            ("agent", jq(p.agent)),
+            ("reason", jq(p.reason)),
+            ("trees", jv(parse_json(std.bytes.of_str(p.trees).view_of()) ?? .Null)),
+            ("needs", jo(needs.view_of())),
+        ]))
+    }
+    ja(items.view_of())
+}
+
+pub fn approve(id: i64) -> Outcome needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let .Some(row) = one("SELECT * FROM pending WHERE id = ?", [aint(id)])? else { fail refuse(404, "no-such-pending") }
+    let p = Pending.from_row(row)
+    exec("UPDATE pending SET approved = 1 WHERE id = ?", [aint(id)])?
+    log("approve", jo([("pending", ji(id)), ("op", jq(p.op))]))?
+    retry(Pending { approved: 1, ..p })?
+}
+
+priv fn retry(p: Pending) -> Outcome needs { bhost.Host } fails { Need, Broken } {
+    let parts = parse_parts(p.parts)
+    let outcome: Outcome = try { attempt(p.op, p.task, p.agent, parts.view_of(), p.approved == 1)? } catch {
+        Refusal { reason, detail, .. } => Outcome.rejected(reason, detail),
+        _ => ?,
+    }
+    if outcome.status == "queued" { return outcome }
+    exec("DELETE FROM pending WHERE id = ?", [aint(p.id)])?
+    remember_outcome(p.task, p.op, outcome)?
+    log("settle", jo([("op", jq(p.op)), ("task", jq(p.task)), ("outcome", jq(outcome.status))]))?
+    notify(p.agent, jo([("event", jq("settled")), ("task", jq(p.task)), ("op", jq(p.op)), ("outcome", outcome.json.clone())]))
+    outcome
+}
+
+// Tries every waiting integration again, in the order they came.
+pub fn drain() needs { bhost.Host } fails { Need, Broken } {
+    for p in pendings_of("SELECT * FROM pending ORDER BY id", [])? {
+        if one("SELECT * FROM pending WHERE id = ?", [aint(p.id)])? is .Some(fresh) {
+            let _ = retry(Pending.from_row(fresh))?
+        }
+    }
+}
+
+pub fn post_check(body: std.json.Value) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let tree = req_str(field(body, "tree"), "tree")?
+    let name = req_str(field(body, "name"), "name")?
+    let .Some(passed_value) = field(body, "passed") else { fail refuse(400, "bad-passed") }
+    let .Bool { value: passed } = passed_value else { fail refuse(400, "bad-passed") }
+    let _ = tree_files(tree)?
+    exec(
+        "INSERT INTO checks (tree, name, passed) VALUES (?, ?, ?) ON CONFLICT (tree, name) DO UPDATE SET passed = excluded.passed",
+        [atext(tree), atext(name), aint(if passed { 1 } else { 0 })],
+    )?
+    log("check", jo([("tree", jq(tree)), ("name", jq(name)), ("passed", jb(passed))]))?
+    drain()?
+    jo([("tree", jq(tree)), ("name", jq(name)), ("passed", jb(passed))])
+}

@@ -1,0 +1,369 @@
+namespace bserver
+
+// Borrowing: `&mut` and `&` on regions of pointers, waiting in line, and handing borrows back.
+
+pub fn remember(task: str, req: Option<str>, status: u64, body: str) needs { bhost.Host } fails { Broken } {
+    let .Some(r) = req else { return }
+    let outcome = ja([ji(status.to_i64()), body.clone()])
+    exec("INSERT OR REPLACE INTO ops (op, outcome) VALUES (?, ?)", [atext("borrow:$task:$r"), atext(outcome)])?
+}
+
+priv fn expand(targets: [std.json.Value]) -> Vec<Resolved> needs { bhost.Host } fails { Refusal, Broken } {
+    let out: Vec<Resolved> = []
+    for t in targets {
+        let raw_region = field(t, "region")
+        let given = req_str(raw_region, "region")?
+        let .Some(reg) = bcore.normalize_region(given) else {
+            fail refuse_with(400, "bad-region", jo([("region", jv(raw_region ?? .Null))]))
+        }
+        if as_str(field(t, "pointer")) is .Some(p) {
+            let _ = pointer_version(p)?
+            let base: Option<i64> = if field(t, "base") is .Some(b) {
+                if b is .Null {
+                    .None
+                } else {
+                    let .Some(n) = as_int(.Some(b.clone())) else { fail refuse_with(404, "no-such-version", jo([("version", jv(b))])) }
+                    .Some(n)
+                }
+            } else {
+                .None
+            }
+            out.push(Resolved { pointer: p, reg: reg.clone(), base })
+        } else if as_str(field(t, "tag")) is .Some(tag) {
+            let pointers = sql("SELECT pointer FROM tags WHERE tag = ? ORDER BY pointer", [atext(tag)])?
+            if pointers.len() == 0 { fail refuse_with(404, "no-pointer-with-tag", jo([("tag", jq(tag))])) }
+            for p in pointers { out.push(Resolved { pointer: p.text("pointer"), reg: reg.clone(), base: .None }) }
+        } else {
+            fail refuse(400, "bad-target")
+        }
+    }
+    out
+}
+
+priv fn stale_base(t: Resolved) -> Refusal {
+    refuse_with(409, "stale-base", jo([("pointer", jq(t.pointer)), ("region", jq(t.reg))]))
+}
+
+priv fn hunks(a: [u8], b: [u8]) -> Vec<bcore.Hunk> {
+    bcore.hunks_of(a, b)
+}
+
+// Where a line range of `before` is in `after`, or .None when the lines inside it changed.
+pub fn moved_range(before: [u8], after: [u8], start: i64, end: i64) -> Option<(i64, i64)> {
+    let hs = hunks(before, after)
+    let r = bcore.Lines { start: start.to_u64(), end: end.to_u64() }
+    if bcore.any_touches_inside(hs.view_of(), r) { return .None }
+    let .Some(m) = bcore.map_range(r, hs.view_of(), false) else { return .None }
+    .Some((m.start.to_i64(), m.end.to_i64()))
+}
+
+// The rows a borrow of `targets` would insert, or a refusal.
+pub fn resolve(task: str, agent: str, kind: str, targets: [Resolved]) -> Vec<Borrow> needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let rows: Vec<Borrow> = []
+    for t in targets {
+        let current = pointer_version(t.pointer)?
+        let base = t.base ?? current
+        let path = bcore.region_path(t.reg) ?? ""
+        let lines = bcore.region_lines(t.reg)
+        let base_files = files_of(base)?
+        let row = Borrow {
+            id: 0,
+            task: task.clone(),
+            agent: agent.clone(),
+            pointer: t.pointer.clone(),
+            kind: kind.clone(),
+            path: path.clone(),
+            start: .None,
+            end: .None,
+            base,
+            bstart: .None,
+            bend: .None,
+            blob: .None,
+            since: now(),
+            frozen_ms: 0,
+            stale: 0,
+        }
+        if kind == "shared" {
+            rows.push(Borrow { blob: base_files.get(path), ..row })
+            continue
+        }
+        if frozen(t.pointer)? is .Some(f) {
+            if f.borrow == "reject" {
+                for fp in f.path_list() {
+                    if bcore.overlaps(fp, t.reg) {
+                        fail refuse_with(409, "frozen", jo([("pointer", jq(t.pointer)), ("region", jq(t.reg))]))
+                    }
+                }
+            }
+        }
+        let .Some(l) = lines else {
+            if base != current {
+                if base_files.get(path) != files_of(current)?.get(path) { fail stale_base(t) }
+            }
+            rows.push(row)
+            continue
+        }
+        let cur_hash: Option<str> = if base != current { files_of(current)?.get(path) } else { .None }
+        prefetch_objects(store()?, [base_files.get(path), cur_hash])?
+        let .Some(base_text) = text_of(base_files.get(path))? else {
+            fail refuse_with(409, "not-lineable", jo([("pointer", jq(t.pointer)), ("path", jq(path))]))
+        }
+        let bstart = l.start.to_i64()
+        let bend = l.end.to_i64()
+        if l.end > bcore.line_count(base_text.view_of()) {
+            fail refuse_with(409, "out-of-range", jo([("region", jq(t.reg))]))
+        }
+        let cur: (i64, i64) = (bstart, bend)
+        if base != current {
+            let .Some(cur_text) = text_of(files_of(current)?.get(path))? else { fail stale_base(t) }
+            let .Some(m) = moved_range(base_text.view_of(), cur_text.view_of(), bstart, bend) else { fail stale_base(t) }
+            cur = m
+        }
+        rows.push(Borrow { start: .Some(cur.0), end: .Some(cur.1), bstart: .Some(bstart), bend: .Some(bend), ..row })
+    }
+    if kind == "mut" {
+        for i in 0..rows.len() {
+            for j in 0..i {
+                if rows[j].pointer == rows[i].pointer && bcore.overlaps(region_of(rows[j]), region_of(rows[i])) {
+                    fail refuse(400, "overlapping-targets")
+                }
+            }
+        }
+    }
+    rows
+}
+
+pub struct Waiting {
+    wait: Wait,
+    rows: Vec<Borrow>,
+}
+
+// Every waiting borrow that still resolves, in the order they came.
+priv fn wait_graph() -> Vec<Waiting> needs { bhost.Host } fails { Need, Broken } {
+    let out: Vec<Waiting> = []
+    for w in waits_of("SELECT * FROM waits ORDER BY id", [])? {
+        let targets = resolved_list(w.targets)
+        let rows: Option<Vec<Borrow>> = try { .Some(resolve(w.task, w.agent, "mut", targets.view_of())?) } catch {
+            Refusal { .. } => .None,
+            _ => ?,
+        }
+        if rows is .Some(r) { out.push(Waiting { wait: w.clone(), rows: r }) }
+    }
+    out
+}
+
+// Who stands in the way of `rows`: the `&mut` borrows other tasks hold, and the waits of other
+// tasks that came before (`earlier`).
+priv fn blockers_of(task: str, rows: [Borrow], earlier: [Waiting]) -> Vec<Blocker> needs { bhost.Host } fails { Broken } {
+    let out: Vec<Blocker> = []
+    let held = borrows_of("SELECT * FROM borrows WHERE kind = 'mut' AND task != ?", [atext(task)])?
+    for r in rows {
+        let rg = region_of(r)
+        for h in held {
+            if h.pointer == r.pointer && bcore.overlaps(region_of(h), rg) {
+                out.push(Blocker { pointer: h.pointer.clone(), reg: region_of(h), task: h.task.clone(), agent: h.agent.clone(), waiting: false })
+            }
+        }
+        for e in earlier {
+            if e.wait.task != task {
+                for w in e.rows {
+                    if w.pointer == r.pointer && bcore.overlaps(region_of(w), rg) {
+                        out.push(Blocker { pointer: w.pointer.clone(), reg: region_of(w), task: w.task.clone(), agent: w.agent.clone(), waiting: true })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// Whether waiting for `from` would, through the waits in `graph`, end up waiting for `target`.
+priv fn reaches(from: [str], target: str, graph: [Waiting]) -> bool needs { bhost.Host } fails { Broken } {
+    let seen: Vec<str> = []
+    let stack: Vec<str> = []
+    for f in from { stack.push(f.clone()) }
+    while stack.len() > 0 {
+        let t = try { stack.pop()? } catch { NotFound { .. } => break }
+        if t == target { return true }
+        if contains_str(seen.view_of(), t) { continue }
+        seen.push(t.clone())
+        let found: Option<u64> = .None
+        for i in 0..graph.len() {
+            if graph[i].wait.task == t {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(i) = found else { continue }
+        let earlier: Vec<Waiting> = []
+        for j in 0..i { earlier.push(Waiting { wait: graph[j].wait.clone_wait(), rows: graph[j].rows.clone() }) }
+        for b in blockers_of(t, graph[i].rows.view_of(), earlier.view_of())? { stack.push(b.task.clone()) }
+    }
+    false
+}
+
+pub fn Wait.clone_wait(w: Wait) -> Wait {
+    Wait { id: w.id, req: w.req.clone(), task: w.task.clone(), agent: w.agent.clone(), targets: w.targets.clone(), at: w.at }
+}
+
+priv fn insert_rows(rows: [Borrow]) needs { bhost.Host } fails { Broken } {
+    for r in rows {
+        exec(
+            "INSERT INTO borrows (task, agent, pointer, kind, path, start, \"end\", base, bstart, bend, blob, since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                atext(r.task),
+                atext(r.agent),
+                atext(r.pointer),
+                atext(r.kind),
+                atext(r.path),
+                aopt_int(r.start),
+                aopt_int(r.end),
+                aint(r.base),
+                aopt_int(r.bstart),
+                aopt_int(r.bend),
+                aopt_text(r.blob),
+                aint(r.since),
+            ],
+        )?
+        log("borrow", jo([("task", jq(r.task)), ("agent", jq(r.agent)), ("pointer", jq(r.pointer)), ("kind", jq(r.kind)), ("region", jq(region_of(r))), ("base", ji(r.base))]))?
+    }
+}
+
+pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, str) needs { bhost.Host } fails { Refusal, Need, Broken } {
+    touch(c, caller, task)?
+    let req: Option<str> = if field(body, "req").is_none() { .None } else { .Some(req_str(field(body, "req"), "req")?) }
+    if req is .Some(r) {
+        if one("SELECT outcome FROM ops WHERE op = ?", [atext("borrow:$task:$r")])? is .Some(done) {
+            let v = parse_json(std.bytes.of_str(done.text("outcome")).view_of()) ?? .Null
+            let status = as_int(try { .Some(v.at(0)?) } catch { NotFound { .. } => .None }) ?? 200
+            let answer = try { jv(v.at(1)?) } catch { NotFound { .. } => "null" }
+            return (status.to_u64(), answer)
+        }
+        if one("SELECT * FROM waits WHERE req = ?", [atext(r)])? is .Some(row) {
+            let waiting = Wait.from_row(row)
+            // A req names one request of one task; another task's wait must not answer for it.
+            if waiting.task != task { fail refuse(409, "req-in-use") }
+            return (202, jo([("status", jq("waiting")), ("wait", ji(waiting.id)), ("req", jq(r))]))
+        }
+    }
+    if exists("SELECT 1 FROM waits WHERE task = ?", [atext(task)])? { fail refuse(409, "waiting") }
+    let kind_value = field(body, "kind")
+    let kind: str = if kind_value is .Some(k) {
+        if k is .Null { "mut" } else { as_str(.Some(k)) ?? "?" }
+    } else {
+        "mut"
+    }
+    if kind != "mut" && kind != "shared" { fail refuse(400, "bad-kind") }
+    let wait = is_true(field(body, "wait"))
+    if kind == "shared" && wait { fail refuse(400, "shared-never-waits") }
+    let .Some(raw_targets) = field(body, "targets") else { fail refuse(400, "bad-targets") }
+    let .List { items } = raw_targets else { fail refuse(400, "bad-targets") }
+    if items.len() == 0 { fail refuse(400, "bad-targets") }
+    let given: Vec<std.json.Value> = []
+    for i in 0..items.len() { given.push(items.get(i).clone()) }
+    let targets = expand(given.view_of())?
+    let rows = resolve(task, caller.name, kind, targets.view_of())?
+    let graph: Vec<Waiting> = if kind == "mut" { wait_graph()? } else { [] }
+    let blockers: Vec<Blocker> = if kind == "mut" { blockers_of(task, rows.view_of(), graph.view_of())? } else { [] }
+    if blockers.len() == 0 {
+        insert_rows(rows.view_of())?
+        let info = task_info(caller.name, task)?.json
+        remember(task, req, 200, info)?
+        return (200, info)
+    }
+    let holders: Vec<Blocker> = []
+    let queued: Vec<Blocker> = []
+    for b in blockers {
+        let copy = Blocker { pointer: b.pointer.clone(), reg: b.reg.clone(), task: b.task.clone(), agent: b.agent.clone(), waiting: b.waiting }
+        if b.waiting { queued.push(copy) } else { holders.push(copy) }
+    }
+    if !wait {
+        fail refuse_with(409, "busy", jo([("holders", blockers_json(holders.view_of())), ("waiting", blockers_json(queued.view_of()))]))
+    }
+    let from: Vec<str> = []
+    for b in blockers {
+        if !contains_str(from.view_of(), b.task) { from.push(b.task.clone()) }
+    }
+    if reaches(from.view_of(), task, graph.view_of())? {
+        fail refuse_with(409, "deadlock", jo([("blockers", blockers_json(blockers.view_of()))]))
+    }
+    let stored: Vec<str> = []
+    for t in targets {
+        let base = t.base ?? pointer_version(t.pointer)?
+        stored.push(Resolved { pointer: t.pointer.clone(), reg: t.reg.clone(), base: .Some(base) }.to_json())
+    }
+    exec(
+        "INSERT INTO waits (req, task, agent, targets, at) VALUES (?, ?, ?, ?, ?)",
+        [aopt_text(req), atext(task), atext(caller.name), atext(ja(stored.view_of())), aint(now())],
+    )?
+    let id = last_id()?
+    let regions: Vec<str> = []
+    for r in rows { regions.push(jq("${r.pointer}:${region_of(r)}")) }
+    log("wait", jo([("task", jq(task)), ("wait", ji(id)), ("regions", ja(regions.view_of()))]))?
+    (202, jo([("status", jq("waiting")), ("wait", ji(id)), ("req", jopt_q(req)), ("blockers", blockers_json(blockers.view_of()))]))
+}
+
+// Gives every waiting borrow that has become free what it waited for, in the order they came; a
+// wait that can no longer be granted is refused.
+pub fn grant() needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let earlier: Vec<Waiting> = []
+    for w in waits_of("SELECT * FROM waits ORDER BY id", [])? {
+        let targets = resolved_list(w.targets)
+        let outcome: Result<Vec<Borrow>, Refusal> = try { .Ok(resolve(w.task, w.agent, "mut", targets.view_of())?) } catch {
+            Refusal { status, reason, detail } => .Err(Refusal { status, reason, detail }),
+            _ => ?,
+        }
+        let rows = match outcome {
+            .Ok(rows) => rows,
+            .Err(r) => {
+                exec("DELETE FROM waits WHERE id = ?", [aint(w.id)])?
+                remember(w.task, w.req, r.status, refusal_body(r))?
+                log("refuse", jo([("task", jq(w.task)), ("wait", ji(w.id)), ("reason", jq(r.reason))]))?
+                let fields: Vec<(str, str)> = [
+                    ("event", jq("refused")),
+                    ("task", jq(w.task)),
+                    ("wait", ji(w.id)),
+                    ("req", jopt_q(w.req)),
+                    ("reason", jq(r.reason)),
+                ]
+                if r.detail is .Some(d) { fields.push(("detail", d.clone())) }
+                notify(w.agent, jo(fields.view_of()))
+                continue
+            },
+        }
+        if blockers_of(w.task, rows.view_of(), earlier.view_of())?.len() > 0 {
+            earlier.push(Waiting { wait: w.clone_wait(), rows })
+            continue
+        }
+        exec("DELETE FROM waits WHERE id = ?", [aint(w.id)])?
+        insert_rows(rows.view_of())?
+        let info = task_info(w.agent, w.task)?
+        remember(w.task, w.req, 200, info.json)?
+        log("grant", jo([("task", jq(w.task)), ("wait", ji(w.id))]))?
+        notify(w.agent, jo([("event", jq("granted")), ("task", jq(w.task)), ("wait", ji(w.id)), ("req", jopt_q(w.req)), ("borrows", info.borrows)]))
+    }
+}
+
+pub fn cancel_wait(caller: Caller, task: str, id: i64) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let _ = own_task(caller.name, task)?
+    let .Some(row) = one("SELECT * FROM waits WHERE id = ? AND task = ?", [aint(id), atext(task)])? else { fail refuse(404, "no-such-wait") }
+    let w = Wait.from_row(row)
+    exec("DELETE FROM waits WHERE id = ?", [aint(id)])?
+    remember(task, w.req, 409, jo([("reason", jq("cancelled"))]))?
+    log("cancel", jo([("task", jq(task)), ("wait", ji(id))]))?
+    task_info(caller.name, task)?.json
+}
+
+pub fn release_borrows(task: str, pointer: Option<str>, why: str) needs { bhost.Host } fails { Broken } {
+    let rows = borrows_of("SELECT * FROM borrows WHERE task = ? AND (? IS NULL OR pointer = ?)", [atext(task), aopt_text(pointer), aopt_text(pointer)])?
+    for b in rows { drop_borrow(b, why, false)? }
+}
+
+pub fn drop_borrow(b: Borrow, why: str, tell: bool) needs { bhost.Host } fails { Broken } {
+    exec("DELETE FROM borrows WHERE id = ?", [aint(b.id)])?
+    let kind = if why == "released" || why == "integrated" { "release" } else { "revoke" }
+    log(kind, jo([("task", jq(b.task)), ("pointer", jq(b.pointer)), ("kind", jq(b.kind)), ("region", jq(region_of(b))), ("why", jq(why))]))?
+    if tell {
+        notify(b.agent, jo([("event", jq("revoked")), ("task", jq(b.task)), ("pointer", jq(b.pointer)), ("region", jq(region_of(b))), ("why", jq(why))]))
+    }
+}

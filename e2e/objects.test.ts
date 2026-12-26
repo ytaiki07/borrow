@@ -26,6 +26,18 @@ describe('storing contents', () => {
     expect(back).toEqual(noise)
   })
 
+  test('a tree is named as before: SHA-256 of its [path, hash] pairs, sorted as JavaScript sorts strings, written as JSON', async () => {
+    // U+FFFF sorts after the emoji in UTF-16 (JavaScript) but before it in UTF-8; quotes, a tab and
+    // non-ASCII text must be escaped exactly as JSON.stringify does.
+    const files = { 'b.txt': 'b\n', 'a.txt': 'a\n', 'dir/é.txt': 'e\n', '😀.txt': 'x\n', '\uffff.txt': 'y\n', 'q"\\\t.txt': 'q\n', '10': 'ten\n', '9': 'nine\n' }
+    const repo = await Repo.create(files)
+    const hashes = Object.fromEntries(await Promise.all(Object.entries(files).map(async ([p, data]) => [p, await hashOf(data)] as const)))
+    const pairs = Object.entries(hashes).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    const version = (await repo.send('admin', 'version', { version: 1 })).body
+    expect(version.tree).toBe(await hashOf(JSON.stringify(pairs)))
+    expect(version.files).toEqual(hashes)
+  })
+
   test('contents can be read back with a long-lived cache header, since a hash never changes its bytes', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const res = await objects(repo.path, 'GET', await hashOf('a\n'))

@@ -1,4 +1,9 @@
-import type { StoredObject } from '../../src/core/objects.ts'
+// How an object sits in the bucket.
+export interface StoredObject {
+  size: number
+  uploaded: number
+  encoding: string | null
+}
 
 export interface ClientSocket {
   send(data: string): void

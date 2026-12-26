@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["bun"],
+    "paths": { "#target": ["./test/targets/net.ts"] }
+  },
+  "exclude": [],
+  "include": ["test/targets/net.ts", "test/net", "e2e/net", "test/net-global-setup.ts"]
+}

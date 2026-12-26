@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { createWriteStream } from 'node:fs'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -13,11 +13,9 @@ export const TOKENS = JSON.stringify({
 
 const ROOT = resolve(import.meta.dirname, '../..')
 const WORKERD = join(ROOT, 'node_modules/.bin/workerd')
-// The server as it runs on a VM: the binary `bun run build:server` makes from wrangler.jsonc
-// (workerd with the same code inside). BORROW_SERVER names another build of it.
-const SERVER = process.env.BORROW_SERVER || join(ROOT, 'dist/borrow-server')
-// How a VM starts it (deploy/borrow.service and the Dockerfile run the same script).
-export const SERVE = join(ROOT, 'deploy/borrow-serve')
+// The tests' host (test/host) as a network server: workerd with the host and dist/borrow.wasm
+// compiled into one binary. test/net-global-setup.ts builds it with the test tokens.
+export const SERVER = join(ROOT, 'dist/test-server')
 // The Blood build of the borrow command (`bun run build:cli`). BORROW_CLI names another.
 const CLI = process.env.BORROW_CLI || join(ROOT, 'dist/client/borrow')
 
@@ -49,22 +47,20 @@ export const cli = (cwd: string, args: string[], env: Record<string, string> = {
 export const cliPath = () => CLI
 
 export async function tempDir(): Promise<{ path: string; remove(): Promise<void> }> {
-  const path = await mkdtemp(join(tmpdir(), 'borrow-vm-'))
+  const path = await mkdtemp(join(tmpdir(), 'borrow-net-'))
   return { path, remove: () => rm(path, { recursive: true, force: true }) }
 }
 
-// Builds the server with other vars in wrangler.jsonc, as an operator does to change a setting:
-// vars are fixed when the binary is built, as they are when a Worker is deployed.
-export async function buildServer(vars: Record<string, string>): Promise<{ path: string; remove(): Promise<void> }> {
-  const config = JSON.parse((await readFile(join(ROOT, 'wrangler.jsonc'), 'utf8')).replace(/^\s*\/\/.*$/gm, ''))
-  const dir = await tempDir()
+// Builds the tests' host into a binary at `path`, with `vars` over test/host/wrangler.jsonc
+// (TOKENS is the test tokens unless `vars` sets it).
+export async function compile(path: string, vars: Record<string, string> = {}): Promise<void> {
+  const config = JSON.parse((await readFile(join(ROOT, 'test/host/wrangler.jsonc'), 'utf8')).replace(/^\s*\/\/.*$/gm, ''))
   // The config stays next to the code it names, in dist/ (which git ignores).
   const file = join(ROOT, `dist/test-wrangler-${process.pid}-${Math.random().toString(36).slice(2)}.json`)
-  await writeFile(file, JSON.stringify({ ...config, $schema: undefined, main: '../src/core/main.ts', vars: { ...config.vars, ...vars } }))
-  const path = join(dir.path, 'borrow-server')
+  await writeFile(file, JSON.stringify({ ...config, $schema: undefined, main: '../test/host/main.ts', vars: { ...config.vars, TOKENS, ...vars } }))
   try {
     const child = spawn(WORKERD, ['compile', file], { stdio: ['ignore', 'pipe', 'pipe'] })
-    const out = createWriteStream(path)
+    const out = createWriteStream(`${path}.tmp`)
     child.stdout.pipe(out)
     let err = ''
     child.stderr.on('data', (d) => (err += d))
@@ -75,7 +71,15 @@ export async function buildServer(vars: Record<string, string>): Promise<{ path:
   } finally {
     await rm(file, { force: true })
   }
-  await chmod(path, 0o755)
+  await chmod(`${path}.tmp`, 0o755)
+  await rename(`${path}.tmp`, path)
+}
+
+// A server built with other vars, in a directory of its own.
+export async function buildServer(vars: Record<string, string>): Promise<{ path: string; remove(): Promise<void> }> {
+  const dir = await tempDir()
+  const path = join(dir.path, 'test-server')
+  await compile(path, vars)
   return { path, remove: dir.remove }
 }
 
@@ -87,18 +91,18 @@ export interface Server {
 }
 
 export interface StartOptions {
-  // Environment variables; TOKENS is set to the test tokens unless this sets it to null.
-  env?: Record<string, string | null>
   // Another build of the server (see buildServer).
   server?: string
 }
 
-// Starts the server on a data directory the way a VM does, on a free port.
+// Starts the server on a data directory (the Durable Objects' SQLite files and the bucket), on a
+// free port.
 export function start(data: string, opts: StartOptions = {}): Promise<Server> {
-  const vars = Object.fromEntries(Object.entries({ TOKENS, ...opts.env }).filter((e): e is [string, string] => e[1] !== null))
-  const child = spawn(SERVE, [], {
-    env: { PATH: process.env.PATH!, HOME: process.env.HOME!, BORROW_DATA: data, BORROW_LISTEN: '127.0.0.1:0', BORROW_SERVER: opts.server ?? SERVER, ...vars },
-  })
+  const child = spawn(
+    opts.server ?? SERVER,
+    ['--experimental', '-d', `borrow-do-storage=${data}`, '-d', `borrow-r2-storage=${data}`, '-d', `borrow-cache=${data}`, '-s', 'http=127.0.0.1:0'],
+    { env: { PATH: process.env.PATH!, HOME: process.env.HOME! } },
+  )
   let output = ''
   const exited = new Promise<Exit>((ok) => child.on('exit', (code, signal) => ok({ code, signal, output })))
   let stopping: Promise<Exit> | undefined
@@ -113,8 +117,7 @@ export function start(data: string, opts: StartOptions = {}): Promise<Server> {
           data,
           output: () => output,
           // SIGTERM ends the server once no connection is open; open WebSockets keep it waiting,
-          // so after a while (3 seconds unless told) it is killed, as systemd does after
-          // TimeoutStopSec.
+          // so after a while (3 seconds unless told) it is killed.
           stop: (signal = 'SIGTERM', killAfterMs = 3000) =>
             (stopping ??= (async () => {
               child.kill(signal)

@@ -1,0 +1,81 @@
+// A repository's Durable Object in the tests' host. What it does is the server's (see host.ts). It hands the module the repository's SQLite database and its connections, runs
+// one message at a time, and carries out what the module asks for once a message has committed.
+import { DurableObject } from 'cloudflare:workers'
+
+import { deleteObjects, drive, envBytes, once, respond, utf8, type Effect, type Env, type Io } from './host.ts'
+
+export class Repo extends DurableObject<Env> {
+  private chain: Promise<unknown> = Promise.resolve()
+  private readonly io: Io
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env)
+    this.io = { bucket: env.OBJECTS, sql: ctx.storage.sql, transaction: (fn) => ctx.storage.transactionSync(fn) }
+    once(ctx.storage.sql, (e) => e.bw_init())
+  }
+
+  // One message at a time, in the order they arrive.
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(fn, fn)
+    this.chain = run.catch(() => undefined)
+    return run
+  }
+
+  private async apply(effects: Effect[], from?: WebSocket) {
+    for (const { what } of effects) {
+      if (what.t === 'send') {
+        const data = String(what.data)
+        const to = what.to === 'self' ? (from ? [from] : []) : this.ctx.getWebSockets(String(what.agent))
+        for (const ws of to) {
+          try {
+            ws.send(data)
+          } catch {}
+        }
+      } else if (what.t === 'destroyed') {
+        for (const ws of this.ctx.getWebSockets()) {
+          try {
+            ws.send(String(what.data))
+            if (ws !== from) ws.close(1000, 'destroyed')
+          } catch {}
+        }
+      } else if (what.t === 'alarm') {
+        void (what.at === null ? this.ctx.storage.deleteAlarm() : this.ctx.storage.setAlarm(Number(what.at)))
+      } else if (what.t === 'delete') {
+        await deleteObjects(this.env.OBJECTS, what.keys as string[])
+      } else if (what.t === 'log') {
+        console.error(String(what.line))
+      }
+    }
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    const caller = utf8(request.headers.get('x-borrow-caller') ?? '')
+    const name = utf8(request.headers.get('x-borrow-repo') ?? '')
+    const effects = await this.serial(() => drive(this.io, [caller, name], (e, [c, n]) => e.bw_admit(c!.ptr, c!.len, n!.ptr, n!.len)))
+    const accepted = effects.find((x) => x.what.t === 'accept')
+    if (!accepted) return respond(effects.find((x) => x.what.t === 'respond')!)
+    const who = accepted.what.caller as { name: string }
+    const pair = new WebSocketPair()
+    this.ctx.acceptWebSocket(pair[1], [who.name])
+    pair[1].serializeAttachment(who)
+    return new Response(null, { status: 101, webSocket: pair[0] })
+  }
+
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer) {
+    const caller = utf8(JSON.stringify(ws.deserializeAttachment()))
+    const isText = typeof message === 'string' ? 1 : 0
+    const data = typeof message === 'string' ? utf8(message) : new Uint8Array(message)
+    await this.serial(async () => {
+      const effects = await drive(this.io, [envBytes(this.env), caller, data], (e, [v, c, m]) =>
+        e.bw_message(v!.ptr, v!.len, c!.ptr, c!.len, m!.ptr, m!.len, isText),
+      )
+      await this.apply(effects, ws)
+    })
+  }
+
+  override async alarm() {
+    await this.serial(async () => {
+      await this.apply(await drive(this.io, [envBytes(this.env)], (e, [v]) => e.bw_alarm(v!.ptr, v!.len)))
+    })
+  }
+}

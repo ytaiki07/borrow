@@ -2,8 +2,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { inject } from 'vitest'
 
-import type { StoredObject } from '../../src/core/objects.ts'
-import type { ClientSocket, Target } from './types.ts'
+import type { ClientSocket, StoredObject, Target } from './types.ts'
 
 // workerd keeps the R2 bucket on disk as a JSON file per object (and its bytes elsewhere).
 async function storedOnDisk(data: string, key: string): Promise<StoredObject | null> {
@@ -17,7 +16,7 @@ async function storedOnDisk(data: string, key: string): Promise<StoredObject | n
   return null
 }
 
-export function vmTarget(url: string, data: string): Target {
+export function netTarget(url: string, data: string): Target {
   return {
     request: (path, init) => fetch(`${url}${path}`, init),
     async socket(path, headers) {
@@ -38,7 +37,7 @@ export function vmTarget(url: string, data: string): Target {
   }
 }
 
-export const target: Target = vmTarget(inject('borrowUrl'), inject('borrowData'))
+export const target: Target = netTarget(inject('borrowUrl'), inject('borrowData'))
 
 declare module 'vitest' {
   export interface ProvidedContext {

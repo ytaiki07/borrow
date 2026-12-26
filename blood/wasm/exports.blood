@@ -1,9 +1,11 @@
 namespace bcore_wasm
 
-// The C ABI that src/core/regions.ts calls when the core runs as WebAssembly. Text goes in as
-// UTF-8 bytes and comes back in `out`; numbers go in and out as u32. Each function returns the
-// number of bytes or numbers written, NONE when the answer is none, or SHORT when `out` is too
-// small (the caller then retries with a bigger one).
+// The module's exports. `bw_*` is the server (its host calls them; see README); `bc_*` is the core's
+// region and line calculations on their own, for the tests that hold them against the Lean model.
+//
+// bc_*: text goes in as UTF-8 bytes and comes back in `out`; numbers go in and out as u32. Each
+// function returns the number of bytes or numbers written, NONE when the answer is none, or SHORT
+// when `out` is too small (the caller then retries with a bigger one).
 
 priv const NONE: i32 = -1
 priv const SHORT: i32 = -2
@@ -136,4 +138,119 @@ pub fn bc_splice(base: [u8], ours: [u8], theirs: [u8], ranges: [u32], mut out: [
     }
     let .Some(merged) = bcore.splice(base, ours, theirs, rs.view_of()) else { return NONE }
     put_bytes(merged.view_of(), mut out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server. Each call is one attempt and answers DONE, NEED (the host fetches what was asked
+// for, rolls back and calls again) or BROKEN (after a `fail` effect with the message).
+
+priv const DONE: i32 = 0
+priv const NEED: i32 = 1
+priv const BROKEN: i32 = 2
+
+priv fn broken(message: str) -> i32 needs { bhost.Host } {
+    bserver.effect(bserver.jo([("t", bserver.jq("fail")), ("message", bserver.jq(message))]))
+    BROKEN
+}
+
+priv fn value_of(b: [u8]) -> std.json.Value {
+    bserver.parse_json(b) ?? .Null
+}
+
+priv fn ctx_of(env: [u8]) -> bserver.Ctx fails { bserver.Broken } {
+    let settings = try { bserver.read_settings(value_of(env))? } catch {
+        bserver.SettingsError { message } => fail bserver.Broken { message },
+    }
+    bserver.Ctx { settings }
+}
+
+// Creates the repository's tables (once, when its Durable Object starts).
+@export("bw_init")
+pub fn bw_init() -> i32 needs { bhost.Host } {
+    try {
+        bserver.create_schema()?
+        // A migration that was already made fails, which is how it is skipped.
+        for statement in bserver.migrations() {
+            let _made = try {
+                bserver.exec(statement, [])?
+                true
+            } catch {
+                bserver.Broken { .. } => false,
+            }
+        }
+        DONE
+    } catch {
+        bserver.Broken { message } => broken(message),
+    }
+}
+
+// Whether a connection may open: `caller` and `name` are what the Worker put in the request's
+// x-borrow-caller and x-borrow-repo headers (empty when missing). A `respond` effect when not, an
+// `accept` effect with the caller when it may.
+@export("bw_admit")
+pub fn bw_admit(caller: [u8], name: [u8]) -> i32 needs { bhost.Host } {
+    try {
+        let n = text_of(name) ?? ""
+        let who = bserver.Caller.from_value(value_of(caller))
+        let refused: Option<(u64, str)> = if who.is_none() || n == "" { .Some((400, "not-routed-by-the-worker")) } else { bserver.admit(n)? }
+        if refused is .Some(r) {
+            bserver.effect_with(
+                bserver.jo([("t", bserver.jq("respond")), ("status", bserver.ji(r.0.to_i64())), ("headers", bserver.jo([("content-type", bserver.jq("application/json"))]))]),
+                std.bytes.of_str(bserver.jo([("reason", bserver.jq(r.1))])).view_of(),
+            )
+        } else if who is .Some(w) {
+            bserver.effect(bserver.jo([("t", bserver.jq("accept")), ("caller", w.to_json())]))
+        }
+        DONE
+    } catch {
+        bserver.Broken { message } => broken(message),
+    }
+}
+
+// One message from a connection; `caller` is the JSON { role, name } the Worker authenticated.
+@export("bw_message")
+pub fn bw_message(env: [u8], caller: [u8], data: [u8], is_text: i32) -> i32 needs { bhost.Host } {
+    try {
+        let c = ctx_of(env)?
+        let .Some(who) = bserver.Caller.from_value(value_of(caller)) else { fail bserver.Broken { message: "a connection without its caller" } }
+        let text: Option<str> = if is_text != 0 { text_of(data) } else { .None }
+        bserver.receive(c, who, text)?
+        DONE
+    } catch {
+        bserver.Need { .. } => NEED,
+        bserver.Broken { message } => broken(message),
+    }
+}
+
+@export("bw_alarm")
+pub fn bw_alarm(env: [u8]) -> i32 needs { bhost.Host } {
+    try {
+        bserver.alarm(ctx_of(env)?)?
+        DONE
+    } catch {
+        bserver.Need { .. } => NEED,
+        bserver.Broken { message } => broken(message),
+    }
+}
+
+// One HTTP request to the Worker (see bserver.route).
+@export("bw_fetch")
+pub fn bw_fetch(env: [u8], request: [u8]) -> i32 needs { bhost.Host } {
+    try {
+        bserver.route(value_of(env), value_of(request))?
+        DONE
+    } catch {
+        bserver.Need { .. } => NEED,
+        bserver.Broken { message } => broken(message),
+    }
+}
+
+// The settings `env` gives, as a `settings` effect, or an `invalid` effect with the reason.
+@export("bw_settings")
+pub fn bw_settings(env: [u8]) -> i32 needs { bhost.Host } {
+    let answer = try { bserver.jo([("t", bserver.jq("settings")), ("settings", bserver.read_settings(value_of(env))?.to_json())]) } catch {
+        bserver.SettingsError { message } => bserver.jo([("t", bserver.jq("invalid")), ("message", bserver.jq(message))]),
+    }
+    bserver.effect(answer)
+    DONE
 }

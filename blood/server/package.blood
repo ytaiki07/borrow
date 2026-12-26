@@ -1,0 +1,6 @@
+Package {
+    name: "bserver"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "bcore", caps: [] }, Dep { name: "bhost", caps: [] }]
+}

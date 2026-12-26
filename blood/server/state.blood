@@ -1,0 +1,470 @@
+namespace bserver
+
+// Versions, trees, pointers, tags, freezes, conditions, checks and tasks.
+
+pub fn files_of(version: i64) -> Files needs { bhost.Host } fails { Refusal, Broken } {
+    let .Some(v) = one("SELECT tree FROM versions WHERE id = ?", [aint(version)])? else {
+        fail refuse_with(404, "no-such-version", jo([("version", ji(version))]))
+    }
+    tree_files(v.text("tree"))?
+}
+
+pub fn tree_files(hash: str) -> Files needs { bhost.Host } fails { Refusal, Broken } {
+    let .Some(t) = one("SELECT files FROM trees WHERE hash = ?", [atext(hash)])? else {
+        fail refuse_with(404, "no-such-tree", jo([("hash", jq(hash))]))
+    }
+    Files.parse(t.text("files"))
+}
+
+pub fn store_tree(files: Files) -> str needs { bhost.Host } fails { Broken } {
+    let hash = tree_hash(files)
+    exec("INSERT OR IGNORE INTO trees (hash, files) VALUES (?, ?)", [atext(hash), atext(files.to_json())])?
+    hash
+}
+
+pub fn pointer_version(name: str) -> i64 needs { bhost.Host } fails { Refusal, Broken } {
+    let .Some(p) = one("SELECT version FROM pointers WHERE name = ?", [atext(name)])? else {
+        fail refuse_with(404, "no-such-pointer", jo([("pointer", jq(name))]))
+    }
+    p.int("version")
+}
+
+pub fn tags_of(pointer: str) -> Vec<str> needs { bhost.Host } fails { Broken } {
+    let out: Vec<str> = []
+    for r in sql("SELECT tag FROM tags WHERE pointer = ? ORDER BY tag", [atext(pointer)])? { out.push(r.text("tag")) }
+    out
+}
+
+pub fn frozen(pointer: str) -> Option<Freeze> needs { bhost.Host } fails { Broken } {
+    let .Some(r) = one("SELECT * FROM freezes WHERE pointer = ?", [atext(pointer)])? else { return .None }
+    .Some(Freeze.from_row(r))
+}
+
+// Asks the host for each object at once, so that one round trip fetches them all.
+pub fn prefetch_heads(s: Store, hashes: [str]) needs { bhost.Host } fails { Need } {
+    let missing = false
+    for h in hashes {
+        if bhost.Host.io(jo([("op", jq("head")), ("key", jq(s.key(h)))])) == -1 { missing = true }
+    }
+    if missing { fail Need {} }
+}
+
+pub fn prefetch_objects(s: Store, hashes: [Option<str>]) needs { bhost.Host } fails { Need } {
+    let missing = false
+    for h in hashes {
+        if h is .Some(x) {
+            if bhost.Host.io(jo([("op", jq("get")), ("key", jq(s.key(x)))])) == -1 { missing = true }
+        }
+    }
+    if missing { fail Need {} }
+}
+
+pub fn require_objects(hashes: [str]) needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let seen: Vec<str> = []
+    for h in hashes {
+        if !contains_str(seen.view_of(), h) { seen.push(h.clone()) }
+    }
+    let s = store()?
+    let valid: Vec<str> = []
+    for h in seen {
+        if is_hash(h) { valid.push(h.clone()) }
+    }
+    prefetch_heads(s, valid.view_of())?
+    for h in seen {
+        if !is_hash(h) { fail refuse_with(400, "bad-hash", jo([("hash", jq(h))])) }
+        if !s.has(h)? { fail refuse_with(400, "missing-object", jo([("hash", jq(h))])) }
+    }
+}
+
+// The text of an object that can be borrowed by lines, or .None (no object, binary, too large,
+// not UTF-8).
+pub fn text_of(hash: Option<str>) -> Option<Vec<u8>> needs { bhost.Host } fails { Need, Broken } {
+    let .Some(h) = hash else { return .None }
+    let .Some(data) = store()?.get(h)? else { fail Broken { message: "object $h is missing" } }
+    if as_text(data.view_of()) { .Some(data) } else { .None }
+}
+
+pub fn init(pointer: str, files: Files) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
+    if exists("SELECT 1 FROM versions LIMIT 1", [])? { fail refuse(409, "already-initialized") }
+    let hashes: Vec<str> = []
+    for i in 0..files.len() { hashes.push(files.hash(i)) }
+    require_objects(hashes.view_of())?
+    let tree = store_tree(files)?
+    exec("INSERT INTO versions (parent, tree, at) VALUES (NULL, ?, ?)", [atext(tree), aint(now())])?
+    let id = last_id()?
+    exec("INSERT INTO pointers (name, version) VALUES (?, ?)", [atext(pointer), aint(id)])?
+    log("init", jo([("pointer", jq(pointer)), ("version", ji(id)), ("tree", jq(tree))]))?
+    pointer_info(pointer)?
+}
+
+pub fn pointer_info(name: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let version = pointer_version(name)?
+    let freeze = if frozen(name)? is .Some(f) {
+        jo([("paths", jstrings(f.path_list().view_of())), ("borrow", jq(f.borrow)), ("until", jopt_i(f.until))])
+    } else {
+        "null"
+    }
+    jo([("name", jq(name)), ("version", ji(version)), ("tags", jstrings(tags_of(name)?.view_of())), ("freeze", freeze)])
+}
+
+pub fn list_pointers(tag: Option<str>) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let rows = if tag is .Some(t) {
+        sql("SELECT pointer AS name FROM tags WHERE tag = ? ORDER BY pointer", [atext(t)])?
+    } else {
+        sql("SELECT name FROM pointers ORDER BY name", [])?
+    }
+    let items: Vec<str> = []
+    for r in rows { items.push(pointer_info(r.text("name"))?) }
+    ja(items.view_of())
+}
+
+pub fn create_pointer(name: str, from: Option<std.json.Value>) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    if !is_pointer_name(name) { fail refuse(400, "bad-pointer-name") }
+    if exists("SELECT 1 FROM pointers WHERE name = ?", [atext(name)])? { fail refuse(409, "pointer-exists") }
+    let not_found = if from is .Some(f) { jo([("version", jv(f))]) } else { "{}" }
+    let version: Option<i64> = if as_str(from) is .Some(p) {
+        .Some(pointer_version(p)?)
+    } else {
+        as_int(from)
+    }
+    let .Some(v) = version else { fail refuse_with(404, "no-such-version", not_found) }
+    if !exists("SELECT 1 FROM versions WHERE id = ?", [aint(v)])? { fail refuse_with(404, "no-such-version", not_found) }
+    exec("INSERT INTO pointers (name, version) VALUES (?, ?)", [atext(name), aint(v)])?
+    log("pointer", jo([("pointer", jq(name)), ("version", ji(v))]))?
+    pointer_info(name)?
+}
+
+pub fn set_tag(pointer: str, tag: str, on: bool) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let _ = pointer_version(pointer)?
+    if tag.starts_with("sys:") { fail refuse(400, "reserved-tag") }
+    if on {
+        exec("INSERT OR IGNORE INTO tags (pointer, tag) VALUES (?, ?)", [atext(pointer), atext(tag)])?
+    } else {
+        exec("DELETE FROM tags WHERE pointer = ? AND tag = ?", [atext(pointer), atext(tag)])?
+    }
+    log(if on { "tag" } else { "untag" }, jo([("pointer", jq(pointer)), ("tag", jq(tag))]))?
+    pointer_info(pointer)?
+}
+
+pub fn agents_on(pointer: str) -> Vec<str> needs { bhost.Host } fails { Broken } {
+    let out: Vec<str> = []
+    for r in sql("SELECT DISTINCT agent FROM borrows WHERE pointer = ?", [atext(pointer)])? { out.push(r.text("agent")) }
+    out
+}
+
+pub fn freeze(pointer: str, body: std.json.Value) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let _ = pointer_version(pointer)?
+    if frozen(pointer)?.is_some() { fail refuse(409, "already-frozen") }
+    let paths: Vec<str> = []
+    if field(body, "paths") is .Some(p) {
+        let .List { items } = p else { fail refuse(400, "bad-paths") }
+        for i in 0..items.len() {
+            let .Some(s) = as_str(.Some(items.get(i).clone())) else { fail refuse(400, "bad-paths") }
+        }
+        for i in 0..items.len() { paths.push(path_region(as_str(.Some(items.get(i).clone())) ?? "")?) }
+    } else {
+        paths.push("")
+    }
+    let policy_value = field(body, "borrow")
+    let policy: str = if policy_value is .Some(v) {
+        if v is .Null { "allow" } else { as_str(.Some(v)) ?? "?" }
+    } else {
+        "allow"
+    }
+    if policy != "allow" && policy != "reject" { fail refuse(400, "bad-borrow-policy") }
+    let until: Option<i64> = if field(body, "until") is .Some(u) {
+        let .Some(text) = as_str(.Some(u)) else { fail refuse(400, "bad-until") }
+        let .Some(ms) = instant_ms(text) else { fail refuse(400, "bad-until") }
+        .Some(ms)
+    } else {
+        .None
+    }
+    let paths_json = jstrings(paths.view_of())
+    exec(
+        "INSERT INTO freezes (pointer, paths, borrow, until, since) VALUES (?, ?, ?, ?, ?)",
+        [atext(pointer), atext(paths_json), atext(policy), aopt_int(until), aint(now())],
+    )?
+    exec("INSERT OR IGNORE INTO tags (pointer, tag) VALUES (?, ?)", [atext(pointer), atext(SYS_FREEZE)])?
+    log("freeze", jo([("pointer", jq(pointer)), ("paths", paths_json.clone()), ("borrow", jq(policy)), ("until", jopt_i(until))]))?
+    for agent in agents_on(pointer)? {
+        notify(agent, jo([("event", jq("frozen")), ("pointer", jq(pointer)), ("paths", paths_json.clone())]))
+    }
+    pointer_info(pointer)?
+}
+
+pub fn unfreeze(pointer: str) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let .Some(f) = frozen(pointer)? else { fail refuse(409, "not-frozen") }
+    thaw(f)?
+    drain()?
+    pointer_info(pointer)?
+}
+
+pub fn thaw(f: Freeze) needs { bhost.Host } fails { Broken } {
+    let t = now()
+    exec("UPDATE borrows SET frozen_ms = frozen_ms + (? - MAX(since, ?)) WHERE pointer = ?", [aint(t), aint(f.since), atext(f.pointer)])?
+    exec("DELETE FROM freezes WHERE pointer = ?", [atext(f.pointer)])?
+    exec("DELETE FROM tags WHERE pointer = ? AND tag = ?", [atext(f.pointer), atext(SYS_FREEZE)])?
+    log("unfreeze", jo([("pointer", jq(f.pointer))]))?
+    for agent in agents_on(f.pointer)? {
+        notify(agent, jo([("event", jq("unfrozen")), ("pointer", jq(f.pointer))]))
+    }
+}
+
+pub fn condition(body: std.json.Value) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let target: str = if as_str(field(body, "pointer")) is .Some(p) {
+        "pointer:$p"
+    } else if as_str(field(body, "tag")) is .Some(t) {
+        "tag:$t"
+    } else {
+        fail refuse(400, "bad-condition")
+    }
+    let name = req_str(field(body, "check"), "check")?
+    let remove = is_true(field(body, "remove"))
+    if remove {
+        exec("DELETE FROM conditions WHERE target = ? AND name = ?", [atext(target), atext(name)])?
+    } else {
+        exec("INSERT OR IGNORE INTO conditions (target, name) VALUES (?, ?)", [atext(target), atext(name)])?
+    }
+    log("condition", jo([("target", jq(target)), ("name", jq(name)), ("remove", jb(remove))]))?
+    let items: Vec<str> = []
+    for r in sql("SELECT target, name FROM conditions ORDER BY target, name", [])? { items.push(r.json()) }
+    jo([("conditions", ja(items.view_of()))])
+}
+
+pub fn required_checks(pointer: str) -> Vec<str> needs { bhost.Host } fails { Broken } {
+    let targets: Vec<str> = ["pointer:$pointer"]
+    for t in tags_of(pointer)? { targets.push("tag:$t") }
+    let names: Vec<str> = []
+    for t in targets {
+        for r in sql("SELECT name FROM conditions WHERE target = ?", [atext(t)])? {
+            let n = r.text("name")
+            if !contains_str(names.view_of(), n) { names.push(n) }
+        }
+    }
+    js_sort(mut names)
+    names
+}
+
+pub struct CheckState {
+    missing: Vec<str>,
+    failed: Vec<str>,
+}
+
+pub fn check_state(pointer: str, tree: str) -> CheckState needs { bhost.Host } fails { Broken } {
+    let missing: Vec<str> = []
+    let failed: Vec<str> = []
+    for name in required_checks(pointer)? {
+        let c = one("SELECT passed FROM checks WHERE tree = ? AND name = ?", [atext(tree), atext(name)])?
+        if c is .Some(row) {
+            if row.int("passed") == 0 { failed.push(name.clone()) }
+        } else {
+            missing.push(name.clone())
+        }
+    }
+    CheckState { missing, failed }
+}
+
+pub fn version_json(id: i64) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let .Some(v) = one("SELECT * FROM versions WHERE id = ?", [aint(id)])? else {
+        fail refuse_with(404, "no-such-version", jo([("version", ji(id))]))
+    }
+    let tree = v.text("tree")
+    jo([
+        ("id", ji(v.int("id"))),
+        ("parent", jopt_i(v.opt_int("parent"))),
+        ("tree", jq(tree)),
+        ("task", jopt_q(v.opt_text("task"))),
+        ("agent", jopt_q(v.opt_text("agent"))),
+        ("at", ji(v.int("at"))),
+        ("message", jopt_q(v.opt_text("message"))),
+        ("files", tree_files(tree)?.to_json()),
+    ])
+}
+
+pub fn version_tree(id: i64) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let .Some(v) = one("SELECT tree FROM versions WHERE id = ?", [aint(id)])? else {
+        fail refuse_with(404, "no-such-version", jo([("version", ji(id))]))
+    }
+    v.text("tree")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tasks.
+
+pub fn open_task(c: Ctx, caller: Caller, task: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let t = one("SELECT agent FROM tasks WHERE task = ?", [atext(task)])?
+    if t is .Some(row) {
+        if row.text("agent") != caller.name { fail refuse(409, "task-owned-by-another-agent") }
+    }
+    exec(
+        "INSERT INTO tasks (task, agent, lease_until) VALUES (?, ?, ?) ON CONFLICT (task) DO UPDATE SET lease_until = excluded.lease_until",
+        [atext(task), atext(caller.name), aint(now() + c.settings.lease_ms)],
+    )?
+    if t.is_none() { log("open", jo([("task", jq(task)), ("agent", jq(caller.name))]))? }
+    task_info(caller.name, task)?.json
+}
+
+pub struct OwnTask {
+    agent: str,
+    lease_until: i64,
+}
+
+pub fn own_task(agent: str, task: str) -> OwnTask needs { bhost.Host } fails { Refusal, Broken } {
+    let .Some(t) = one("SELECT agent, lease_until FROM tasks WHERE task = ?", [atext(task)])? else { fail refuse(404, "no-such-task") }
+    if t.text("agent") != agent { fail refuse(403, "not-your-task") }
+    OwnTask { agent: t.text("agent"), lease_until: t.int("lease_until") }
+}
+
+pub fn touch(c: Ctx, caller: Caller, task: str) needs { bhost.Host } fails { Refusal, Broken } {
+    let _ = own_task(caller.name, task)?
+    exec("UPDATE tasks SET lease_until = ? WHERE task = ?", [aint(now() + c.settings.lease_ms), atext(task)])?
+}
+
+pub struct TaskInfo {
+    json: str,
+    borrows: str,
+}
+
+pub fn task_info(agent: str, task: str) -> TaskInfo needs { bhost.Host } fails { Refusal, Broken } {
+    let t = own_task(agent, task)?
+    let borrows: Vec<str> = []
+    for b in borrows_of("SELECT * FROM borrows WHERE task = ? ORDER BY id", [atext(task)])? {
+        borrows.push(jo([("pointer", jq(b.pointer)), ("kind", jq(b.kind)), ("region", jq(region_of(b))), ("base", ji(b.base)), ("stale", jb(b.stale == 1))]))
+    }
+    let pending: Vec<str> = []
+    for p in pendings_of("SELECT * FROM pending WHERE task = ? ORDER BY id", [atext(task)])? {
+        pending.push(jo([("id", ji(p.id)), ("reason", jq(p.reason))]))
+    }
+    let waits: Vec<str> = []
+    for w in waits_of("SELECT * FROM waits WHERE task = ?", [atext(task)])? {
+        let targets: Vec<str> = []
+        for r in resolved_list(w.targets) { targets.push(r.to_json()) }
+        waits.push(jo([("id", ji(w.id)), ("req", jopt_q(w.req)), ("targets", ja(targets.view_of()))]))
+    }
+    let borrows_json = ja(borrows.view_of())
+    TaskInfo {
+        json: jo([
+            ("task", jq(task)),
+            ("agent", jq(t.agent)),
+            ("leaseUntil", ji(t.lease_until)),
+            ("borrows", borrows_json.clone()),
+            ("pending", ja(pending.view_of())),
+            ("waits", ja(waits.view_of())),
+        ]),
+        borrows: borrows_json,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cleaning up.
+
+pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
+    if grace_ms < 0 { fail refuse(400, "bad-graceMs") }
+    let t = now()
+    let keep: Set<str> = Set.new()
+    for r in sql("SELECT tree FROM versions", [])? { let _ = keep.insert(r.text("tree")) }
+    let referenced: Set<str> = Set.new()
+    for p in pendings_of("SELECT * FROM pending", [])? {
+        let trees = Dict.from_value(parse_json(std.bytes.of_str(p.trees).view_of()) ?? .Null)
+        for i in 0..trees.len() {
+            if as_str(.Some(trees.values[i].clone())) is .Some(tree) { let _ = keep.insert(tree) }
+        }
+        for part in parse_parts(p.parts) {
+            for i in 0..part.changes.len() {
+                if as_str(.Some(part.changes.values[i].clone())) is .Some(h) { let _ = referenced.insert(h) }
+            }
+        }
+    }
+    let trees: i64 = 0
+    for r in sql("SELECT hash FROM trees", [])? {
+        let hash = r.text("hash")
+        if keep.contains(hash) { continue }
+        exec("DELETE FROM trees WHERE hash = ?", [atext(hash)])?
+        exec("DELETE FROM checks WHERE tree = ?", [atext(hash)])?
+        trees += 1
+    }
+    for r in sql("SELECT files FROM trees", [])? {
+        let files = Files.parse(r.text("files"))
+        for i in 0..files.len() { let _ = referenced.insert(files.hash(i)) }
+    }
+    let s = store()?
+    let doomed: Vec<str> = []
+    let kept: i64 = 0
+    let freed: i64 = 0
+    for o in s.list()? {
+        if referenced.contains(o.hash) || t - o.uploaded < grace_ms {
+            kept += 1
+        } else {
+            doomed.push(o.hash.clone())
+            freed += o.size
+        }
+    }
+    s.delete(doomed.view_of())
+    log("gc", jo([("graceMs", ji(grace_ms)), ("objects", ji(doomed.len().to_i64())), ("trees", ji(trees))]))?
+    jo([("deleted", ji(doomed.len().to_i64())), ("kept", ji(kept)), ("freedBytes", ji(freed)), ("trees", ji(trees))])
+}
+
+pub fn destroy() -> str needs { bhost.Host } fails { Need, Broken } {
+    let s = store()?
+    let all: Vec<str> = []
+    for o in s.list()? { all.push(o.hash.clone()) }
+    effect(jo([("t", jq("alarm")), ("at", "null")]))
+    for table in tables() { exec("DROP TABLE IF EXISTS \"$table\"", [])? }
+    create_schema()?
+    exec("INSERT INTO meta (key, value) VALUES ('name', ?)", [atext(s.repo)])?
+    s.delete(all.view_of())
+    // Every connection hears that the repository is gone; all but the sender are closed.
+    effect(jo([("t", jq("destroyed")), ("data", jq(jo([("event", jq("destroyed"))])))]))
+    jo([("destroyed", "true"), ("objects", ji(all.len().to_i64()))])
+}
+
+// Lifts freezes whose time has come, and takes back what dead tasks and stalled borrows hold.
+pub fn sweep(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
+    let t = now()
+    for r in sql("SELECT * FROM freezes WHERE until IS NOT NULL AND until <= ?", [aint(t)])? {
+        thaw(Freeze.from_row(r))?
+        drain()?
+    }
+    let dead: Vec<str> = []
+    for r in sql("SELECT task FROM tasks WHERE lease_until < ?", [aint(t)])? { dead.push(r.text("task")) }
+    let frozen_pointers: Vec<str> = []
+    for r in sql("SELECT pointer FROM freezes", [])? { frozen_pointers.push(r.text("pointer")) }
+    for task in dead {
+        for b in borrows_of("SELECT * FROM borrows WHERE task = ?", [atext(task)])? { drop_borrow(b, "expired", true)? }
+        for p in pendings_of("SELECT * FROM pending WHERE task = ?", [atext(task)])? {
+            exec("DELETE FROM pending WHERE id = ?", [aint(p.id)])?
+            remember_outcome(task, p.op, Outcome.rejected("expired", .None))?
+            log("settle", jo([("op", jq(p.op)), ("task", jq(task)), ("outcome", jq("rejected"))]))?
+        }
+        for w in waits_of("SELECT * FROM waits WHERE task = ?", [atext(task)])? {
+            exec("DELETE FROM waits WHERE id = ?", [aint(w.id)])?
+            remember(task, w.req, 409, jo([("reason", jq("expired"))]))?
+        }
+        exec("DELETE FROM tasks WHERE task = ?", [atext(task)])?
+        log("expire", jo([("task", jq(task))]))?
+    }
+    for b in borrows_of("SELECT * FROM borrows", [])? {
+        if !contains_str(frozen_pointers.view_of(), b.pointer) && t - b.since - b.frozen_ms > c.settings.max_borrow_ms {
+            drop_borrow(b, "stalled", true)?
+        }
+    }
+}
+
+// Sets the alarm for the next lease, freeze end or stall.
+pub fn schedule(c: Ctx) needs { bhost.Host } fails { Broken } {
+    let best: Option<i64> = .None
+    if one("SELECT MIN(lease_until) AS t FROM tasks", [])? is .Some(r) {
+        if r.opt_int("t") is .Some(v) { best = earliest(best, v + 1) }
+    }
+    if one("SELECT MIN(until) AS t FROM freezes", [])? is .Some(r) {
+        if r.opt_int("t") is .Some(v) { best = earliest(best, v) }
+    }
+    if one("SELECT MIN(since + frozen_ms) AS t FROM borrows WHERE pointer NOT IN (SELECT pointer FROM freezes)", [])? is .Some(r) {
+        if r.opt_int("t") is .Some(v) { best = earliest(best, v + c.settings.max_borrow_ms + 1) }
+    }
+    effect(jo([("t", jq("alarm")), ("at", jopt_i(best))]))
+}
+
+priv fn earliest(a: Option<i64>, b: i64) -> Option<i64> {
+    if a is .Some(x) { .Some(if x < b { x } else { b }) } else { .Some(b) }
+}

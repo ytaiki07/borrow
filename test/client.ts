@@ -8,7 +8,7 @@ export type Token = 'admin' | 'a1' | 'a2' | 'ci'
 
 export async function hashOf(data: string | Uint8Array): Promise<string> {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
-  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  const digest = await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>)
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
@@ -96,7 +96,7 @@ export class Repo {
     return this.send(token, 'borrow', { task, targets, kind })
   }
 
-  async integrate(token: Token, task: string, base: number, edits: Record<string, string | null>, pointer = 'main', op = crypto.randomUUID()) {
+  async integrate(token: Token, task: string, base: number, edits: Record<string, string | null>, pointer = 'main', op: string = crypto.randomUUID()) {
     const changes: Record<string, string | null> = {}
     for (const [p, data] of Object.entries(edits)) changes[p] = data === null ? null : await this.put(data)
     return this.send(token, 'integrate', { task, op, pointer, base, changes })

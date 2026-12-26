@@ -9,5 +9,5 @@ lake build
 lake exe vectors > "$ROOT/$VECTORS"
 cd "$ROOT"
 git diff --quiet -- "$VECTORS" || { echo "check-proofs: $VECTORS が Lean のモデルと合っていない。生成し直した内容をコミットする" >&2; exit 1; }
-"$ROOT/scripts/build-core.sh" > /dev/null
+"$ROOT/scripts/build-wasm.sh" > /dev/null
 bunx vitest run --project unit test/lean-conformance.test.ts

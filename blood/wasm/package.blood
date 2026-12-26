@@ -2,6 +2,7 @@ Package {
     name: "bcore_wasm"
     version: "0.1.0"
     caps: []
-    deps: [Dep { name: "bcore", caps: [] }]
-    ffi: Ffi { symbols: ["bc_*"] }
+    deps: [Dep { name: "bcore", caps: [] }, Dep { name: "bserver", caps: [] }, Dep { name: "bhost", caps: [] }]
+    // The host's functions (bh_*) are the module's imports.
+    ffi: Ffi { symbols: ["bc_*", "bw_*"], common: Link { ld_flags: ["--allow-undefined"] } }
 }

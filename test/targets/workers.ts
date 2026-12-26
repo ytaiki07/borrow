@@ -1,6 +1,5 @@
 import { env, exports } from 'cloudflare:workers'
 
-import { r2Bucket } from '../../src/core/r2.ts'
 import type { Target } from './types.ts'
 
 export const target: Target = {
@@ -19,5 +18,8 @@ export const target: Target = {
       },
     }
   },
-  stored: (repo, hash) => r2Bucket(env.OBJECTS).head(`${repo}/${hash}`),
+  async stored(repo, hash) {
+    const o = await env.OBJECTS.head(`${repo}/${hash}`)
+    return o && { size: o.size, uploaded: o.uploaded.getTime(), encoding: o.customMetadata?.encoding ?? null }
+  },
 }

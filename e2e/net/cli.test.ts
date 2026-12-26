@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { afterEach, describe, expect, inject, test } from 'vitest'
 
 import { lines, Repo } from '../../test/client.ts'
-import { cli, cliPath, tempDir } from '../../test/vm/server.ts'
+import { cli, cliPath, tempDir } from '../../test/net/server.ts'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => {
