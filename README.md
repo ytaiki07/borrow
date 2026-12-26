@@ -2,137 +2,98 @@
 
 多数のエージェントが同じリポジトリを並列に変更するための、借用ベースの VCS。競合をマージのときに解くのではなく、Rust の借用のように編集の前に防ぐ。
 
-サーバーは `dist/borrow.wasm`（WebAssembly のモジュール 1 つ）で、全部 [Blood](https://github.com/anomalyco/blood) で書いてある。このリポジトリはデプロイの設定を持たない。どこでどう動かすかは使う人が決め、自分の環境に置く（下の「サーバーを置く」）。
-
-browser-runtime の `packages/borrow` を一般化したもの。作業領域（サンドボックス）からは切り離してあり、エージェントはどこで作業してもよい。サーバーが持つのは版・ポインター・借用・統合の待ちの列だけ。
-
-## 構成
-
-| 場所            | 中身                                                                                                                                          |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `blood/server/` | サーバー。HTTP の口・認証・トークンと設定の読み取り（`http.blood`）、中身のストア（`objects.blood`、SHA-256 と gzip も Blood）、版・木・ポインター・タグ・凍結・条件・タスク・掃除（`state.blood`）、借用と待ち（`borrow.blood`）、統合と統合の待ち・ポインターの移動（`integrate.blood`）、凍結の終わりの時刻の読み取り（`instant.blood`）、メッセージの振り分け（`repo.blood`） |
-| `blood/`        | ほかの Blood の部分。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`host/` がサーバーが実行環境に求めるもの（WebAssembly の import）、`wasm/` がサーバーを外に出す口（`bw_*`。ほかにテスト用に core を直接呼ぶ `bc_*`）。`cli/` が手元用のコマンドで、同じ `core` をネイティブで使う |
-| `proofs/`       | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                             |
-| `spec/`         | TLA+ の仕様。借用・統合・凍結・ポインターの移動・リース切れを状態遷移として書き、TLC で検査する                                                 |
-| `test/`         | 境界値と、受け付けてはいけない入力・状態だけを確かめる。`test/host/` はテストがサーバーを動かすための実行環境（workerd の上、配るものではない）、`test/net/` はそれをネットワークのサーバーとして起動して流すもの（設定の誤り、中身の大きさの上限、コマンドのテスト） |
-| `e2e/`          | 正常系をすべて確かめる。同じテストを vitest の中の workerd と、ネットワークのサーバーの両方で流す。`e2e/timing/` は alarm を直接動かすもの、`e2e/net/` は実行環境を止めて起動し直しても続くこと |
-
-- 中身（ファイルの内容）は、リポジトリごとの名前空間（`<リポジトリ>/<SHA-256>`）で置き、本体はハッシュしか持たない。同じリポジトリの中で同じ中身は 1 つだけ置く。版はファイルのパスからハッシュへの表（木）で、木もハッシュで指す
-- 中身は gzip で縮むときだけ縮めて置き、読むときに戻してからハッシュを確かめる
-
-## サーバーを置く
-
-`bun run build:wasm` で `dist/borrow.wasm` ができる。これを自分の環境で動かす。モジュールは実行環境に次のものを求める（import はすべて `env` の `bh_*`、詳しくは `blood/host/host.blood`）。
-
-- **時計**（`bh_now`）と、**リポジトリごとの SQLite**（`bh_sql`・`bh_take`）。1 つのリポジトリの操作は 1 つずつ順に流し、同時に 2 つの実行環境に同じリポジトリを持たせない
-- **中身の置き場**（`bh_io`・`bh_put`）：キーとバイトとエンコーディングを置けて、キーの頭で一覧できるもの（R2・S3・ディスクなど）。WebAssembly からは待てないので、1 回の呼び出しは「試み」になる。まだ持っていない中身を求められたら（`-1`）、その試みが SQLite に書いたものを巻き戻し、求められたものを取ってきて同じ呼び出しをやり直す。置いてと頼まれた中身は、その試みをコミットする前に置く
-- **終わったあとにすること**（`bh_effect`）：応答・リポジトリへの転送・接続への送信・切断・次の alarm の時刻・中身の削除。試みがコミットされてから、この順に行う
-
-呼ぶのは `bw_fetch`（HTTP の要求）、`bw_admit`（WebSocket を受け入れてよいか）、`bw_message`（接続に届いたメッセージ）、`bw_alarm`（決めた時刻が来た）、`bw_init`（リポジトリを開いたとき）。テストが使う `test/host/`（Cloudflare Workers の Durable Object と R2 で満たしたもの、約 400 行）が 1 つの例になる。
-
-役割は 3 つ。`agent` はタスクを開いて借用し統合する。`checker` は統合を待っている木を取ってきて検査の結果を返す。`admin` はそれに加えて、初期化・ポインター・タグ・凍結・条件・承認・掃除・削除を扱う。どのトークンもすべてのリポジトリに使える。
-
-トークンは JSON で、キーがトークン、値が役割と名前。実行環境が `bw_fetch` などに渡す設定の `TOKENS` に入れる。
-
-```json
-{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"checker","name":"ci"},"<admin-token>":{"role":"admin","name":"admin"}}
-```
-
-トークンには長いランダムな文字列を使う（`openssl rand -base64 32 | tr '+/' '-_' | tr -d '='` など）。`TOKENS` がないか読めない形のとき、サーバーは何も受け付けず、`/healthz` を含むすべての要求に `500` の `misconfigured` と理由を返す。サーバー自身は TLS を持たないので、ネットワークに出すときは実行環境かその前で付ける。
-
-ほかの設定も同じところに渡す。空なら既定。おかしな値のときも `misconfigured` を返す。
-
-| 変数               | 既定        | 意味                                         |
-| ------------------ | ----------- | -------------------------------------------- |
-| `LEASE_MS`         | `30000`     | リースの長さ                                 |
-| `MAX_BORROW_MS`    | `3600000`   | 借用を持っていられる長さ                     |
-| `GC_GRACE_MS`      | `86400000`  | `gc` が置いたばかりの中身を消さない猶予      |
-| `MAX_OBJECT_BYTES` | `104857600` | 1 つの中身の大きさの上限（超えると `413`）   |
-
-## 開発
-
-Blood は `~/.blood`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く。どれも PATH になくてよい（スクリプトが見つける）。Blood で WebAssembly を作るには Clang 16 以上と `wasm-ld`（LLVM の lld）も要る。テストの実行環境の workerd は `bun install` で入る。
-
-```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh   # blood/workspace.blood が 0.0.23 を指定している
-curl -fsSL -o jdk.tar.gz https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse
-tar xzf jdk.tar.gz -C ~/.local/opt && ln -sfn "$(ls -d ~/.local/opt/jdk-21* | head -1 | xargs basename)" ~/.local/opt/jdk
-mkdir -p ~/.local/opt/tlaplus && curl -fsSL -o ~/.local/opt/tlaplus/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
-
-bun install
-bun run test
-```
-
-- `bun run build`：サーバーを `dist/borrow.wasm` に、Blood 版のコマンドを `dist/client/borrow` に作る
-- `bun run test`：ビルドして、vitest の中の workerd（unit・e2e・e2e-timing）とネットワークのサーバー（unit-net・e2e-net）でテストを流す
-- `bun run check:proofs`：Lean の証明をビルドし、表を作り直し（コミット済みの表と食い違えば失敗）、Blood の実装と突き合わせる
-- `bun run test:blood`：Blood のテスト（core の境界の例と、コマンドの URL・除外の規則）
-- `bun run test:cli`：コマンドのテスト（`test/net/cli.test.ts`・`e2e/net/cli.test.ts`）だけを流す。`BORROW_CLI` に実行ファイルを渡すと、ほかの版でも同じテストを流せる
-- `bun run check:spec`：TLC で仕様の安全性（`Borrow.cfg`）と活性（`Liveness.cfg`）を検査する
-- `bun run check`：型検査・テスト・証明・仕様をまとめて行う
-
-## コマンドで使う（git のように）
-
-API を直接話さなくても、`borrow` のコマンドで手元のディレクトリを作業コピーにして使える。コマンドは git と同じように、手元の 1 つの実行ファイル（`dist/client/borrow`）をダウンロードして使う。サーバーはホスティングだけを受け持つ。
-
-- **`dist/client/borrow`**：[Blood](https://github.com/anomalyco/blood) で書いた手元用のコマンド（`blood/cli`、約 2 MB のネイティブの実行ファイル）。`bun run build:cli` で作る。https と wss には Blood の TLS 1.3 を使う。**Blood の TLS と暗号はまだ監査されていない（Blood 自身が本番では使わないよう書いている）ので、トークンを送る経路として扱うときはこの点を承知のうえで使う**。社内の CA などで署名した証明書のサーバーには、`SSL_CERT_FILE` にその PEM を渡す（システムの信頼するルートの代わりになる）
-
-git と違って競合を後で直すのではなく、`push` のときに「自分が変えた行だけ」を借りてから統合するので、ほかの人と同じ行を変えていればその場で断られる。違う行なら、古い版から変えたものでもサーバーが今の版に差し込む。
-
-```sh
-echo "<agent-token>" | borrow login https://borrow.example.com   # トークンを ~/.config/borrow/credentials.json に置く（BORROW_TOKEN でもよい）
-borrow clone https://borrow.example.com/repos/app                 # main の今の版を ./app に取ってくる（-p で別のポインター）
-cd app
-vim src/a.ts
-borrow status                                                     # 変えたファイル（M・A・D）と、ポインターが先に進んでいるか
-borrow diff                                                       # 変えた行
-borrow push -m "a を直す"                                          # 変えた行を借りて、統合して、手元を新しい版にそろえる
-borrow pull                                                       # ほかの人の統合を取り込む
-borrow log                                                        # ポインターの版の履歴（メッセージ付き）
-```
-
-| コマンド | 中身 |
-| --- | --- |
-| `borrow login <サーバーの URL>` | 標準入力から読んだトークンを、そのサーバー用に保存する（600） |
-| `borrow init <リポジトリの URL> [-p <ポインター>]` | 今のディレクトリの中身で新しいリポジトリを作り、作業コピーにする（admin のトークンが要る） |
-| `borrow clone <リポジトリの URL> [<ディレクトリ>] [-p <ポインター>]` | ポインターの今の版を新しいディレクトリに取ってくる |
-| `borrow status` | 手元の版からの変更と、ポインターが進んでいるか |
-| `borrow diff [<パス>...]` | 変更した行（文脈の行は付けない） |
-| `borrow pull` | ポインターの最新の版に手元をそろえる。手元でも変えたファイルがサーバーでも変わっていたら、何も書き換えずに断る |
-| `borrow push [-m <メッセージ>] [--wait]` | 変えたテキストファイルは変えた行だけを、新しいファイル・消したファイル・バイナリはファイルごとに `&mut` で借り、統合して返す。ほかのタスクが持っていれば断る（`--wait` なら返されるのを待つ）。条件の検査や凍結で待つときは、ハートビートを送りながら結果を待つ |
-| `borrow hold <領域>... [--wait]` | 編集の前に領域（`src/a.ts`、`src/a.ts#L10-20`、ディレクトリ）を借りて持ち続ける。前に出したまま動かし、同じ作業コピーの `push` が統合すると終わる。Ctrl-C で止めると、リース（`LEASE_MS`）が切れたときに返る |
-| `borrow restore <パス>...` | 手元の変更を捨てて、手元の版の中身に戻す（新しく作ったファイルは触らない） |
-| `borrow log [-n <数>]` | ポインターの版を新しい順に（`*` が手元の版） |
-| `borrow pointers` | ポインターの一覧 |
-| `borrow switch <ポインター>` | 変更のない作業コピーを別のポインターの版にする |
-| `borrow remote [set-url <URL>]` | リポジトリの URL を見る・変える |
-
-- 作業コピーの状態（URL・ポインター・手元の版・その木・タスク）は `.borrow/state.json` に、手元の版の中身の写しは `.borrow/objects/` に置く。`.git` と `.borrow` は追わない。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/` でディレクトリだけ、`/` を含むものは根から）が使える。否定（`!`）はまだない
-- 作業コピーはそれぞれ 1 つのタスクを持ち、`hold` と `push` はそのタスクで借りる。同じ作業コピーで `hold` したまま `push` すると、持っている借用はもう一度借りない
-- 同じ行を変えていて `push` が断られたら、自分の変更を控えてから `borrow restore <パス>`、`borrow pull` して変え直す。マージの印を入れたファイルを作ることはしない
+サーバーは `dist/borrow.wasm`（WebAssembly のモジュール 1 つ）で、全部 [Blood](https://github.com/anomalyco/blood) で書いてある。デプロイの設定は持たないので、使う人が自分の環境に置く。
 
 ## 考え方
 
 仕組みは 3 つだけで、運用はその組み合わせで作る。
 
-1. **版**：木のハッシュと親の版を持つ。版の番号はリポジトリの中で増えていく
-2. **ポインター**：名前から版への対応。`main` も `release/1` も、ただの名前で役割を持たない。動かすのは統合か、compare-and-swap（`expect` が今の版のときだけ）の移動だけ
+1. **版**：木（パスから中身のハッシュへの表）のハッシュと、親の版を持つ。番号はリポジトリの中で増えていく
+2. **ポインター**：名前から版への対応。`main` も `release/1` もただの名前。動かすのは統合か、compare-and-swap の移動だけ
 3. **借用**：ポインターごとの領域（`src/a.ts`、`src/a.ts#L10-20`、ディレクトリ）への `&mut`（排他）と `&`（読んだことの記録）
 
-ポインターには意味を持たないタグを付けられ、条件（「この検査が通った木にしか進めない」）はポインターかタグに結び付ける。凍結（code freeze）だけは組み込みの役割で、予約したタグ `sys:freeze` で表す。
+ポインターにはタグを付けられ、条件（「この検査が通った木にしか進めない」）はポインターかタグに結び付ける。凍結（code freeze）だけは組み込みで、予約したタグ `sys:freeze` で表す。
+
+中身はリポジトリごとに `<リポジトリ>/<SHA-256>` で置き、gzip で縮むときだけ縮める。
+
+## サーバーを置く
+
+`bun run build:wasm` で `dist/borrow.wasm` ができる。モジュールは実行環境に次のものを求める（import はすべて `env` の `bh_*`、詳しくは `blood/host/host.blood`）。
+
+- **時計**（`bh_now`）と、**リポジトリごとの SQLite**（`bh_sql`・`bh_take`）。1 つのリポジトリの操作は 1 つずつ順に流す
+- **中身の置き場**（`bh_io`・`bh_put`）：キーの頭で一覧できるもの（R2・S3・ディスクなど）。WebAssembly からは待てないので、1 回の呼び出しは「試み」になる。まだ持っていない中身を求められたら（`-1`）、その試みの SQLite への書き込みを巻き戻し、求められたものを取ってきて同じ呼び出しをやり直す。置いてと頼まれた中身は、コミットの前に置く
+- **終わったあとにすること**（`bh_effect`）：応答・リポジトリへの転送・接続への送信・切断・次の alarm の時刻・中身の削除。コミットしてから、この順に行う
+
+呼ぶのは `bw_fetch`（HTTP の要求）、`bw_admit`（WebSocket を受け入れてよいか）、`bw_message`（届いたメッセージ）、`bw_alarm`（決めた時刻が来た）、`bw_init`（リポジトリを開いたとき）。テストが使う `test/host/`（Cloudflare の Durable Object と R2 で満たしたもの）が例になる。
+
+### 誰がつないでいるか
+
+git のサーバーと同じく、サーバーは誰も認証しない。つなぐ人は WebSocket の要求で名乗るだけで、その名前が版に記録される。
+
+- `borrow-name`：名前（必須。ないと `400` の `name-required`）
+- `borrow-role`：`agent`・`checker`・`admin` のどれか（省くと `agent`、ほかは `400` の `bad-role`）
+
+役割も名乗るだけなので、サーバーに届く人は誰でも `admin` として振る舞える（`destroy` も含む）。**誰が届くかは、置く人が前段（リバースプロキシ・VPN・ネットワークの制限など）で決める。** TLS もサーバーは持たないので、同じところで付ける。
+
+### 設定
+
+実行環境が `bw_fetch` などに渡す。空なら既定で、おかしな値のときは `/healthz` を含むすべての要求に `500` の `misconfigured` を返す。
+
+| 変数               | 既定        | 意味                                       |
+| ------------------ | ----------- | ------------------------------------------ |
+| `LEASE_MS`         | `30000`     | リースの長さ                               |
+| `MAX_BORROW_MS`    | `3600000`   | 借用を持っていられる長さ                   |
+| `GC_GRACE_MS`      | `86400000`  | `gc` が置いたばかりの中身を消さない猶予    |
+| `MAX_OBJECT_BYTES` | `104857600` | 1 つの中身の大きさの上限（超えると `413`） |
+
+## コマンドで使う（git のように）
+
+手元用のコマンド `dist/client/borrow`（`blood/cli`、ネイティブの実行ファイル）で、手元のディレクトリを作業コピーにする。`bun run build:cli` で作る。
+
+名前は `BORROW_NAME`、なければログイン名（`USER`）で名乗る。`init` は `admin`、ほかは `agent` として送る。https と wss には Blood の TLS 1.3 を使うが、**Blood の TLS と暗号はまだ監査されていない**。社内の CA で署名したサーバーには、`SSL_CERT_FILE` にその PEM を渡す。
+
+git と違って、`push` のときに自分が変えた行だけを借りてから統合する。同じ行をほかの人が変えていればその場で断られ、違う行なら古い版から変えたものでもサーバーが今の版に差し込む。
+
+```sh
+borrow clone https://borrow.example.com/repos/app   # main の今の版を ./app に取ってくる
+cd app
+vim src/a.ts
+borrow status
+borrow diff
+borrow push -m "a を直す"                            # 変えた行を借りて統合し、手元を新しい版にそろえる
+borrow pull
+```
+
+| コマンド | 中身 |
+| --- | --- |
+| `borrow init <リポジトリの URL> [-p <ポインター>]` | 今のディレクトリの中身で新しいリポジトリを作り、作業コピーにする |
+| `borrow clone <リポジトリの URL> [<ディレクトリ>] [-p <ポインター>]` | ポインターの今の版を新しいディレクトリに取ってくる |
+| `borrow status` | 手元の版からの変更（M・A・D）と、ポインターが進んでいるか |
+| `borrow diff [<パス>...]` | 変更した行 |
+| `borrow pull` | ポインターの最新の版に手元をそろえる。手元でもサーバーでも変わったファイルがあれば、何も書き換えずに断る |
+| `borrow push [-m <メッセージ>] [--wait]` | テキストは変えた行だけを、新しいファイル・消したファイル・バイナリはファイルごとに `&mut` で借り、統合して返す。ほかのタスクが持っていれば断る（`--wait` なら待つ） |
+| `borrow hold <領域>... [--wait]` | 編集の前に領域を借りて持ち続ける。同じ作業コピーの `push` が統合すると終わる |
+| `borrow restore <パス>...` | 手元の変更を捨てる（新しく作ったファイルは触らない） |
+| `borrow log [-n <数>]` | ポインターの版を新しい順に（`*` が手元の版） |
+| `borrow pointers` | ポインターの一覧 |
+| `borrow switch <ポインター>` | 変更のない作業コピーを別のポインターの版にする |
+| `borrow remote [set-url <URL>]` | リポジトリの URL を見る・変える |
+
+- 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から）が使える。否定（`!`）はまだない
+- 同じ行を変えていて `push` が断られたら、変更を控えて `borrow restore <パス>`、`borrow pull` して変え直す。マージの印は入れない
 
 ## API
 
-HTTP で受けるのはファイルの中身だけで、それ以外はすべて、リポジトリへの WebSocket の接続の上のメッセージで行う。認証は `Authorization: Bearer <token>` で、HTTP では毎回、WebSocket ではつなぐときに 1 回だけ確かめる。
+HTTP で受けるのはファイルの中身だけで、それ以外はすべてリポジトリへの WebSocket の上のメッセージで行う。名乗るのはつなぐときに 1 回だけで、中身の読み書きには名乗らなくてよい。
 
-| HTTP                        | 役割   | 中身                                                                                         |
-| --------------------------- | ------ | -------------------------------------------------------------------------------------------- |
-| `GET /healthz` | 不要 | `{ ok: true }` を返す。ロードバランサーや監視が使う |
-| `PUT /repos/<名前>/objects/<sha256>` | 誰でも | 中身を置く。名前とハッシュが合わなければ断る。中身の置き場に直接置き、リポジトリは通らない |
-| `GET /repos/<名前>/objects/<sha256>` | 誰でも | 中身を取る。読むたびにハッシュを確かめる。中身は変わらないので、長く持てるキャッシュの指定を付ける |
-| `GET /repos/<名前>`         | 誰でも | WebSocket につなぐ（`Upgrade: websocket` が要り、ないと `426`）。名前は英数字と `._-` の 1〜128 文字で、`.` では始まらない |
+| HTTP | 中身 |
+| --- | --- |
+| `GET /healthz` | `{ ok: true }` を返す |
+| `PUT /repos/<名前>/objects/<sha256>` | 中身を置く。ハッシュが合わなければ断る |
+| `GET /repos/<名前>/objects/<sha256>` | 中身を取る。読むたびにハッシュを確かめる |
+| `GET /repos/<名前>` | WebSocket につなぐ（`borrow-name` が要る。`Upgrade: websocket` がないと `426`）。名前は英数字と `._-` の 1〜128 文字で、`.` では始まらない |
 
-リポジトリは最初の `init` で作られる。接続の上では JSON を送り、`{ type: 'reply', req, status, body }` が返る。`req` は送ったものと同じで、`status` は HTTP と同じ番号（`200` 成功、`202` 待ち、`400` 形の誤り、`403` 役割が足りない、`404` ない、`409` 断られた）。
+リポジトリは最初の `init` で作られる。接続の上では JSON を送り、`{ type: 'reply', req, status, body }` が返る。`status` は HTTP と同じ番号（`200` 成功、`202` 待ち、`400` 形の誤り、`403` 役割が足りない、`404` ない、`409` 断られた）。
 
 | `type`          | 役割    | 中身                                                                                                                                       |
 | --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -218,6 +179,37 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 - 借用は `MAX_BORROW_MS` を過ぎると `stalled` で取り消す
 - どちらも、次に誰かがリポジトリに触れたときか、alarm で行う
 
+## 開発
+
+| 場所 | 中身 |
+| --- | --- |
+| `blood/server/` | サーバー（HTTP の口と設定・中身のストア・版と木とポインター・借用と待ち・統合・凍結） |
+| `blood/core/` | 領域の判定と行の差分。サーバーとコマンドが同じものを使う |
+| `blood/host/`・`blood/wasm/` | 実行環境に求めるもの（import）と、外に出す口（`bw_*`、テスト用の `bc_*`） |
+| `blood/cli/` | 手元用のコマンド |
+| `proofs/` | Lean 4 の証明 |
+| `spec/` | TLA+ の仕様 |
+| `test/`・`e2e/` | テスト（`test/host/` はテスト用の実行環境で、配るものではない） |
+
+Blood は `~/.blood`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く（PATH になくてよい）。WebAssembly を作るには Clang 16 以上と `wasm-ld` も要る。workerd は `bun install` で入る。
+
+```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23
+curl -fsSL -o jdk.tar.gz https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse
+tar xzf jdk.tar.gz -C ~/.local/opt && ln -sfn "$(ls -d ~/.local/opt/jdk-21* | head -1 | xargs basename)" ~/.local/opt/jdk
+mkdir -p ~/.local/opt/tlaplus && curl -fsSL -o ~/.local/opt/tlaplus/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+
+bun install
+bun run check
+```
+
+- `bun run build`：`dist/borrow.wasm` と `dist/client/borrow` を作る
+- `bun run test`：vitest の中の workerd と、ネットワークのサーバーの両方でテストを流す
+- `bun run test:blood`・`bun run test:cli`：Blood のテストと、コマンドのテストだけ（`BORROW_CLI` でほかの実行ファイルにも使える）
+- `bun run check:proofs`：Lean の証明をビルドし、証明済みのモデルの表を作り直して Blood の実装と突き合わせる
+- `bun run check:spec`：TLC で `Borrow.cfg`（安全性）と `Liveness.cfg`（活性）を検査する
+- `bun run check`：型検査・テスト・証明・仕様をまとめて行う
+
 ## 検証
 
 - **Lean**（`proofs/Proofs/Region.lean`）：`covers` が反射的で推移的、`overlaps` が対称、同じパス・同じ 1 行を含む 2 つの領域は必ず重なる（重ならない `&mut` どうしは同じ行を決して持たない）、重なる領域の祖先も重なる、行番号の写しが書き換えられた行の内側を写さない。`test/lean-conformance.test.ts` が、40 通りのパスと 33 通りの行の範囲付きの領域のすべての組み合わせ、2952 通りの行番号の写しで、Blood の実装（WebAssembly）が同じ答えを返すことを確かめる
@@ -227,7 +219,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 
 ## 現時点の制限
 
-- 統合の前にテストを流すのは外の `checker` の役目で、サーバーは結果を記録するだけ。browser-runtime の統合器のような、まとめてテストして落ちたら半分に分ける処理や、先行してテストを始める処理はまだない
+- 統合の前にテストを流すのは外の `checker` の役目で、サーバーは結果を記録するだけ。まとめてテストして落ちたら半分に分ける処理や、先行してテストを始める処理はまだない
 - 追記するファイル（CHANGELOG）や再生成するファイルの特別な扱い、`lend`（借用の一部を貸す）、断片で取る `&` はまだない
 - TLA+ の仕様は行番号の写しを持たず、行を「セル」として扱う。実装の記録（`/log`）を仕様と突き合わせるトレースの検証はまだない
 - 行の差分は `blood/core/lines.blood` の Myers 差分（共通の先頭と末尾を除いてから取る）で、git の差分とは hunk の切り方が違うことがある。サーバーとコマンドが同じ実装を使うので、両者の間ではずれない

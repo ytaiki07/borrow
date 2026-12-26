@@ -1,7 +1,9 @@
 namespace bserver
 
-// The server's settings and tokens, and the HTTP side of the Worker: health, authentication,
-// contents (`/repos/<name>/objects/<sha256>`) and handing a WebSocket over to the repository.
+// The server's settings, and its HTTP side: health, contents (`/repos/<name>/objects/<sha256>`)
+// and handing a WebSocket over to the repository. Like git, the server authenticates nobody: a
+// connection says who it is (borrow-name) and in which role (borrow-role), and keeping strangers
+// out is up to whoever runs the server.
 
 @derive(Copy)
 pub struct Settings {
@@ -76,43 +78,8 @@ pub fn Caller.from_value(v: std.json.Value) -> Option<Caller> {
     .Some(Caller { role, name })
 }
 
-pub struct Token {
-    token: str,
-    caller: Caller,
-}
-
-priv fn is_role(r: str) -> bool {
+pub fn is_role(r: str) -> bool {
     r == "agent" || r == "checker" || r == "admin"
-}
-
-pub fn parse_tokens(raw: str) -> Vec<Token> fails { SettingsError } {
-    let .Some(v) = parse_json(std.bytes.of_str(raw).view_of()) else { fail SettingsError { message: "tokens must be a JSON object" } }
-    if !is_object(v) { fail SettingsError { message: "tokens must be a JSON object" } }
-    let d = Dict.from_value(v)
-    let out: Vec<Token> = []
-    for i in 0..d.len() {
-        let token = d.keys[i].clone()
-        if token == "" { fail SettingsError { message: "a token must not be empty" } }
-        let entry = d.values[i].clone()
-        let role = as_str(field(entry, "role")) ?? ""
-        let name = as_str(field(entry, "name")) ?? ""
-        if !is_object(entry) || !is_role(role) || name == "" {
-            fail SettingsError { message: "the entry of a token must be { role: agent | checker | admin, name }" }
-        }
-        out.push(Token { token, caller: Caller { role, name } })
-    }
-    out
-}
-
-pub struct Config {
-    tokens: Vec<Token>,
-    settings: Settings,
-}
-
-pub fn configure(env: std.json.Value) -> Config fails { SettingsError } {
-    let raw = as_str(field(env, "TOKENS")) ?? ""
-    if raw == "" { fail SettingsError { message: "TOKENS is not set" } }
-    Config { tokens: parse_tokens(raw)?, settings: read_settings(env)? }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -126,15 +93,6 @@ priv fn respond_json(status: u64, body: str) needs { bhost.Host } {
 
 priv fn reason(r: str) -> str {
     jo([("reason", jq(r))])
-}
-
-priv fn authenticate(authorization: str, tokens: [Token]) -> Option<Caller> {
-    if !authorization.starts_with("Bearer ") || authorization.len() <= 7 { return .None }
-    let token: str = authorization[7..authorization.len()].clone()
-    for t in tokens {
-        if t.token == token { return .Some(Caller { role: t.caller.role.clone(), name: t.caller.name.clone() }) }
-    }
-    .None
 }
 
 priv fn segments(path: str) -> Vec<str> {
@@ -176,11 +134,11 @@ priv fn objects(method: str, content_length: str, store: Store, hash: str, max_b
     respond_json(405, reason("method-not-allowed"))
 }
 
-// One request to the Worker. `request` holds method, path (the URL's pathname), authorization,
-// upgrade and contentLength. It ends in a response, or in handing the connection to the
-// repository's Durable Object.
+// One HTTP request. `request` holds method, path (the URL's pathname), name and role (the
+// borrow-name and borrow-role headers), upgrade and contentLength. It ends in a response, or in
+// handing the connection to the repository.
 pub fn route(env: std.json.Value, request: std.json.Value) needs { bhost.Host } fails { Need, Broken } {
-    let config = try { configure(env)? } catch {
+    let settings = try { read_settings(env)? } catch {
         SettingsError { message } => {
             console_error(jo([("level", jq("error")), ("event", jq("misconfigured")), ("error", jq(message))]))
             return respond_json(500, jo([("reason", jq("misconfigured")), ("error", jq(message))]))
@@ -188,19 +146,21 @@ pub fn route(env: std.json.Value, request: std.json.Value) needs { bhost.Host } 
     }
     let path = as_str(field(request, "path")) ?? "/"
     if path == "/healthz" { return respond_json(200, jo([("ok", "true")])) }
-    let .Some(caller) = authenticate(as_str(field(request, "authorization")) ?? "", config.tokens.view_of()) else {
-        return respond_json(401, reason("unauthenticated"))
-    }
     let parts = segments(path)
     if parts.len() < 2 || parts[0] != "repos" || !is_repo_name(parts[1]) { return respond_json(404, reason("no-such-route")) }
     let name = parts[1].clone()
     if parts.len() == 4 && parts[2] == "objects" {
         let method = as_str(field(request, "method")) ?? "GET"
         let length = as_str(field(request, "contentLength")) ?? ""
-        return objects(method, length, Store { repo: name }, parts[3], config.settings.max_object_bytes)?
+        return objects(method, length, Store { repo: name }, parts[3], settings.max_object_bytes)?
     }
     if parts.len() > 2 { return respond_json(404, reason("no-such-route")) }
+    let who = (as_str(field(request, "name")) ?? "").trim()
+    if who == "" { return respond_json(400, reason("name-required")) }
+    let given_role = (as_str(field(request, "role")) ?? "").trim()
+    let role = if given_role == "" { "agent" } else { given_role }
+    if !is_role(role) { return respond_json(400, reason("bad-role")) }
     let upgrade = as_str(field(request, "upgrade")) ?? ""
     if upgrade.lower() != "websocket" { return respond_json(426, reason("websocket-required")) }
-    effect(jo([("t", jq("forward")), ("repo", jq(name)), ("caller", caller.to_json())]))
+    effect(jo([("t", jq("forward")), ("repo", jq(name)), ("caller", Caller { role, name: who }.to_json())]))
 }

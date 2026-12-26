@@ -17,7 +17,7 @@ async function dir() {
 }
 
 const url = (repo: Repo) => `${inject('borrowUrl')}${repo.path}`
-const agent = { BORROW_TOKEN: 'a1' }
+const agent = { BORROW_NAME: 'agent-1' }
 
 async function cloned(repo: Repo) {
   const parent = await dir()
@@ -41,19 +41,11 @@ describe('the client refuses what it cannot do', () => {
     }
   })
 
-  test('without BORROW_TOKEN or a saved token, nothing is sent', async () => {
+  test('without BORROW_NAME or a login name, nothing is sent', async () => {
     const d = await dir()
-    const r = await cli(d, ['clone', 'http://127.0.0.1:1/repos/a'], { XDG_CONFIG_HOME: d })
+    const r = await cli(d, ['clone', 'http://127.0.0.1:1/repos/a'], {})
     expect(r.code).toBe(1)
-    expect(r.output).toContain('no token for http://127.0.0.1:1')
-  })
-
-  test('a token the server does not know is reported as such, and the refused clone leaves no directory', async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const d = await dir()
-    const r = await cli(d, ['clone', url(repo), 'wc'], { BORROW_TOKEN: 'nobody' })
-    expect([r.code, r.output.includes('did not accept the token')]).toEqual([1, true])
-    await expect(readFile(join(d, 'wc'))).rejects.toThrow('ENOENT')
+    expect(r.output).toContain('set BORROW_NAME')
   })
 
   test('commands that need a working copy say so outside one', async () => {
@@ -70,23 +62,16 @@ describe('the client refuses what it cannot do', () => {
     await writeFile(join(d, 'wc', 'x'), 'x')
     expect((await cli(d, ['clone', url(repo), 'wc'], agent)).output).toContain('not empty')
     const wc = await cloned(repo)
-    expect((await cli(wc, ['init', url(new Repo())], { BORROW_TOKEN: 'admin' })).output).toContain('already inside')
+    expect((await cli(wc, ['init', url(new Repo())], { BORROW_NAME: 'admin' })).output).toContain('already inside')
   })
 
   test('init on a repository that exists is refused and leaves no working copy behind', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const d = await dir()
     await writeFile(join(d, 'b.txt'), 'b\n')
-    const r = await cli(d, ['init', url(repo)], { BORROW_TOKEN: 'admin' })
+    const r = await cli(d, ['init', url(repo)], { BORROW_NAME: 'admin' })
     expect([r.code, r.output.includes('already-initialized')]).toEqual([1, true])
     expect((await cli(d, ['status'], agent)).output).toContain('not inside')
-  })
-
-  test('an agent token cannot create a repository', async () => {
-    const d = await dir()
-    await writeFile(join(d, 'a.txt'), 'a\n')
-    const r = await cli(d, ['init', url(new Repo())], agent)
-    expect(r.output).toContain("this token's role is not allowed")
   })
 
   test('pushing lines someone else changed after your version is refused, and nothing moves', async () => {

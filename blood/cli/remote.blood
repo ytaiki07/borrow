@@ -1,68 +1,26 @@
 namespace bcli
 
-pub fn credentials_file() -> str needs { std.sys.Env } {
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) {
-        if x.len() > 0 { return "$x/borrow/credentials.json" }
-    }
-    let home = std.sys.Env.var("HOME") ?? "."
-    "$home/.config/borrow/credentials.json"
-}
-
-pub fn read_credentials() -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { Fail } {
-    let file = credentials_file()
-    let exists = try { std.sys.Fs.exists(file)? } catch { _ => false }
-    if !exists { return std.json.object().finish() }
-    let text = try { std.sys.Fs.read_text(file)? } catch { _ => fail oops("cannot read $file") }
-    let .Some(v) = jparse(text) else { fail oops("$file is not JSON") }
-    if !(v is .Object { .. }) { fail oops("$file is not a JSON object") }
-    v
-}
-
-pub fn save_token(server: str, token: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
-    let file = credentials_file()
-    let all = read_credentials()?
-    let o = std.json.object()
-    if all is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if keys[i] != server { o.push(keys[i], values[i]) }
+// Who the commands say they are, as git takes user.name: BORROW_NAME, or the login name. The
+// server does not check it; whoever runs the server keeps strangers out (see README).
+pub fn own_name() -> str needs { std.sys.Env } fails { Fail } {
+    for v in ["BORROW_NAME", "USER", "LOGNAME"] {
+        if std.sys.Env.var(v) is .Some(n) {
+            if n.trim().len() > 0 { return n.trim() }
         }
     }
-    o.push(server, jstr(token))
-    let dir = try { std.path.parent(file)? } catch { _ => "." }
-    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_fail(e) }
-    let text = jtext_of(o.finish())
-    text.push("\n")
-    // Written to a new file with mode 600, then moved over the old one.
-    let tmp = "$file.tmp"
-    try {
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.Truncate, 0o600u32)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
-    } catch { e => fail io_fail(e) }
-    try { std.sys.Fs.rename(tmp, file)? } catch { e => fail io_fail(e) }
-    file
-}
-
-// BORROW_TOKEN wins; otherwise the token saved by `borrow login` for that server.
-pub fn token_for(server: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
-    if std.sys.Env.var("BORROW_TOKEN") is .Some(t) {
-        if t.len() > 0 { return t }
-    }
-    if jtext(read_credentials()?, server) is .Some(t) {
-        if t.len() > 0 { return t }
-    }
-    fail oops("no token for $server: run `borrow login $server` or set BORROW_TOKEN")
+    fail oops("set BORROW_NAME to the name you work under")
 }
 
 pub struct Remote {
     address: Address,
-    token: str,
+    name: str,
+    // agent, or admin for commands that create repositories
+    role: str,
 }
 
-pub fn Remote.of(url: str) -> Remote needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+pub fn Remote.of(url: str) -> Remote needs { std.sys.Env } fails { Fail } {
     let address = parse_address(url)?
-    let token = token_for(address.server)?
-    Remote { address, token }
+    Remote { address, name: own_name()?, role: "agent" }
 }
 
 priv fn hex(bytes: [u8; 32]) -> str {
@@ -79,9 +37,8 @@ priv fn fetch_fail(what: str, e: http.ClientError) -> Fail {
 
 pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails { Fail } {
     let url = "${r.address.url}/objects/$hash"
-    let req = try { http.ClientRequest.get(url).with_bearer(r.token)?.with_max_response_bytes(200_000_000) } catch { _ => fail oops("bad token") }
+    let req = http.ClientRequest.get(url).with_max_response_bytes(200_000_000)
     let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not download ${hash[0..12]}", e) }
-    if resp.status == 401 { fail oops("the server did not accept the token") }
     if resp.status != 200 { fail oops("could not download ${hash[0..12]}: HTTP ${resp.status}") }
     if sha256_hex(resp.body.view_of()) != hash { fail oops("the server sent content that does not match $hash") }
     resp.body
@@ -90,9 +47,8 @@ pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails {
 pub fn Remote.put(r: Remote, data: [u8]) -> str needs { http.Client } fails { Fail } {
     let hash = sha256_hex(data)
     let url = "${r.address.url}/objects/$hash"
-    let req = try { http.ClientRequest.put(url).with_bearer(r.token)?.with_bytes_body(data.to_vec()) } catch { _ => fail oops("bad token") }
+    let req = http.ClientRequest.put(url).with_bytes_body(data.to_vec())
     let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not upload ${hash[0..12]}", e) }
-    if resp.status == 401 { fail oops("the server did not accept the token") }
     if resp.status == 413 { fail oops("a file is larger than the server accepts (${data.len()} bytes)") }
     if resp.status != 200 { fail oops("could not upload ${hash[0..12]}: HTTP ${resp.status}") }
     hash
@@ -120,12 +76,11 @@ priv fn ws_url(url: str) -> str {
 
 pub fn Session.open(r: Remote) -> Session
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fail } {
-    let headers: Vec<(str, str)> = [("authorization", "Bearer ${r.token}")]
+    let headers: Vec<(str, str)> = [("borrow-name", r.name.clone()), ("borrow-role", r.role.clone())]
     let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
     let conn = try { http.WsConn.connect(ws_url(r.address.url), headers.view_of(), .None, cfg)? } catch {
         e => {
             let text = "$e"
-            if text.contains("401") { fail oops("the server did not accept the token") }
             fail oops("could not connect to ${r.address.url}: $text")
         },
     }
@@ -195,7 +150,7 @@ pub fn Session.must(mut s: Session, kind: str, move fields: std.json.ObjectBuild
 
 pub fn refusal(what: str, r: Reply) -> Fail {
     let reason = jtext(r.body, "reason") ?? "status ${r.status}"
-    if r.status == 403 { return oops("$what: this token's role is not allowed to do that ($reason)") }
+    if r.status == 403 { return oops("$what: the role is not allowed to do that ($reason)") }
     let detail = if jget(r.body, "detail") is .Some(d) { " ${jtext_of(d)}" } else { "" }
     oops("$what refused: $reason$detail")
 }

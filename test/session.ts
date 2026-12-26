@@ -1,6 +1,6 @@
 import { target as defaultTarget } from '#target'
 
-import type { Token } from './client.ts'
+import { as, type Token } from './client.ts'
 import type { Target } from './targets/types.ts'
 
 export interface Reply<T = any> {
@@ -8,10 +8,8 @@ export interface Reply<T = any> {
   body: T
 }
 
-export async function connect(repoPath: string, token: Token | null, target: Target = defaultTarget) {
-  const headers: Record<string, string> = {}
-  if (token) headers.authorization = `Bearer ${token}`
-  return target.socket(repoPath, headers)
+export async function connect(repoPath: string, who: Token | Record<string, string>, target: Target = defaultTarget) {
+  return target.socket(repoPath, typeof who === 'string' ? as(who) : who)
 }
 
 export async function session(repoPath: string, token: Token, target: Target = defaultTarget) {

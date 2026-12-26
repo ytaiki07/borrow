@@ -1,8 +1,7 @@
 namespace bcli
 
 pub const USAGE: str = "usage (git-like):
-  borrow login <server-url>                  save a token for a server (read from stdin)
-  borrow init <repo-url> [-p <pointer>]      create a repository from the current directory (admin token)
+  borrow init <repo-url> [-p <pointer>]      create a repository from the current directory (as admin)
   borrow clone <repo-url> [<dir>] [-p <pointer>]
                                              download a pointer's version into a new working copy
   borrow status                              show what changed here since the version you have
@@ -156,23 +155,6 @@ pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, referen
     Moved { written: write.len(), removed: remove.len() }
 }
 
-pub fn cmd_login(argv: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Fail } {
-    let a = parse_args(argv, [], [])?
-    if a.args.len() != 1 { fail usage("usage: borrow login <server-url>") }
-    let raw = a.args[0].clone()
-    while raw.ends_with("/") { raw = raw[0..raw.len() - 1].clone() }
-    let server = if raw.contains("/repos/") { parse_address(raw)?.server } else { raw }
-    if !server.starts_with("http://") && !server.starts_with("https://") { fail usage("a server URL starts with http:// or https://") }
-    let input = try { std.sys.Stdio.read_all_bytes(65_536)? } catch { _ => fail oops("could not read the token from standard input") }
-    let text = try { input.to_str()? } catch { _ => fail usage("the token is not UTF-8") }
-    let first = text.lines()
-    let token: str = if first.len() > 0 { first[0].trim() } else { "" }
-    if token == "" { fail usage("give the token on standard input, for example: borrow login <url> < token.txt") }
-    let file = save_token(server, token)?
-    warn("saved the token for $server in $file")
-    0
-}
-
 priv fn empty_dir(dir: str) -> bool needs { std.sys.Fs } {
     let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
     if !exists { return true }
@@ -207,7 +189,7 @@ pub fn cmd_init(argv: [str]) -> u8
     let a = parse_args(argv, ["-p", "--pointer"], [])?
     if a.args.len() != 1 { fail usage("usage: borrow init <repo-url> [-p <pointer>]") }
     let pointer = a.flag("-p", "--pointer") ?? "main"
-    let r = Remote.of(a.args[0])?
+    let r = Remote { role: "admin", ..Remote.of(a.args[0])? }
     let root = try { std.sys.Fs.resolve(".")? } catch { e => fail io_fail(e) }
     let inside = try { let _ = Workdir.find(root)?; true } catch { Fail { .. } => false }
     if inside { fail oops("this directory is already inside a borrow working copy") }

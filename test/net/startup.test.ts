@@ -32,15 +32,6 @@ const health = async (url: string) => {
 }
 
 describe('a server whose settings are wrong', () => {
-  test('without tokens, or with tokens that are not a map of token to role and name, answers that it is misconfigured', async () => {
-    const none = await server(await dir(), { server: await built({ TOKENS: '' }) })
-    expect(await health(none.url)).toEqual({ status: 500, body: { reason: 'misconfigured', error: 'TOKENS is not set' } })
-    for (const bad of ['[]', 'nope', '{"t":{"role":"root","name":"x"}}', '{"t":{"role":"agent"}}', '{"":{"role":"agent","name":"x"}}']) {
-      const s = await server(await dir(), { server: await built({ TOKENS: bad }) })
-      expect((await health(s.url)).body.reason).toBe('misconfigured')
-    }
-  })
-
   test('with a setting it cannot use, answers that it is misconfigured', async () => {
     const s = await server(await dir(), { server: await built({ LEASE_MS: 'soon' }) })
     expect(await health(s.url)).toEqual({ status: 500, body: { reason: 'misconfigured', error: 'LEASE_MS must be a whole number, not "soon"' } })
@@ -52,7 +43,7 @@ describe('a server whose settings are wrong', () => {
     const t = netTarget(s.url, data)
     const put = async (body: Uint8Array<ArrayBuffer>) => {
       const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', body))].map((b) => b.toString(16).padStart(2, '0')).join('')
-      return (await t.request(`/repos/x/objects/${hash}`, { method: 'PUT', headers: { authorization: 'Bearer a1' }, body })).status
+      return (await t.request(`/repos/x/objects/${hash}`, { method: 'PUT', body })).status
     }
     expect(await put(new Uint8Array(1025))).toBe(413)
     expect(await put(new Uint8Array(1024).fill(1))).toBe(200)
