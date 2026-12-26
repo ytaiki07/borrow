@@ -155,15 +155,21 @@ pub struct Rule {
     pattern: str,
     dir_only: bool,
     anchored: bool,
+    // `!pattern`: takes back what an earlier line left out.
+    negated: bool,
 }
 
 pub fn rule_of(line: str) -> Rule {
     let p: str = line.clone()
+    let negated = p.starts_with("!")
+    if negated { p = p[1..p.len()].clone() }
+    // `\!` and `\#` start a pattern with a literal ! or #, as in .gitignore.
+    if p.starts_with("\\") { p = p[1..p.len()].clone() }
     let dir_only = p.ends_with("/")
     if dir_only { p = p[0..p.len() - 1].clone() }
     let anchored = p.contains("/")
     if p.starts_with("/") { p = p[1..p.len()].clone() }
-    Rule { pattern: p, dir_only, anchored }
+    Rule { pattern: p, dir_only, anchored, negated }
 }
 
 // Glob match of `p[pi..]` against `s[si..]`; `**` crosses `/`, `*` and `?` do not.
@@ -218,11 +224,14 @@ pub struct Scan {
     skipped: Vec<str>,
 }
 
-priv fn ignored(rules: [Rule], path: str, is_dir: bool) -> bool {
+// As in .gitignore, the last line that matches decides. A file inside a directory that is left
+// out stays out, since the directory is never looked into.
+pub fn ignored(rules: [Rule], path: str, is_dir: bool) -> bool {
+    let out = false
     for r in rules {
-        if r.matches(path, is_dir) { return true }
+        if r.matches(path, is_dir) { out = !r.negated }
     }
-    false
+    out
 }
 
 // Every trackable file under the root, with its hash. Symbolic links are left out.
@@ -301,4 +310,15 @@ test "ignore rules" {
     assert rule_of("docs/**/*.md").matches("docs/a/b/c.md", false)
     assert rule_of("docs/**/*.md").matches("docs/c.md", false)
     assert !rule_of("a?c").matches("a/c", false)
+}
+
+test "the last matching .borrowignore line decides, and ! takes back what an earlier line left out" {
+    let rules: Vec<Rule> = [rule_of("*.log"), rule_of("!keep.log"), rule_of("build/"), rule_of("\\!odd")]
+    assert(ignored(rules.view_of(), "a.log", false))
+    assert(!ignored(rules.view_of(), "keep.log", false))
+    assert(!ignored(rules.view_of(), "sub/keep.log", false))
+    assert(ignored(rules.view_of(), "build", true))
+    assert(!ignored(rules.view_of(), "build", false))
+    assert(ignored(rules.view_of(), "!odd", false))
+    assert(!ignored(rules.view_of(), "a.txt", false))
 }

@@ -266,17 +266,19 @@ describe('pushing', () => {
 })
 
 describe('creating a repository from a directory', () => {
-  test('init uploads the directory except what .borrowignore leaves out, and others can clone it', async () => {
+  test('init uploads the directory except what .borrowignore leaves out (and ! takes back), and others can clone it', async () => {
     const src = await dir()
     await writeFile(join(src, 'a.txt'), 'a\n')
-    await writeFile(join(src, '.borrowignore'), 'build/\n*.log\n')
+    await writeFile(join(src, '.borrowignore'), 'build/\n*.log\n!keep.log\n')
     await mkdir(join(src, 'build'))
     await writeFile(join(src, 'build', 'out.js'), 'x')
     await writeFile(join(src, 'debug.log'), 'x')
+    await writeFile(join(src, 'keep.log'), 'kept\n')
     const repo = new Repo()
-    expect(await ok(src, ['init', url(repo)], 'admin')).toContain('with 2 files on main at v1')
+    expect(await ok(src, ['init', url(repo)], 'admin')).toContain('with 3 files on main at v1')
     const wc = await cloned(repo, 'a2')
     expect(await read(wc, 'a.txt')).toBe('a\n')
+    expect(await read(wc, 'keep.log')).toBe('kept\n')
     await expect(read(wc, 'debug.log')).rejects.toThrow()
     await expect(read(wc, 'build/out.js')).rejects.toThrow()
   })
