@@ -9,8 +9,7 @@ export default {
     const seen = {
       method: request.method,
       path: new URL(request.url).pathname,
-      name: request.headers.get('borrow-name'),
-      role: request.headers.get('borrow-role'),
+      headers: Object.fromEntries(request.headers),
       upgrade: request.headers.get('upgrade'),
       contentLength: request.headers.get('content-length'),
     }

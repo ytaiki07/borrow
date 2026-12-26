@@ -1,0 +1,58 @@
+name: release
+
+# Pushing a tag like v0.1.0 builds the server module and the command, and attaches them to a
+# GitHub release, so people can use borrow without installing Blood.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/tools
+      - run: scripts/build-wasm.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: borrow.wasm
+          path: dist/borrow.wasm
+
+  cli:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, name: borrow-linux-x86_64 }
+          - { os: ubuntu-24.04-arm, name: borrow-linux-arm64 }
+          - { os: macos-14, name: borrow-macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/tools
+      - run: scripts/build-cli.sh && mv dist/client/borrow "dist/${{ matrix.name }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}
+
+  release:
+    needs: [wasm, cli]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          chmod +x borrow-*
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *
