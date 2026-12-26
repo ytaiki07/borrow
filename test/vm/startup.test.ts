@@ -61,7 +61,7 @@ describe('a server on a VM', () => {
     const data = await dir()
     const s = await server(data, { server: await built({ MAX_OBJECT_BYTES: '1024' }) })
     const t = vmTarget(s.url, data)
-    const put = async (body: Uint8Array) => {
+    const put = async (body: Uint8Array<ArrayBuffer>) => {
       const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', body))].map((b) => b.toString(16).padStart(2, '0')).join('')
       return (await t.request(`/repos/x/objects/${hash}`, { method: 'PUT', headers: { authorization: 'Bearer a1' }, body })).status
     }

@@ -1,29 +1,270 @@
-import type { Bucket } from './objects.ts'
-import type { Settings } from './settings.ts'
+// The bridge between the runtime and the server. The server itself (routing, tokens, settings,
+// the content store, and every rule about borrows, integrations, freezes and pointers) is Blood,
+// compiled to WebAssembly (blood/server, built into src/generated/core.wasm). This file holds no
+// rules: it gives the module what only the runtime has (the clock, the Durable Object's SQLite,
+// the R2 bucket, the request's body) and does what the module asks for.
+//
+// R2 is asynchronous and WebAssembly calls are not, so each call into the module is an attempt:
+// when the module asks for something the bridge has not fetched yet (an object, a listing, the
+// request's body), the attempt ends, the bridge rolls back what it wrote, fetches everything that
+// was asked for, and runs the attempt again. In a repository an attempt runs synchronously inside
+// one SQLite transaction, so a message happens whole or not at all. What the module wants done
+// afterwards (send, close, set the alarm, delete objects, answer) comes back as effects, done once
+// the attempt has committed.
+import wasm from '../generated/core.wasm'
 
-export type Role = 'agent' | 'checker' | 'admin'
-
-export interface Caller {
-  role: Role
-  name: string
+export interface Env {
+  REPO: DurableObjectNamespace
+  OBJECTS: R2Bucket
+  // On a VM, workerd fills these from its environment variables; one that is not set is null.
+  TOKENS?: string | null
+  LEASE_MS?: string | null
+  MAX_BORROW_MS?: string | null
+  GC_GRACE_MS?: string | null
+  MAX_OBJECT_BYTES?: string | null
 }
 
-export interface Sql {
-  exec(query: string, ...args: unknown[]): { toArray(): unknown[] }
+const VARS = ['TOKENS', 'LEASE_MS', 'MAX_BORROW_MS', 'GC_GRACE_MS', 'MAX_OBJECT_BYTES'] as const
+
+export interface Exports {
+  memory: WebAssembly.Memory
+  __wasm_call_ctors?: () => void
+  blood_alloc(size: number, align: number): number
+  blood_free(ptr: number, size: number): void
+  bw_init(): number
+  bw_admit(cp: number, cn: number, np: number, nn: number): number
+  bw_message(ep: number, en: number, cp: number, cn: number, mp: number, mn: number, text: number): number
+  bw_alarm(ep: number, en: number): number
+  bw_fetch(ep: number, en: number, rp: number, rn: number): number
+  bw_settings(ep: number, en: number): number
 }
 
-export interface Peer {
-  readonly caller: Caller
-  send(data: string): void
-  close(code: number, reason: string): void
+export interface Effect {
+  what: { t: string; [key: string]: unknown }
+  body: Uint8Array
 }
 
-export interface Host {
-  readonly sql: Sql
-  readonly bucket: Bucket
-  readonly settings: Settings
-  transaction(fn: () => void): void
-  setAlarm(at: number | null): void
-  wipe(): Promise<void>
-  peers(agent?: string): Peer[]
+// What one attempt can reach, and what it asked for.
+interface Attempt {
+  sql?: SqlStorage
+  answered: Map<string, Uint8Array | null>
+  stored: Set<string>
+  asked: Map<string, { op: string; key?: string; prefix?: string }>
+  puts: Map<string, { encoding: string; data: Uint8Array }>
+  effects: Effect[]
+  last: Uint8Array
 }
+
+const DONE = 0
+const NEED = 1
+const BROKEN = 2
+
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+export const utf8 = (s: string) => encoder.encode(s)
+
+export const envBytes = (env: Env) => utf8(JSON.stringify(Object.fromEntries(VARS.map((k) => [k, env[k] ?? null]))))
+
+let instance: Exports | undefined
+let current: Attempt | undefined
+
+function attempt(): Attempt {
+  if (!current) throw new Error('the server called the host outside an attempt')
+  return current
+}
+
+const view = (ptr: number, len: number) => new Uint8Array(instance!.memory.buffer, ptr >>> 0, len >>> 0)
+const text = (ptr: number, len: number) => decoder.decode(view(ptr, len))
+
+function answer(a: Attempt, data: Uint8Array): number {
+  a.last = data
+  return data.length
+}
+
+const imports = {
+  env: {
+    bh_now: () => Date.now(),
+    bh_sql(qp: number, qn: number, ap: number, an: number): number {
+      const a = attempt()
+      if (!a.sql) throw new Error('the server asked for SQL outside a repository')
+      try {
+        const rows = a.sql.exec(text(qp, qn), ...(JSON.parse(text(ap, an)) as unknown[])).toArray()
+        return answer(a, utf8(JSON.stringify(rows)))
+      } catch (e) {
+        return -1 - answer(a, utf8(String((e as Error).message ?? e)))
+      }
+    },
+    bh_take(ptr: number, len: number) {
+      view(ptr, len).set(attempt().last.subarray(0, len >>> 0))
+    },
+    bh_io(rp: number, rn: number): number {
+      const a = attempt()
+      const req = text(rp, rn)
+      if (a.answered.has(req)) {
+        const got = a.answered.get(req)
+        return got ? answer(a, got) : -2
+      }
+      a.asked.set(req, JSON.parse(req))
+      return -1
+    },
+    bh_put(kp: number, kn: number, ep: number, en: number, dp: number, dn: number): number {
+      const a = attempt()
+      const key = text(kp, kn)
+      if (a.stored.has(key)) return 1
+      a.puts.set(key, { encoding: text(ep, en), data: view(dp, dn).slice() })
+      return 0
+    },
+    bh_effect(wp: number, wn: number, bp: number, bn: number) {
+      attempt().effects.push({ what: JSON.parse(text(wp, wn)) as Effect['what'], body: view(bp, bn).slice() })
+    },
+  },
+}
+
+function module(): Exports {
+  if (instance) return instance
+  if (!(wasm instanceof WebAssembly.Module)) throw new Error('core.wasm must be imported as a compiled module')
+  instance = new WebAssembly.Instance(wasm, imports).exports as unknown as Exports
+  instance.__wasm_call_ctors?.()
+  return instance
+}
+
+type Run = (e: Exports, args: { ptr: number; len: number }[]) => number
+
+// Calls into the module with `args` copied into its memory.
+function call(a: Attempt, args: Uint8Array[], run: Run): number {
+  const e = module()
+  const placed = args.map((b) => {
+    const ptr = e.blood_alloc(Math.max(b.length, 1), 16) >>> 0
+    if (ptr === 0) throw new Error('the server ran out of memory')
+    new Uint8Array(e.memory.buffer, ptr, b.length).set(b)
+    return { ptr, len: b.length }
+  })
+  current = a
+  try {
+    return run(e, placed)
+  } catch (err) {
+    // A trap leaves the module in an unknown state; the next call starts a fresh one.
+    instance = undefined
+    throw err
+  } finally {
+    current = undefined
+    if (instance === e) {
+      for (const p of placed) e.blood_free(p.ptr, Math.max(p.len, 1))
+      // Memory never shrinks; after a large object, start again small.
+      if (e.memory.buffer.byteLength > 64 * 1024 * 1024) instance = undefined
+    }
+  }
+}
+
+const fresh = (sql: SqlStorage | undefined, answered: Map<string, Uint8Array | null>, stored: Set<string>): Attempt => ({
+  sql,
+  answered,
+  stored,
+  asked: new Map(),
+  puts: new Map(),
+  effects: [],
+  last: new Uint8Array(),
+})
+
+export interface Io {
+  bucket?: R2Bucket
+  sql?: SqlStorage
+  transaction?: (fn: () => void) => void
+  body?: () => Promise<Uint8Array>
+}
+
+async function fulfil(io: Io, a: Attempt) {
+  const bucket = io.bucket
+  if (!bucket && (a.asked.size > 0 || a.puts.size > 0)) throw new Error('the server asked for the bucket where there is none')
+  await Promise.all(
+    [...a.asked].map(async ([req, q]) => {
+      let got: Uint8Array | null = null
+      if (q.op === 'head') {
+        const o = await bucket!.head(q.key!)
+        got = o && utf8(JSON.stringify({ size: o.size, uploaded: o.uploaded.getTime() }))
+      } else if (q.op === 'get') {
+        const o = await bucket!.get(q.key!)
+        if (o) {
+          const data = new Uint8Array(await o.arrayBuffer())
+          got = new Uint8Array(data.length + 1)
+          got[0] = o.customMetadata?.encoding === 'gzip' ? 1 : 0
+          got.set(data, 1)
+        }
+      } else if (q.op === 'list') {
+        const all: { key: string; size: number; uploaded: number }[] = []
+        let cursor: string | undefined
+        do {
+          const page = await bucket!.list({ prefix: q.prefix!, cursor })
+          for (const o of page.objects) all.push({ key: o.key, size: o.size, uploaded: o.uploaded.getTime() })
+          cursor = page.truncated ? page.cursor : undefined
+        } while (cursor)
+        got = utf8(JSON.stringify(all))
+      } else if (q.op === 'body') {
+        if (!io.body) throw new Error('the server asked for a body outside a request')
+        got = await io.body()
+      } else throw new Error(`the server asked for an unknown operation: ${q.op}`)
+      a.answered.set(req, got)
+    }),
+  )
+  await Promise.all(
+    [...a.puts].map(async ([key, p]) => {
+      await bucket!.put(key, p.data, p.encoding ? { customMetadata: { encoding: p.encoding } } : undefined)
+      a.stored.add(key)
+      a.answered.set(JSON.stringify({ op: 'head', key }), utf8(JSON.stringify({ size: p.data.length, uploaded: Date.now() })))
+    }),
+  )
+}
+
+// Runs one call into the module until it is done, fetching what it asks for in between, and
+// answers the effects of the attempt that committed.
+export async function drive(io: Io, args: Uint8Array[], run: Run): Promise<Effect[]> {
+  const answered = new Map<string, Uint8Array | null>()
+  const stored = new Set<string>()
+  for (let tries = 0; ; tries++) {
+    if (tries > 100_000) throw new Error('the server kept asking for more')
+    const a = fresh(io.sql, answered, stored)
+    let code = DONE
+    const body = () => {
+      code = call(a, args, run)
+      if (code === BROKEN) throw new Error(String(a.effects.find((x) => x.what.t === 'fail')?.what.message ?? 'the server failed'))
+      // In a repository, objects go into the bucket before anything that refers to them commits.
+      if (code === NEED || (io.transaction && a.puts.size > 0)) throw ROLLBACK
+    }
+    try {
+      if (io.transaction) io.transaction(body)
+      else body()
+    } catch (e) {
+      if (e !== ROLLBACK) throw e
+    }
+    if (code === NEED || (io.transaction && a.puts.size > 0)) {
+      if (a.asked.size === 0 && a.puts.size === 0) throw new Error('the server asked for nothing')
+      await fulfil(io, a)
+      continue
+    }
+    if (a.puts.size > 0) await fulfil(io, { ...a, asked: new Map() })
+    return a.effects
+  }
+}
+
+const ROLLBACK = Symbol('rollback')
+
+// One call that needs nothing asynchronous (creating the tables).
+export function once(sql: SqlStorage, run: Run) {
+  const a = fresh(sql, new Map(), new Set())
+  if (call(a, [], run) !== DONE) throw new Error(String(a.effects.find((x) => x.what.t === 'fail')?.what.message ?? 'the server failed'))
+}
+
+// The settings that `vars` give, or why they are not valid (used by the tests).
+export function settingsOf(vars: Record<string, string | null | undefined>): { settings?: Record<string, number>; invalid?: string } {
+  const a = fresh(undefined, new Map(), new Set())
+  call(a, [utf8(JSON.stringify(vars))], (e, [env]) => e.bw_settings(env!.ptr, env!.len))
+  const w = a.effects[0]!.what
+  return w.t === 'settings' ? { settings: w.settings as Record<string, number> } : { invalid: String(w.message) }
+}
+
+export async function deleteObjects(bucket: R2Bucket, keys: string[]) {
+  for (let i = 0; i < keys.length; i += 1000) await bucket.delete(keys.slice(i, i + 1000))
+}
+
+export const respond = (e: Effect) => new Response(e.body, { status: Number(e.what.status), headers: e.what.headers as Record<string, string> })

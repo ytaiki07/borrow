@@ -1,0 +1,143 @@
+namespace bserver
+
+// The contents of files, kept in the bucket under `<repository>/<sha256>`, gzip-compressed when
+// that makes them smaller. The rest of the server only holds hashes.
+
+pub const MAX_LINE_BYTES: u64 = 1048576
+priv const BINARY_PROBE: u64 = 8000
+priv const GZIP: str = "gzip"
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn is_hash(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+// /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/
+pub fn is_repo_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || (c == '.' && i > 0)
+        if !ok { return false }
+    }
+    true
+}
+
+// The text of a file that can be borrowed by lines: not binary (no NUL in the first 8000 bytes),
+// at most 1 MiB, and UTF-8. A leading byte order mark stays part of the text.
+pub fn as_text(data: [u8]) -> bool {
+    if data.len() > MAX_LINE_BYTES { return false }
+    let probe = std.num.min<u64>(data.len(), BINARY_PROBE)
+    for i in 0..probe {
+        if data[i] == 0 { return false }
+    }
+    std.bytes.is_valid_utf8(data)
+}
+
+// The hash of a tree: SHA-256 of the JSON array of [path, hash] pairs sorted by path, as
+// JavaScript wrote it (JSON.stringify, strings compared by UTF-16 code units).
+pub fn tree_hash(files: Files) -> str {
+    let order: Vec<u64> = []
+    for i in 0..files.len() {
+        let j = order.len()
+        order.push(i)
+        while j > 0 && js_less(files.path(order[j]), files.path(order[j - 1])) {
+            let t = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = t
+            j -= 1
+        }
+    }
+    let items: Vec<str> = []
+    for i in order {
+        let pair: Vec<str> = [jq(files.path(i)), jq(files.hash(i))]
+        items.push(ja(pair.view_of()))
+    }
+    sha256_hex(std.bytes.of_str(ja(items.view_of())).view_of())
+}
+
+pub struct Stored {
+    hash: str,
+    size: i64,
+    uploaded: i64,
+}
+
+pub struct Store {
+    repo: str,
+}
+
+pub fn Store.prefix(s: Store) -> str {
+    "${s.repo}/"
+}
+
+pub fn Store.key(s: Store, hash: str) -> str {
+    "${s.repo}/$hash"
+}
+
+pub fn Store.has(s: Store, hash: str) -> bool needs { bhost.Host } fails { Need } {
+    io(jo([("op", jq("head")), ("key", jq(s.key(hash)))]))?.is_some()
+}
+
+pub fn Store.put(s: Store, data: [u8], hash: Option<str>) -> str needs { bhost.Host } fails { Need } {
+    let h = if hash is .Some(x) { x.clone() } else { sha256_hex(data) }
+    if s.has(h)? { return h }
+    let packed = std.compress.gzip.compress(data)
+    if packed.len() < data.len() {
+        put_object(s.key(h), GZIP, packed.view_of())
+    } else {
+        put_object(s.key(h), "", data)
+    }
+    h
+}
+
+// The bytes of an object, checked against its hash; .None when there is no such object.
+pub fn Store.get(s: Store, hash: str) -> Option<Vec<u8>> needs { bhost.Host } fails { Need, Broken } {
+    // The host answers one byte for the encoding (1 for gzip) and then the stored bytes.
+    let .Some(raw) = io(jo([("op", jq("get")), ("key", jq(s.key(hash)))]))? else { return .None }
+    if raw.len() == 0 { fail Broken { message: "the host answered an object without its encoding" } }
+    let stored: [u8] = raw.view_of()
+    let body: [u8] = stored[1..stored.len()]
+    let data: Vec<u8> = if stored[0] == 1 {
+        try { std.compress.gzip.decompress(body, 4294967296)? } catch { _ => fail Broken { message: "object $hash is not valid gzip" } }
+    } else {
+        body.to_vec()
+    }
+    if sha256_hex(data.view_of()) != hash { fail Broken { message: "object $hash does not match its hash" } }
+    .Some(data)
+}
+
+pub fn Store.list(s: Store) -> Vec<Stored> needs { bhost.Host } fails { Need, Broken } {
+    let .Some(raw) = io(jo([("op", jq("list")), ("prefix", jq(s.prefix()))]))? else { return [] }
+    let .Some(v) = parse_json(raw.view_of()) else { fail Broken { message: "the host answered a listing that is not JSON" } }
+    let out: Vec<Stored> = []
+    let prefix = s.prefix()
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let o = items.get(i).clone()
+            let key = as_str(field(o, "key")) ?? ""
+            if !key.starts_with(prefix) { continue }
+            out.push(Stored {
+                hash: key[prefix.len()..key.len()].clone(),
+                size: as_int(field(o, "size")) ?? 0,
+                uploaded: as_int(field(o, "uploaded")) ?? 0,
+            })
+        }
+    }
+    out
+}
+
+// Deletes objects once the attempt has committed.
+pub fn Store.delete(s: Store, hashes: [str]) needs { bhost.Host } {
+    if hashes.len() == 0 { return }
+    let keys: Vec<str> = []
+    for h in hashes { keys.push(jq(s.key(h))) }
+    effect(jo([("t", jq("delete")), ("keys", ja(keys.view_of()))]))
+}

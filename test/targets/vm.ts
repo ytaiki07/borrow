@@ -2,8 +2,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { inject } from 'vitest'
 
-import type { StoredObject } from '../../src/core/objects.ts'
-import type { ClientSocket, Target } from './types.ts'
+import type { ClientSocket, StoredObject, Target } from './types.ts'
 
 // workerd keeps the R2 bucket on disk as a JSON file per object (and its bytes elsewhere).
 async function storedOnDisk(data: string, key: string): Promise<StoredObject | null> {

@@ -13,8 +13,9 @@ browser-runtime の `packages/borrow` を一般化したもの。作業領域（
 
 | 場所            | 中身                                                                                                                                          |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/core/`     | サーバーのすべて。入口（`main.ts`）、リポジトリごとの DO（`durable.ts`）、R2（`r2.ts`）、借用・統合・凍結の規則（`repo.ts`）、HTTP の口と認証（`http.ts`）、中身のストア（`objects.ts`）、設定（`settings.ts`）。規則は `host.ts` の `Host`（SQL・トランザクション・alarm・接続・バケット）だけを求め、`durable.ts` がそれを DO で満たす |
-| `blood/`        | [Blood](https://github.com/anomalyco/blood) で書いた部分。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`wasm/` がそれを WebAssembly として外に出す口で、`src/core/regions.ts` が読み込んで本体から呼ぶ（Workers でも VM でも同じ `.wasm`）。`cli/` が手元用のコマンドで、同じ `core` をネイティブで使う |
+| `blood/server/` | サーバーの本体（[Blood](https://github.com/anomalyco/blood)）。HTTP の口・認証・トークンと設定の読み取り（`http.blood`）、中身のストア（`objects.blood`、SHA-256 と gzip も Blood）、版・木・ポインター・タグ・凍結・条件・タスク・掃除（`state.blood`）、借用と待ち（`borrow.blood`）、統合と統合の待ち・ポインターの移動（`integrate.blood`）、凍結の終わりの時刻の読み取り（`instant.blood`）、メッセージの振り分け（`repo.blood`）。外から求めるのは `blood/host/` の `Host`（時計・SQL・バケット・終わったあとにすること）だけ |
+| `blood/`        | ほかの Blood の部分。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`host/` がサーバーが実行環境に求めるもの（WebAssembly の import）、`wasm/` がサーバーを WebAssembly として外に出す口（`bw_*`。ほかにテスト用に core を直接呼ぶ `bc_*`）。Workers でも VM でも同じ `src/generated/core.wasm`。`cli/` が手元用のコマンドで、同じ `core` をネイティブで使う |
+| `src/core/`     | JavaScript に残る薄い橋だけ（下の「JavaScript に残るもの」）。入口（`main.ts`）、リポジトリごとの DO のクラス（`durable.ts`）、WebAssembly に SQL・R2・時計を渡し、頼まれたことを行う橋（`host.ts`）。規則は持たない |
 | `proofs/`       | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                             |
 | `spec/`         | TLA+ の仕様。借用・統合・凍結・ポインターの移動・リース切れを状態遷移として書き、TLC で検査する                                                 |
 | `test/`         | 境界値と、受け付けてはいけない入力・状態だけを確かめる。`test/vm/` は VM に置いたときだけのもの（設定の誤り、同じデータディレクトリの 2 つ目のサーバー、中身の大きさの上限）とコマンドのテスト |
@@ -25,6 +26,14 @@ browser-runtime の `packages/borrow` を一般化したもの。作業領域（
 - 中身（ファイルの内容）は、リポジトリごとの名前空間（`<リポジトリ>/<SHA-256>`）で置き、本体はハッシュしか持たない。同じリポジトリの中で同じ中身は 1 つだけ置く。版はファイルのパスからハッシュへの表（木）で、木もハッシュで指す
 - 中身は gzip で縮むときだけ縮めて置き、読むときに戻してからハッシュを確かめる
 - 1 つのリポジトリの操作は 1 つずつ順に行い、書き込みはトランザクションでまとめる。Workers では DO が ID ごとに世界で 1 つしか動かないこと、VM では `deploy/borrow-serve` がデータディレクトリのロック（`flock`）を 1 つのプロセスにしか持たせないことで、マネージャーが 2 つになることはない
+
+### JavaScript に残るもの
+
+サーバーの判断はすべて Blood（WebAssembly）で行う。JavaScript に残るのは、実行環境が JavaScript を求めるところと、WebAssembly から同期的には呼べないところだけ（`src/core/` の約 400 行）。
+
+- **入口と DO のクラス**（`main.ts`・`durable.ts`）：Workers も workerd も、Worker の `fetch` と Durable Object のクラスを JavaScript のモジュールとして求める。ここでは受け取ったもの（メソッド・パス・ヘッダー・メッセージ）をそのまま WebAssembly に渡し、返ってきたこと（応答・転送・送信・切断・alarm・中身の削除）をそのとおりに行う。WebSocket を受け入れる（`WebSocketPair`・`acceptWebSocket`）のもここ
+- **橋**（`host.ts`）：SQLite（`ctx.storage.sql`）と時計は WebAssembly の import として同期的に渡す。R2 とリクエストの本体は非同期で、WebAssembly からは待てないので、1 回の呼び出しを「試み」として扱う。試みがまだ取っていない中身・一覧・本体を求めたら、橋はその試みが書いたものを巻き戻し、求められたものをまとめて取ってきて、同じ試みを最初からやり直す。リポジトリでは 1 回の試みを丸ごと 1 つの SQLite のトランザクション（`transactionSync`）の中で同期的に走らせるので、1 つのメッセージは全部起きるか何も起きないかのどちらか。新しい中身（統合で差し込んだ結果）は、それを指す版がコミットされる前に R2 に置く
+- 1 つのリポジトリへのメッセージを 1 つずつ順に流す鎖も橋に置く（取ってくるのを待つ間に、次のメッセージが割り込まないように）
 
 ## セットアップ
 

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 
-import { covers, mapPosition, normalizeRegion, overlaps } from '../src/core/regions.ts'
+import { covers, mapPosition, normalizeRegion, overlaps } from './core.ts'
 import vectors from './lean-vectors.json'
 
 describe('the Blood core agrees with the model proved in proofs/Proofs/Region.lean', () => {

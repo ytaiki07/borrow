@@ -92,6 +92,23 @@ describe('checks on a moving pointer', () => {
 })
 
 describe('code freeze', () => {
+  test('a freeze ends at any instant Temporal.Instant.from reads, in milliseconds', async () => {
+    // Each expected value is Temporal.Instant.from(until).epochMilliseconds (Node has no Temporal yet).
+    const cases: [string, number][] = [
+      ['2030-01-02T03:04:05Z', Date.UTC(2030, 0, 2, 3, 4, 5)],
+      ['2030-01-02t03:04z', Date.UTC(2030, 0, 2, 3, 4)],
+      ['2030-01-02T12:04:05.123456789+09:00', Date.UTC(2030, 0, 2, 3, 4, 5, 123)],
+      ['2030-01-02 03:04:05,5-01:30', Date.UTC(2030, 0, 2, 4, 34, 5, 500)],
+      ['+002030-01-02T03:04:05Z[UTC]', Date.UTC(2030, 0, 2, 3, 4, 5)],
+      ['2030-01-02T03:04:05.9999Z', Date.UTC(2030, 0, 2, 3, 4, 5, 999)],
+    ]
+    for (const [until, ms] of cases) {
+      const repo = await Repo.create({ 'a.txt': 'a\n' })
+      const r = await repo.send('admin', 'freeze', { pointer: 'main', until })
+      expect([until, r.body.freeze?.until]).toEqual([until, ms])
+    }
+  })
+
   test('integrations into a frozen pointer wait in order and land when the freeze is lifted', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     await repo.task('a1', 't1')

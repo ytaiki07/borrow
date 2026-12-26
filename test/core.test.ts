@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 
-import { lineRegion, normalizeRegion, overlaps, splice } from '../src/core/regions.ts'
+import { lineRegion, normalizeRegion, overlaps, splice } from './core.ts'
 
 describe('regions', () => {
   test.each(['/a', 'a/../b', 'a//b', './a', 'a/.', '#L1', 'a#L0', 'a#L5-3', 'a#X1', 'a#L1-', 'a#L-1', 'a#L1234567890', 'a#L1-2-3'])(
