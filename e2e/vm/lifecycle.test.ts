@@ -71,7 +71,7 @@ describe('a server on a machine of its own', () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' }, 'main', vmTarget(first.url, data))
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    const until = Temporal.Now.instant().add({ milliseconds: 1500 }).toString()
+    const until = new Date(Date.now() + 1500).toISOString()
     await repo.send('admin', 'freeze', { pointer: 'main', until })
     expect((await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' }, 'main', 'op-1')).body.reason).toBe('frozen')
     await first.stop()

@@ -149,6 +149,22 @@ describe('borrowing', () => {
 })
 
 describe('integrating', () => {
+  test('a task whose integration is waiting cannot queue a second one under another op', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    const base = await repo.version()
+    await repo.send('admin', 'freeze', { pointer: 'main' })
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [
+      { pointer: 'main', region: 'a.txt' },
+      { pointer: 'main', region: 'b.txt' },
+    ])
+    expect((await repo.integrate('a1', 't1', base, { 'a.txt': 'A\n' }, 'main', 'op-1')).status).toBe(202)
+    const second = await repo.integrate('a1', 't1', base, { 'b.txt': 'B\n' }, 'main', 'op-2')
+    expect([second.status, second.body.reason]).toEqual([409, 'already-pending'])
+    expect((await repo.integrate('a1', 't1', base, { 'a.txt': 'A\n' }, 'main', 'op-1')).status).toBe(202)
+    expect((await repo.send('a1', 'task', { task: 't1' })).body.pending).toHaveLength(1)
+  })
+
   test("an op another task already used is refused rather than answered with that task's outcome", async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     const base = await repo.version()

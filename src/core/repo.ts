@@ -875,6 +875,9 @@ export class Repo {
     // Outcomes stored before ops were kept per task are still answered as they were.
     const legacy = this.row<{ outcome: string }>(`SELECT outcome FROM ops WHERE op = ?`, op)
     if (legacy) return JSON.parse(legacy.outcome) as Outcome
+    // A task has at most one integration waiting (OnePendingPerTask in spec/Borrow.tla).
+    const waiting = this.row<Pending>(`SELECT * FROM pending WHERE task = ?`, task)
+    if (waiting) throw new Refusal(409, 'already-pending', { pending: waiting.id })
     this.touch(caller, task)
     const parts = this.parts(body)
     const outcome = await this.attempt(op, task, caller.name, parts, false)
