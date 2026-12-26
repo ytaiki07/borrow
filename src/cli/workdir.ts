@@ -2,7 +2,7 @@ import { lstat, mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from 'n
 import { dirname, join, relative, resolve, sep } from 'node:path'
 
 import { sha256, type Files } from '../core/objects.ts'
-import { regionPath } from '../generated/core.js'
+import { regionPath } from '../core/regions.ts'
 import { CliError, type Remote } from './remote.ts'
 
 export const META = '.borrow'

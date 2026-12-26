@@ -1,0 +1,139 @@
+namespace bcore_wasm
+
+// The C ABI that src/core/regions.ts calls when the core runs as WebAssembly. Text goes in as
+// UTF-8 bytes and comes back in `out`; numbers go in and out as u32. Each function returns the
+// number of bytes or numbers written, NONE when the answer is none, or SHORT when `out` is too
+// small (the caller then retries with a bigger one).
+
+priv const NONE: i32 = -1
+priv const SHORT: i32 = -2
+
+priv fn text_of(b: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(b)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn put_text(s: str, mut out: [u8]) -> i32 {
+    if s.len() > out.len() { return SHORT }
+    for i in 0..s.len() { out[i] = s.byte(i) }
+    s.len().to_i32()
+}
+
+priv fn put_bytes(b: [u8], mut out: [u8]) -> i32 {
+    if b.len() > out.len() { return SHORT }
+    for i in 0..b.len() { out[i] = b[i] }
+    b.len().to_i32()
+}
+
+priv fn put_text_option(s: Option<str>, mut out: [u8]) -> i32 {
+    if s is .Some(t) { put_text(t, mut out) } else { NONE }
+}
+
+priv fn hunks_from(flat: [u32]) -> Vec<bcore.Hunk> {
+    let out: Vec<bcore.Hunk> = []
+    let i: u64 = 0
+    while i + 3 < flat.len() {
+        out.push(bcore.Hunk { a0: flat[i].to_u64(), a1: flat[i + 1].to_u64(), b0: flat[i + 2].to_u64(), b1: flat[i + 3].to_u64() })
+        i = i + 4
+    }
+    out
+}
+
+priv fn bool_of(b: bool) -> i32 {
+    if b { 1 } else { 0 }
+}
+
+@export("bc_normalize_region")
+pub fn bc_normalize_region(r: [u8], mut out: [u8]) -> i32 {
+    let .Some(t) = text_of(r) else { return NONE }
+    put_text_option(bcore.normalize_region(t), mut out)
+}
+
+@export("bc_region_path")
+pub fn bc_region_path(r: [u8], mut out: [u8]) -> i32 {
+    let .Some(t) = text_of(r) else { return NONE }
+    put_text_option(bcore.region_path(t), mut out)
+}
+
+@export("bc_region_lines")
+pub fn bc_region_lines(r: [u8], mut out: [u32]) -> i32 {
+    let .Some(t) = text_of(r) else { return NONE }
+    let .Some(l) = bcore.region_lines(t) else { return NONE }
+    if out.len() < 2 { return SHORT }
+    out[0] = l.start.to_u32()
+    out[1] = l.end.to_u32()
+    2
+}
+
+@export("bc_line_region")
+pub fn bc_line_region(path: [u8], start: u32, end: u32, mut out: [u8]) -> i32 {
+    let .Some(t) = text_of(path) else { return NONE }
+    put_text_option(bcore.line_region(t, start.to_u64(), end.to_u64()), mut out)
+}
+
+@export("bc_covers")
+pub fn bc_covers(a: [u8], b: [u8]) -> i32 {
+    let .Some(x) = text_of(a) else { return 0 }
+    let .Some(y) = text_of(b) else { return 0 }
+    bool_of(bcore.covers(x, y))
+}
+
+@export("bc_overlaps")
+pub fn bc_overlaps(a: [u8], b: [u8]) -> i32 {
+    let .Some(x) = text_of(a) else { return 1 }
+    let .Some(y) = text_of(b) else { return 1 }
+    bool_of(bcore.overlaps(x, y))
+}
+
+@export("bc_line_count")
+pub fn bc_line_count(t: [u8]) -> i32 {
+    bcore.line_count(t).to_i32()
+}
+
+@export("bc_line_hunks")
+pub fn bc_line_hunks(a: [u8], b: [u8], mut out: [u32]) -> i32 {
+    let hs = bcore.hunks_of(a, b)
+    if hs.len() * 4 > out.len() { return SHORT }
+    for i in 0..hs.len() {
+        let h = hs[i]
+        out[i * 4] = h.a0.to_u32()
+        out[i * 4 + 1] = h.a1.to_u32()
+        out[i * 4 + 2] = h.b0.to_u32()
+        out[i * 4 + 3] = h.b1.to_u32()
+    }
+    (hs.len() * 4).to_i32()
+}
+
+@export("bc_map_position")
+pub fn bc_map_position(pos: u32, hunks: [u32], after: i32) -> i32 {
+    let hs = hunks_from(hunks)
+    let .Some(p) = bcore.map_pos(pos.to_u64(), hs.view_of(), after != 0) else { return NONE }
+    p.to_i32()
+}
+
+@export("bc_map_range")
+pub fn bc_map_range(start: u32, end: u32, hunks: [u32], own: i32, mut out: [u32]) -> i32 {
+    let hs = hunks_from(hunks)
+    let .Some(r) = bcore.map_range(bcore.Lines { start: start.to_u64(), end: end.to_u64() }, hs.view_of(), own != 0) else { return NONE }
+    if out.len() < 2 { return SHORT }
+    out[0] = r.start.to_u32()
+    out[1] = r.end.to_u32()
+    2
+}
+
+@export("bc_touches_inside")
+pub fn bc_touches_inside(hunks: [u32], start: u32, end: u32) -> i32 {
+    let hs = hunks_from(hunks)
+    bool_of(bcore.any_touches_inside(hs.view_of(), bcore.Lines { start: start.to_u64(), end: end.to_u64() }))
+}
+
+@export("bc_splice")
+pub fn bc_splice(base: [u8], ours: [u8], theirs: [u8], ranges: [u32], mut out: [u8]) -> i32 {
+    let rs: Vec<bcore.Lines> = []
+    let i: u64 = 0
+    while i + 1 < ranges.len() {
+        rs.push(bcore.Lines { start: ranges[i].to_u64(), end: ranges[i + 1].to_u64() })
+        i = i + 2
+    }
+    let .Some(merged) = bcore.splice(base, ours, theirs, rs.view_of()) else { return NONE }
+    put_bytes(merged.view_of(), mut out)
+}

@@ -12,7 +12,7 @@ import {
   regionPath,
   splice,
   touchesInside,
-} from '../generated/core.js'
+} from './regions.ts'
 
 export type { Caller, Role } from './host.ts'
 

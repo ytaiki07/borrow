@@ -15,7 +15,7 @@ browser-runtime の `packages/borrow` を一般化したもの。作業領域（
 | `src/workers/`  | Workers の土台。Worker の入口（`index.ts`）、`Host` を DO の SQLite と alarm と Hibernation の WebSocket で満たす DO（`repo.ts`）、R2（`r2.ts`）  |
 | `src/cli/`      | git のように手元の作業コピーで使うコマンド（`clone`・`push`・`pull` など）。作業コピーの状態は `.borrow/` に置き、借用と統合はサーバーの WebSocket の口をそのまま使う |
 | `src/vm/`       | VM の土台。Bun のサーバー（`server.ts`）、リポジトリごとの SQLite とタイマーの alarm（`registry.ts`）、ディスクの中身（`fs-bucket.ts`）、トークン（`tokens.ts`）、バックアップ（`backup.ts`）、コマンド（`main.ts`） |
-| `core/`         | MoonBit で書いた純粋な計算：領域の判定（`region.mbt`）と行の差分・行番号の写し・`splice`（`lines.mbt`）。JS に出して本体から呼ぶ               |
+| `blood/`        | [Blood](https://github.com/anomalyco/blood) で書いた純粋な計算。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`wasm/` がそれを WebAssembly として外に出す口。`src/core/regions.ts` が読み込んで本体から呼ぶ（Workers も Bun も同じ `.wasm`） |
 | `proofs/`       | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                             |
 | `spec/`         | TLA+ の仕様。借用・統合・凍結・ポインターの移動・リース切れを状態遷移として書き、TLC で検査する                                                 |
 | `test/`         | 境界値と、受け付けてはいけない入力・状態だけを確かめる。`test/vm/` は VM だけのもの（起動を断る設定、トークンの管理、バックアップを断る場合）    |
@@ -28,10 +28,10 @@ browser-runtime の `packages/borrow` を一般化したもの。作業領域（
 
 ## セットアップ
 
-MoonBit は `~/.moon`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く。どれも PATH になくてよい（スクリプトが見つける）。
+Blood は `~/.blood`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く。どれも PATH になくてよい（スクリプトが見つける）。Blood で WebAssembly を作るには Clang 16 以上と `wasm-ld`（LLVM の lld）も要る。
 
 ```sh
-curl -fsSL https://cli.moonbitlang.com/install/unix.sh | MOON_HOME=$HOME/.moon bash
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh   # blood/workspace.blood が 0.0.23 を指定している
 curl -fsSL -o jdk.tar.gz https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse
 tar xzf jdk.tar.gz -C ~/.local/opt && ln -sfn "$(ls -d ~/.local/opt/jdk-21* | head -1 | xargs basename)" ~/.local/opt/jdk
 mkdir -p ~/.local/opt/tlaplus && curl -fsSL -o ~/.local/opt/tlaplus/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
@@ -40,8 +40,9 @@ bun install
 bun run test
 ```
 
-- `bun run test`：MoonBit をビルドし、Workers（unit・e2e・e2e-timing）と VM（unit-vm・e2e-vm）のテストを流す。片方だけなら `test:workers` か `test:vm`
-- `bun run check:proofs`：Lean の証明をビルドし、表を作り直し（コミット済みの表と食い違えば失敗）、MoonBit の実装と突き合わせる
+- `bun run test`：Blood の core を WebAssembly にビルドし、Workers（unit・e2e・e2e-timing）と VM（unit-vm・e2e-vm）のテストを流す。片方だけなら `test:workers` か `test:vm`
+- `bun run check:proofs`：Lean の証明をビルドし、表を作り直し（コミット済みの表と食い違えば失敗）、Blood の実装と突き合わせる
+- `cd blood && blood test`：Blood の core のテスト（Lean の表とは別の、境界の例）
 - `bun run check:spec`：TLC で仕様の安全性（`Borrow.cfg`）と活性（`Liveness.cfg`）を検査する
 - `bun run check`：型検査・テスト・証明・仕様をまとめて行う
 - `bun run deploy`：Cloudflare にデプロイする（`wrangler login` と R2 のバケット `borrow-objects` が要る）
@@ -263,7 +264,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 
 ## 検証
 
-- **Lean**（`proofs/Proofs/Region.lean`）：`covers` が反射的で推移的、`overlaps` が対称、同じパス・同じ 1 行を含む 2 つの領域は必ず重なる（重ならない `&mut` どうしは同じ行を決して持たない）、重なる領域の祖先も重なる、行番号の写しが書き換えられた行の内側を写さない。`test/lean-conformance.test.ts` が、40 通りのパスと 33 通りの行の範囲付きの領域のすべての組み合わせ、2952 通りの行番号の写しで、MoonBit の実装が同じ答えを返すことを確かめる
+- **Lean**（`proofs/Proofs/Region.lean`）：`covers` が反射的で推移的、`overlaps` が対称、同じパス・同じ 1 行を含む 2 つの領域は必ず重なる（重ならない `&mut` どうしは同じ行を決して持たない）、重なる領域の祖先も重なる、行番号の写しが書き換えられた行の内側を写さない。`test/lean-conformance.test.ts` が、40 通りのパスと 33 通りの行の範囲付きの領域のすべての組み合わせ、2952 通りの行番号の写しで、Blood の実装（WebAssembly）が同じ答えを返すことを確かめる
 - **TLA+**（`spec/Borrow.tla`）：開く・借りる・待つ・取れる・取り下げる・返す・持ちすぎによる取り消し・リース切れ・統合・統合の待ち・承認・凍結・凍結の解除・ポインターの移動を状態遷移として書く
   - `Borrow.cfg`（タスク 2 つ・ポインター 2 つ・セル 2 つ）の不変条件：違うタスクが同じポインターの同じセルを同時に `&mut` で持たない／リースの切れたタスクは何も持たず何も待たない／待っている統合のタスクは生きている／借用の待ちに輪がない。性質：ポインターの中身を変えるのはそのセルを持っていたタスクの統合かポインターの移動だけ／凍結中のポインターが変わるのは承認された統合だけ／凍結と解除は借用を変えない
   - `Liveness.cfg`（タスク 3 つ・ポインター 1 つ・セル 2 つ）：凍結がいつかは外れ、持ちすぎた借用がいつかは取り消されるなら、待っている借用はいつか終わる（取れるか、取り下げるか、リースが切れる）
@@ -273,7 +274,8 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 - 統合の前にテストを流すのは外の `checker` の役目で、サーバーは結果を記録するだけ。browser-runtime の統合器のような、まとめてテストして落ちたら半分に分ける処理や、先行してテストを始める処理はまだない
 - 追記するファイル（CHANGELOG）や再生成するファイルの特別な扱い、`lend`（借用の一部を貸す）、断片で取る `&` はまだない
 - TLA+ の仕様は行番号の写しを持たず、行を「セル」として扱う。実装の記録（`/log`）を仕様と突き合わせるトレースの検証はまだない
-- 行の差分は MoonBit の標準の Myers 差分で、git の差分とは hunk の切り方が違うことがある
+- 行の差分は `blood/core/lines.blood` の Myers 差分（共通の先頭と末尾を除いてから取る）で、git の差分とは hunk の切り方が違うことがある。サーバーとコマンドが同じ実装を使うので、両者の間ではずれない
+- Blood はまだ pre-alpha で、1.0 までは書き方が変わる。`blood/workspace.blood` で版を 0.0.23 に固定している
 - 中身は版ごとにファイル全体を置く（gzip で縮めるだけ）。Git の packfile のように、似た中身を差分で詰めることはまだしない
 - `gc` は手で呼ぶ。決まった間隔で自動で動かすことはまだしない
 - VM の土台は 1 台で動く。複数台に分けたり、別の台に写し続けたりすることはまだしない（バックアップを取って戻すだけ）

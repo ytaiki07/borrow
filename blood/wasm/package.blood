@@ -1,0 +1,7 @@
+Package {
+    name: "bcore_wasm"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "bcore", caps: [] }]
+    ffi: Ffi { symbols: ["bc_*"] }
+}

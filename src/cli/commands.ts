@@ -2,7 +2,7 @@ import { mkdir, readdir, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 import { asText, type Files } from '../core/objects.ts'
-import { covers, lineHunks, lineRegion, normalizeRegion, regionPath } from '../generated/core.js'
+import { covers, lineHunks, lineRegion, normalizeRegion, regionPath } from '../core/regions.ts'
 import { CliError, keepAlive, parseAddress, refusal, Remote, saveToken, tokenFor, type Connection } from './remote.ts'
 import { changes, META, Workdir, type Change } from './workdir.ts'
 

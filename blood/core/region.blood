@@ -1,0 +1,190 @@
+namespace bcore
+
+// A region is a path, or a path with a line range `path#L<first>-<last>` (1-based, both ends
+// included). Internally the range is the half-open (start, end) of 0-based line indexes, so
+// `#L5-4` is the empty range (4, 4): the insertion point before line 5.
+@derive(Copy, Eq, Show)
+pub struct Lines {
+    start: u64,
+    end: u64,
+}
+
+pub struct Region {
+    path: str,
+    lines: Option<Lines>,
+}
+
+pub fn normalize_path(path: str) -> Option<str> {
+    if path.starts_with("/") { return .None }
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end = end - 1 }
+    let trimmed: view str = path[0..end]
+    if trimmed == "" || trimmed == "." { return .Some("") }
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= trimmed.len() {
+        if i == trimmed.len() || trimmed.byte(i) == '/' {
+            let part: view str = trimmed[start..i]
+            if part == "" || part == "." || part == ".." { return .None }
+            if out.len() > 0 { out.push("/") }
+            out.push(part)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    .Some(out)
+}
+
+priv fn parse_number(s: view str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 9 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn find_byte(s: view str, b: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+pub fn parse_region(reg: str) -> Option<Region> {
+    let .Some(hash) = find_byte(reg, '#') else {
+        let .Some(path) = normalize_path(reg) else { return .None }
+        return .Some(Region { path, lines: .None })
+    }
+    let .Some(path) = normalize_path(reg[0..hash]) else { return .None }
+    if path == "" { return .None }
+    let spec: view str = reg[hash + 1..reg.len()]
+    if !spec.starts_with("L") { return .None }
+    let body: view str = spec[1..spec.len()]
+    let first: u64 = 0
+    let last: u64 = 0
+    if find_byte(body, '-') is .Some(dash) {
+        let .Some(a) = parse_number(body[0..dash]) else { return .None }
+        let .Some(b) = parse_number(body[dash + 1..body.len()]) else { return .None }
+        first = a
+        last = b
+    } else {
+        let .Some(n) = parse_number(body) else { return .None }
+        first = n
+        last = n
+    }
+    if first < 1 || last + 1 < first { return .None }
+    .Some(Region { path, lines: .Some(Lines { start: first - 1, end: last }) })
+}
+
+pub fn format_region(r: Region) -> str {
+    let out = r.path.clone()
+    if r.lines is .Some(l) {
+        out.push("#L")
+        std.text.push_u64(mut out, l.start + 1)
+        out.push("-")
+        std.text.push_u64(mut out, l.end)
+    }
+    out
+}
+
+priv fn path_covers(reg: str, path: str) -> bool {
+    if reg == "" || path == reg { return true }
+    path.len() > reg.len() && path.starts_with(reg) && path.byte(reg.len()) == '/'
+}
+
+priv fn lines_contain(outer: Lines, inner: Lines) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+pub fn lines_overlap(a: Lines, b: Lines) -> bool {
+    if a.start == a.end && b.start == b.end {
+        false
+    } else if a.start == a.end {
+        b.start < a.start && a.start < b.end
+    } else if b.start == b.end {
+        a.start < b.start && b.start < a.end
+    } else {
+        a.start < b.end && b.start < a.end
+    }
+}
+
+priv fn region_covers(a: Region, b: Region) -> bool {
+    if !path_covers(a.path, b.path) { return false }
+    match (a.lines, b.lines) {
+        (.None, _) => true,
+        (.Some(outer), .Some(inner)) => a.path == b.path && lines_contain(outer, inner),
+        (.Some(_), .None) => false,
+    }
+}
+
+priv fn region_overlaps(a: Region, b: Region) -> bool {
+    if !path_covers(a.path, b.path) && !path_covers(b.path, a.path) { return false }
+    match (a.lines, b.lines) {
+        (.Some(x), .Some(y)) => if a.path == b.path { lines_overlap(x, y) } else { true },
+        _ => true,
+    }
+}
+
+pub fn normalize_region(reg: str) -> Option<str> {
+    let .Some(r) = parse_region(reg) else { return .None }
+    .Some(format_region(r))
+}
+
+pub fn region_path(reg: str) -> Option<str> {
+    let .Some(r) = parse_region(reg) else { return .None }
+    .Some(r.path.clone())
+}
+
+pub fn region_lines(reg: str) -> Option<Lines> {
+    let .Some(r) = parse_region(reg) else { return .None }
+    r.lines
+}
+
+pub fn line_region(path: str, start: u64, end: u64) -> Option<str> {
+    let .Some(p) = normalize_path(path) else { return .None }
+    if p == "" || end < start { return .None }
+    .Some(format_region(Region { path: p, lines: .Some(Lines { start, end }) }))
+}
+
+pub fn covers(a: str, b: str) -> bool {
+    let .Some(x) = parse_region(a) else { return false }
+    let .Some(y) = parse_region(b) else { return false }
+    region_covers(x, y)
+}
+
+// Two regions that cannot be parsed are taken to overlap everything, so a bad region never
+// lets two writers in.
+pub fn overlaps(a: str, b: str) -> bool {
+    let .Some(x) = parse_region(a) else { return true }
+    let .Some(y) = parse_region(b) else { return true }
+    region_overlaps(x, y)
+}
+
+test "regions normalize and reject what is not a region" {
+    assert normalize_region("src/") == .Some("src")
+    assert normalize_region(".") == .Some("")
+    assert normalize_region("a#L5-4") == .Some("a#L5-4")
+    assert normalize_region("a#L3") == .Some("a#L3-3")
+    for bad in ["/a", "a/../b", "a//b", "./a", "a/.", "#L1", "a#L0", "a#L5-3", "a#X1", "a#L1-", "a#L-1", "a#L1234567890", "a#L1-2-3"] {
+        assert normalize_region(bad) == .None
+    }
+}
+
+test "covering and overlapping" {
+    assert covers("", "a/b")
+    assert covers("a", "a/b#L1-2")
+    assert !covers("a#L1-2", "a")
+    assert !overlaps("a#L1-2", "a#L3-4")
+    assert !overlaps("a#L3-2", "a#L3-2")
+    assert !overlaps("a#L3-2", "a#L3-4")
+    assert overlaps("a#L4-3", "a#L3-4")
+    assert !overlaps("src", "src2/a")
+    assert overlaps("/abs", "a")
+    assert line_region("", 0, 1) == .None
+    assert line_region("a", 2, 1) == .None
+    assert line_region("a/", 1, 3) == .Some("a#L2-3")
+}
