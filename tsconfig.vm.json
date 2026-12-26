@@ -1,9 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "types": ["bun"],
-    "paths": { "#target": ["./test/targets/vm.ts"] }
-  },
-  "exclude": [],
-  "include": ["test/targets/vm.ts", "test/vm", "e2e/vm", "test/vm-global-setup.ts"]
-}

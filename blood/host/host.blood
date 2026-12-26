@@ -1,8 +1,9 @@
 namespace bhost
 
 // What the server needs from the runtime it runs in, and nothing more: the clock, the
-// repository's SQLite database, the object bucket and the connections. src/core/host.ts gives
-// these to the WebAssembly module as its imports (module `env`).
+// repository's SQLite database, the object bucket and the connections. Whoever runs the server
+// gives these to the WebAssembly module as its imports (module `env`); test/host/host.ts is the
+// tests' example.
 //
 // Results that are bytes are left with the host: a call answers their length, and `take` copies
 // them out. A negative length means an answer that is not bytes (see the comments).

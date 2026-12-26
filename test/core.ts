@@ -1,7 +1,7 @@
 // The core's region and line calculations (blood/core), called on their own through the `bc_*`
 // exports of the server's WebAssembly module, so the tests can hold them against the Lean model.
 // The server itself calls them inside Blood; nothing here is part of it.
-import wasm from '../src/generated/core.wasm'
+import wasm from '../dist/borrow.wasm'
 
 interface Exports {
   memory: WebAssembly.Memory

@@ -1,0 +1,16 @@
+// The host the tests run the server in: workerd (in vitest, and as a network server for the
+// command's tests), with one Durable Object per repository and an R2 bucket for contents. It is
+// not part of what borrow ships; deploying dist/borrow.wasm is up to whoever runs it (see README).
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "borrow",
+  "main": "main.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [{ "name": "REPO", "class_name": "Repo" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Repo"] }],
+  "r2_buckets": [{ "binding": "OBJECTS", "bucket_name": "borrow-objects" }],
+  // Empty means the default (see blood/server/http.blood). The tests set TOKENS.
+  "vars": { "TOKENS": "", "LEASE_MS": "", "MAX_BORROW_MS": "", "GC_GRACE_MS": "", "MAX_OBJECT_BYTES": "" }
+}

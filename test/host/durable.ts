@@ -1,5 +1,4 @@
-// A repository's Durable Object. Workers needs it to be a JavaScript class; what it does is Blood
-// (see host.ts). It hands the module the repository's SQLite database and its connections, runs
+// A repository's Durable Object in the tests' host. What it does is the server's (see host.ts). It hands the module the repository's SQLite database and its connections, runs
 // one message at a time, and carries out what the module asks for once a message has committed.
 import { DurableObject } from 'cloudflare:workers'
 

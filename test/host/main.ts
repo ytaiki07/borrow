@@ -1,6 +1,5 @@
-// The server's entry point, the same on Cloudflare Workers and on a VM (workerd serving
-// wrangler.jsonc). Workers needs a JavaScript module here; everything it decides is Blood (see
-// host.ts). Every repository is one Durable Object (`Repo`); contents are in the R2 bucket.
+// The tests' entry point on workerd: hands each request to the server (see host.ts). Every
+// repository is one Durable Object (`Repo`); contents are in the R2 bucket.
 import { drive, envBytes, respond, utf8, type Env } from './host.ts'
 
 export { Repo } from './durable.ts'

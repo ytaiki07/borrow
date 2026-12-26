@@ -16,7 +16,7 @@ async function storedOnDisk(data: string, key: string): Promise<StoredObject | n
   return null
 }
 
-export function vmTarget(url: string, data: string): Target {
+export function netTarget(url: string, data: string): Target {
   return {
     request: (path, init) => fetch(`${url}${path}`, init),
     async socket(path, headers) {
@@ -37,7 +37,7 @@ export function vmTarget(url: string, data: string): Target {
   }
 }
 
-export const target: Target = vmTarget(inject('borrowUrl'), inject('borrowData'))
+export const target: Target = netTarget(inject('borrowUrl'), inject('borrowData'))
 
 declare module 'vitest' {
   export interface ProvidedContext {

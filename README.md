@@ -2,10 +2,7 @@
 
 多数のエージェントが同じリポジトリを並列に変更するための、借用ベースの VCS。競合をマージのときに解くのではなく、Rust の借用のように編集の前に防ぐ。
 
-サーバーは 1 つだけで、Cloudflare Workers にも普通の VM にも、同じコード・同じ設定（`wrangler.jsonc`）のまま置く。違うのは入れ方だけ。
-
-- **Cloudflare Workers**：`bun run deploy`。リポジトリごとに 1 つの Durable Object（DO）が借用マネージャーになり、中身は R2 に置く
-- **普通の VM**：`bun run build:server` で、[workerd](https://github.com/cloudflare/workerd)（Cloudflare の Workers のランタイムのオープンソース版）に同じコードを入れた 1 つの実行ファイル `dist/borrow-server` を作って置く。DO も R2 も workerd が手元のディスクで動かす
+サーバーは `dist/borrow.wasm`（WebAssembly のモジュール 1 つ）で、全部 [Blood](https://github.com/anomalyco/blood) で書いてある。このリポジトリはデプロイの設定を持たない。どこでどう動かすかは使う人が決め、自分の環境に置く（下の「サーバーを置く」）。
 
 browser-runtime の `packages/borrow` を一般化したもの。作業領域（サンドボックス）からは切り離してあり、エージェントはどこで作業してもよい。サーバーが持つのは版・ポインター・借用・統合の待ちの列だけ。
 
@@ -13,31 +10,48 @@ browser-runtime の `packages/borrow` を一般化したもの。作業領域（
 
 | 場所            | 中身                                                                                                                                          |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `blood/server/` | サーバーの本体（[Blood](https://github.com/anomalyco/blood)）。HTTP の口・認証・トークンと設定の読み取り（`http.blood`）、中身のストア（`objects.blood`、SHA-256 と gzip も Blood）、版・木・ポインター・タグ・凍結・条件・タスク・掃除（`state.blood`）、借用と待ち（`borrow.blood`）、統合と統合の待ち・ポインターの移動（`integrate.blood`）、凍結の終わりの時刻の読み取り（`instant.blood`）、メッセージの振り分け（`repo.blood`）。外から求めるのは `blood/host/` の `Host`（時計・SQL・バケット・終わったあとにすること）だけ |
-| `blood/`        | ほかの Blood の部分。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`host/` がサーバーが実行環境に求めるもの（WebAssembly の import）、`wasm/` がサーバーを WebAssembly として外に出す口（`bw_*`。ほかにテスト用に core を直接呼ぶ `bc_*`）。Workers でも VM でも同じ `src/generated/core.wasm`。`cli/` が手元用のコマンドで、同じ `core` をネイティブで使う |
-| `src/core/`     | JavaScript に残る薄い橋だけ（下の「JavaScript に残るもの」）。入口（`main.ts`）、リポジトリごとの DO のクラス（`durable.ts`）、WebAssembly に SQL・R2・時計を渡し、頼まれたことを行う橋（`host.ts`）。規則は持たない |
+| `blood/server/` | サーバー。HTTP の口・認証・トークンと設定の読み取り（`http.blood`）、中身のストア（`objects.blood`、SHA-256 と gzip も Blood）、版・木・ポインター・タグ・凍結・条件・タスク・掃除（`state.blood`）、借用と待ち（`borrow.blood`）、統合と統合の待ち・ポインターの移動（`integrate.blood`）、凍結の終わりの時刻の読み取り（`instant.blood`）、メッセージの振り分け（`repo.blood`） |
+| `blood/`        | ほかの Blood の部分。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`host/` がサーバーが実行環境に求めるもの（WebAssembly の import）、`wasm/` がサーバーを外に出す口（`bw_*`。ほかにテスト用に core を直接呼ぶ `bc_*`）。`cli/` が手元用のコマンドで、同じ `core` をネイティブで使う |
 | `proofs/`       | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                             |
 | `spec/`         | TLA+ の仕様。借用・統合・凍結・ポインターの移動・リース切れを状態遷移として書き、TLC で検査する                                                 |
-| `test/`         | 境界値と、受け付けてはいけない入力・状態だけを確かめる。`test/vm/` は VM に置いたときだけのもの（設定の誤り、同じデータディレクトリの 2 つ目のサーバー、中身の大きさの上限）とコマンドのテスト |
-| `e2e/`          | 正常系をすべて確かめる。同じテストを Workers（vitest の中の workerd）と VM（`dist/borrow-server` を `deploy/borrow-serve` で実際に起動して）の両方で流す。`e2e/timing/` は Workers の alarm を直接動かすもの、`e2e/vm/` は再起動・停止・トークンの入れ替え・データディレクトリの写し |
-| `deploy/`       | VM に置くための起動スクリプト（`borrow-serve`）、systemd のユニット、環境変数の例                                                              |
-| `wrangler.jsonc` | サーバーの設定。Workers へのデプロイにも、VM の実行ファイルにもこれを使う                                                                     |
+| `test/`         | 境界値と、受け付けてはいけない入力・状態だけを確かめる。`test/host/` はテストがサーバーを動かすための実行環境（workerd の上、配るものではない）、`test/net/` はそれをネットワークのサーバーとして起動して流すもの（設定の誤り、中身の大きさの上限、コマンドのテスト） |
+| `e2e/`          | 正常系をすべて確かめる。同じテストを vitest の中の workerd と、ネットワークのサーバーの両方で流す。`e2e/timing/` は alarm を直接動かすもの、`e2e/net/` は実行環境を止めて起動し直しても続くこと |
 
 - 中身（ファイルの内容）は、リポジトリごとの名前空間（`<リポジトリ>/<SHA-256>`）で置き、本体はハッシュしか持たない。同じリポジトリの中で同じ中身は 1 つだけ置く。版はファイルのパスからハッシュへの表（木）で、木もハッシュで指す
 - 中身は gzip で縮むときだけ縮めて置き、読むときに戻してからハッシュを確かめる
-- 1 つのリポジトリの操作は 1 つずつ順に行い、書き込みはトランザクションでまとめる。Workers では DO が ID ごとに世界で 1 つしか動かないこと、VM では `deploy/borrow-serve` がデータディレクトリのロック（`flock`）を 1 つのプロセスにしか持たせないことで、マネージャーが 2 つになることはない
 
-### JavaScript に残るもの
+## サーバーを置く
 
-サーバーの判断はすべて Blood（WebAssembly）で行う。JavaScript に残るのは、実行環境が JavaScript を求めるところと、WebAssembly から同期的には呼べないところだけ（`src/core/` の約 400 行）。
+`bun run build:wasm` で `dist/borrow.wasm` ができる。これを自分の環境で動かす。モジュールは実行環境に次のものを求める（import はすべて `env` の `bh_*`、詳しくは `blood/host/host.blood`）。
 
-- **入口と DO のクラス**（`main.ts`・`durable.ts`）：Workers も workerd も、Worker の `fetch` と Durable Object のクラスを JavaScript のモジュールとして求める。ここでは受け取ったもの（メソッド・パス・ヘッダー・メッセージ）をそのまま WebAssembly に渡し、返ってきたこと（応答・転送・送信・切断・alarm・中身の削除）をそのとおりに行う。WebSocket を受け入れる（`WebSocketPair`・`acceptWebSocket`）のもここ
-- **橋**（`host.ts`）：SQLite（`ctx.storage.sql`）と時計は WebAssembly の import として同期的に渡す。R2 とリクエストの本体は非同期で、WebAssembly からは待てないので、1 回の呼び出しを「試み」として扱う。試みがまだ取っていない中身・一覧・本体を求めたら、橋はその試みが書いたものを巻き戻し、求められたものをまとめて取ってきて、同じ試みを最初からやり直す。リポジトリでは 1 回の試みを丸ごと 1 つの SQLite のトランザクション（`transactionSync`）の中で同期的に走らせるので、1 つのメッセージは全部起きるか何も起きないかのどちらか。新しい中身（統合で差し込んだ結果）は、それを指す版がコミットされる前に R2 に置く
-- 1 つのリポジトリへのメッセージを 1 つずつ順に流す鎖も橋に置く（取ってくるのを待つ間に、次のメッセージが割り込まないように）
+- **時計**（`bh_now`）と、**リポジトリごとの SQLite**（`bh_sql`・`bh_take`）。1 つのリポジトリの操作は 1 つずつ順に流し、同時に 2 つの実行環境に同じリポジトリを持たせない
+- **中身の置き場**（`bh_io`・`bh_put`）：キーとバイトとエンコーディングを置けて、キーの頭で一覧できるもの（R2・S3・ディスクなど）。WebAssembly からは待てないので、1 回の呼び出しは「試み」になる。まだ持っていない中身を求められたら（`-1`）、その試みが SQLite に書いたものを巻き戻し、求められたものを取ってきて同じ呼び出しをやり直す。置いてと頼まれた中身は、その試みをコミットする前に置く
+- **終わったあとにすること**（`bh_effect`）：応答・リポジトリへの転送・接続への送信・切断・次の alarm の時刻・中身の削除。試みがコミットされてから、この順に行う
 
-## セットアップ
+呼ぶのは `bw_fetch`（HTTP の要求）、`bw_admit`（WebSocket を受け入れてよいか）、`bw_message`（接続に届いたメッセージ）、`bw_alarm`（決めた時刻が来た）、`bw_init`（リポジトリを開いたとき）。テストが使う `test/host/`（Cloudflare Workers の Durable Object と R2 で満たしたもの、約 400 行）が 1 つの例になる。
 
-Blood は `~/.blood`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く。どれも PATH になくてよい（スクリプトが見つける）。Blood で WebAssembly を作るには Clang 16 以上と `wasm-ld`（LLVM の lld）も要る。workerd は `bun install` で入る（`package.json` で版を固定している）。
+役割は 3 つ。`agent` はタスクを開いて借用し統合する。`checker` は統合を待っている木を取ってきて検査の結果を返す。`admin` はそれに加えて、初期化・ポインター・タグ・凍結・条件・承認・掃除・削除を扱う。どのトークンもすべてのリポジトリに使える。
+
+トークンは JSON で、キーがトークン、値が役割と名前。実行環境が `bw_fetch` などに渡す設定の `TOKENS` に入れる。
+
+```json
+{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"checker","name":"ci"},"<admin-token>":{"role":"admin","name":"admin"}}
+```
+
+トークンには長いランダムな文字列を使う（`openssl rand -base64 32 | tr '+/' '-_' | tr -d '='` など）。`TOKENS` がないか読めない形のとき、サーバーは何も受け付けず、`/healthz` を含むすべての要求に `500` の `misconfigured` と理由を返す。サーバー自身は TLS を持たないので、ネットワークに出すときは実行環境かその前で付ける。
+
+ほかの設定も同じところに渡す。空なら既定。おかしな値のときも `misconfigured` を返す。
+
+| 変数               | 既定        | 意味                                         |
+| ------------------ | ----------- | -------------------------------------------- |
+| `LEASE_MS`         | `30000`     | リースの長さ                                 |
+| `MAX_BORROW_MS`    | `3600000`   | 借用を持っていられる長さ                     |
+| `GC_GRACE_MS`      | `86400000`  | `gc` が置いたばかりの中身を消さない猶予      |
+| `MAX_OBJECT_BYTES` | `104857600` | 1 つの中身の大きさの上限（超えると `413`）   |
+
+## 開発
+
+Blood は `~/.blood`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く。どれも PATH になくてよい（スクリプトが見つける）。Blood で WebAssembly を作るには Clang 16 以上と `wasm-ld`（LLVM の lld）も要る。テストの実行環境の workerd は `bun install` で入る。
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh   # blood/workspace.blood が 0.0.23 を指定している
@@ -49,96 +63,17 @@ bun install
 bun run test
 ```
 
-- `bun run test`：Blood の core を WebAssembly に、VM の実行ファイルを `dist/borrow-server` に、Blood 版のコマンドを `dist/client/borrow` に作り、Workers（unit・e2e・e2e-timing）と VM（unit-vm・e2e-vm）のテストを流す。片方だけなら `test:workers` か `test:vm`
+- `bun run build`：サーバーを `dist/borrow.wasm` に、Blood 版のコマンドを `dist/client/borrow` に作る
+- `bun run test`：ビルドして、vitest の中の workerd（unit・e2e・e2e-timing）とネットワークのサーバー（unit-net・e2e-net）でテストを流す
 - `bun run check:proofs`：Lean の証明をビルドし、表を作り直し（コミット済みの表と食い違えば失敗）、Blood の実装と突き合わせる
 - `bun run test:blood`：Blood のテスト（core の境界の例と、コマンドの URL・除外の規則）
-- `bun run test:cli`：コマンドのテスト（`test/vm/cli.test.ts`・`e2e/vm/cli.test.ts`）だけを流す。`BORROW_CLI` に実行ファイルを渡すと、ほかの版でも同じテストを流せる（`BORROW_SERVER` でサーバーの実行ファイルも替えられる）
+- `bun run test:cli`：コマンドのテスト（`test/net/cli.test.ts`・`e2e/net/cli.test.ts`）だけを流す。`BORROW_CLI` に実行ファイルを渡すと、ほかの版でも同じテストを流せる
 - `bun run check:spec`：TLC で仕様の安全性（`Borrow.cfg`）と活性（`Liveness.cfg`）を検査する
 - `bun run check`：型検査・テスト・証明・仕様をまとめて行う
-- `bun run deploy`：Cloudflare にデプロイする（`wrangler login` と R2 のバケット `borrow-objects` が要る）
-- `bun run build:server`：VM に置く 1 つの実行ファイル `dist/borrow-server` を作る（約 150 MB。Bun も Node も要らない、glibc の Linux で動く）
-- `bun run serve`：VM と同じ形で手元に動かす（データは `./data`、トークンは環境変数 `TOKENS`）
-
-役割は 3 つ。`agent` はタスクを開いて借用し統合する。`checker` は統合を待っている木を取ってきて検査の結果を返す。`admin` はそれに加えて、初期化・ポインター・タグ・凍結・条件・承認・掃除・削除を扱う。どのトークンもすべてのリポジトリに使える。
-
-トークンは JSON で、キーがトークン、値が役割と名前。Workers でも VM でも同じ形で、名前も同じ `TOKENS`。
-
-```json
-{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"checker","name":"ci"},"<admin-token>":{"role":"admin","name":"admin"}}
-```
-
-トークンには長いランダムな文字列を使う（`openssl rand -base64 32 | tr '+/' '-_' | tr -d '='` など）。`TOKENS` がないか読めない形のとき、サーバーは何も受け付けず、`/healthz` を含むすべての要求に `500` の `misconfigured` と理由を返す。
-
-設定は `wrangler.jsonc` の `vars` に書く。空なら既定。おかしな値のときも `misconfigured` を返す。
-
-| 変数               | 既定        | 意味                                         |
-| ------------------ | ----------- | -------------------------------------------- |
-| `LEASE_MS`         | `30000`     | リースの長さ                                 |
-| `MAX_BORROW_MS`    | `3600000`   | 借用を持っていられる長さ                     |
-| `GC_GRACE_MS`      | `86400000`  | `gc` が置いたばかりの中身を消さない猶予      |
-| `MAX_OBJECT_BYTES` | `104857600` | 1 つの中身の大きさの上限（超えると `413`）   |
-
-### Workers に置く
-
-```sh
-bunx wrangler r2 bucket create borrow-objects
-echo 'TOKENS=<上の JSON>' > .secrets && bun run build:core && bunx wrangler deploy --secrets-file .secrets && rm .secrets   # 初回
-echo '<上の JSON>' | bunx wrangler secret put TOKENS                                                                     # 2 回目からトークンを替えるとき
-bun run deploy                                                                                                          # 2 回目からコードや vars を替えるとき
-```
-
-`wrangler.jsonc` が `TOKENS` を必須の secret にしているので、`TOKENS` のない Worker は作られない（初回だけ `--secrets-file` で一緒に渡す）。
-
-### VM に置く
-
-VM に置くのは、ビルドした実行ファイル `dist/borrow-server` と、起動スクリプト `deploy/borrow-serve` の 2 つだけ。`borrow-serve` は 1 つのデータディレクトリをロックしてから、DO・R2 の置き場をすべてそこに向けて `borrow-server` を起動する。
-
-```sh
-bun run build:server
-scp dist/borrow-server deploy/borrow-serve deploy/borrow.service deploy/borrow.env vm:
-ssh vm
-sudo install -m 755 borrow-server borrow-serve /usr/local/bin/
-sudo useradd --system --home /var/lib/borrow --shell /usr/sbin/nologin borrow
-sudo install -d -m 700 -o borrow -g borrow /var/lib/borrow
-sudo install -D -m 600 borrow.env /etc/borrow/borrow.env   # TOKENS='<上の JSON>' をここに書く（一重引用符で囲む）
-sudo install -m 644 borrow.service /etc/systemd/system/borrow.service
-sudo systemctl daemon-reload && sudo systemctl enable --now borrow
-curl -s http://127.0.0.1:8787/healthz
-```
-
-| 環境変数         | 既定               | 意味                                                         |
-| ---------------- | ------------------ | ------------------------------------------------------------ |
-| `TOKENS`         | なし               | トークン（Workers の secret と同じ形）                        |
-| `BORROW_DATA`    | `/var/lib/borrow`  | データディレクトリ                                           |
-| `BORROW_LISTEN`  | `127.0.0.1:8787`   | 待ち受けるアドレス。ポートが `0` なら空いているものを使う    |
-| `BORROW_SERVER`  | `borrow-serve` と同じ場所の `borrow-server` | 起動する実行ファイル                    |
-
-- トークンを替えるときは `/etc/borrow/borrow.env` を書き換えて `sudo systemctl restart borrow`。リポジトリの状態はディスクにあるので、再起動で失われない（つながっていたエージェントはつなぎ直す）
-- `vars` の設定を替えるときは、`wrangler.jsonc` を書き換えて `bun run build:server` し直し、実行ファイルを置き換える（Workers でデプロイし直すのと同じ）
-- サーバー自身は TLS を持たない。ネットワークに出すときは、WebSocket を通せるリバースプロキシで TLS を付ける（Caddy なら `reverse_proxy 127.0.0.1:8787` だけでよい）。トークンは平文の HTTP では盗み見られる
-- SIGTERM を受けると、新しい接続を断り、開いている接続が終わってから止まる。エージェントがつながったままだと止まらないので、ユニットは 10 秒で強制的に止める。リポジトリが書き込みを終えた状態はそのままディスクに残る
-- 同じデータディレクトリで 2 つ目のサーバーを起動しようとすると、`borrow-serve` が断る
-
-Docker で動かすときは、先に作った実行ファイルをイメージに入れる。
-
-```sh
-bun run build:server && docker build -t borrow .
-docker run -d --name borrow -p 127.0.0.1:8787:8787 -v borrow-data:/data -e TOKENS='<上の JSON>' borrow
-```
-
-データディレクトリの中身（workerd が作る）：
-
-| 場所                         | 中身                                                                             |
-| ---------------------------- | -------------------------------------------------------------------------------- |
-| `borrow-Repo/<ID>.sqlite`    | リポジトリごとの DO の状態（SQLite）。`metadata.sqlite` は alarm などの workerd の記録 |
-| `r2/`                        | 中身（R2 のバケット）。オブジェクトごとの JSON（`objects/`）と中身のバイト（`blobs/`） |
-| `lock`                       | `borrow-serve` が持つロック。プロセスが死ねば OS が外す                           |
-
-バックアップは、止めてからデータディレクトリを丸ごと写す（`sudo systemctl stop borrow && sudo cp -a /var/lib/borrow /backup/borrow-$(date +%F) && sudo systemctl start borrow`）。戻すときは、写したディレクトリを `BORROW_DATA` にして起動するだけでよい。
 
 ## コマンドで使う（git のように）
 
-API を直接話さなくても、`borrow` のコマンドで手元のディレクトリを作業コピーにして使える。コマンドは git と同じように、手元の 1 つの実行ファイル（`dist/client/borrow`）をダウンロードして使う。サーバー（Workers か VM）はホスティングだけを受け持つ。
+API を直接話さなくても、`borrow` のコマンドで手元のディレクトリを作業コピーにして使える。コマンドは git と同じように、手元の 1 つの実行ファイル（`dist/client/borrow`）をダウンロードして使う。サーバーはホスティングだけを受け持つ。
 
 - **`dist/client/borrow`**：[Blood](https://github.com/anomalyco/blood) で書いた手元用のコマンド（`blood/cli`、約 2 MB のネイティブの実行ファイル）。`bun run build:cli` で作る。https と wss には Blood の TLS 1.3 を使う。**Blood の TLS と暗号はまだ監査されていない（Blood 自身が本番では使わないよう書いている）ので、トークンを送る経路として扱うときはこの点を承知のうえで使う**。社内の CA などで署名した証明書のサーバーには、`SSL_CERT_FILE` にその PEM を渡す（システムの信頼するルートの代わりになる）
 
@@ -193,7 +128,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | HTTP                        | 役割   | 中身                                                                                         |
 | --------------------------- | ------ | -------------------------------------------------------------------------------------------- |
 | `GET /healthz` | 不要 | `{ ok: true }` を返す。ロードバランサーや監視が使う |
-| `PUT /repos/<名前>/objects/<sha256>` | 誰でも | 中身を置く。名前とハッシュが合わなければ断る。Worker が R2 に直接置き、DO は通らない |
+| `PUT /repos/<名前>/objects/<sha256>` | 誰でも | 中身を置く。名前とハッシュが合わなければ断る。中身の置き場に直接置き、リポジトリは通らない |
 | `GET /repos/<名前>/objects/<sha256>` | 誰でも | 中身を取る。読むたびにハッシュを確かめる。中身は変わらないので、長く持てるキャッシュの指定を付ける |
 | `GET /repos/<名前>`         | 誰でも | WebSocket につなぐ（`Upgrade: websocket` が要り、ないと `426`）。名前は英数字と `._-` の 1〜128 文字で、`.` では始まらない |
 
@@ -224,7 +159,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `check`         | checker | `{ tree, name, passed }`。待っている統合を流し直す                                                                                         |
 | `approve`       | admin   | `{ pending }`。凍結中の統合を承認して通す                                                                                                  |
 | `gc`            | admin   | `{ graceMs? }`。どこからも辿れない中身と木を消す（下の「掃除」）                                                                             |
-| `destroy`       | admin   | `{ confirm: 'destroy' }`。リポジトリの状態（版・ポインター・借用・記録）と R2 の中身をすべて消し、つないでいる全員に `destroyed` を送り、送ってきた接続のほかはすべて切る |
+| `destroy`       | admin   | `{ confirm: 'destroy' }`。リポジトリの状態（版・ポインター・借用・記録）と中身をすべて消し、つないでいる全員に `destroyed` を送り、送ってきた接続のほかはすべて切る |
 
 ### 借用
 
@@ -273,7 +208,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 
 ### 掃除
 
-`gc` は、どの版からも、待っている統合からも辿れない木を消し、そのあと残った木と待っている統合の変更のどれからも指されていない中身を R2 から消す。置かれてから `graceMs`（既定は `GC_GRACE_MS`、なければ 24 時間）たっていない中身は消さない。置いたばかりでまだ統合していない中身を守るため。
+`gc` は、どの版からも、待っている統合からも辿れない木を消し、そのあと残った木と待っている統合の変更のどれからも指されていない中身を置き場から消す。置かれてから `graceMs`（既定は `GC_GRACE_MS`、なければ 24 時間）たっていない中身は消さない。置いたばかりでまだ統合していない中身を守るため。
 
 検査に落ちた統合の木と中身は、待ちの列から外れたあとの `gc` で消える。猶予より長く統合せずに置いておいた中身が消えたときは、統合が `missing-object` で断られるので、置き直してから送り直す。
 
@@ -281,7 +216,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 
 - ハートビートが `LEASE_MS` 途絶えたタスクは（接続が切れただけでは取り消さない）、借用をすべて取り消し、待っている統合を `expired` で断る
 - 借用は `MAX_BORROW_MS` を過ぎると `stalled` で取り消す
-- どちらも、次に誰かがリポジトリに触れたときか、DO の alarm で行う
+- どちらも、次に誰かがリポジトリに触れたときか、alarm で行う
 
 ## 検証
 
@@ -299,9 +234,5 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 - Blood はまだ pre-alpha で、1.0 までは書き方が変わる。`blood/workspace.blood` で版を 0.0.23 に固定している
 - 中身は版ごとにファイル全体を置く（gzip で縮めるだけ）。Git の packfile のように、似た中身を差分で詰めることはまだしない
 - `gc` は手で呼ぶ。決まった間隔で自動で動かすことはまだしない
-- VM に置いたサーバーは 1 台で動く。workerd にはバケットを共有して複数台で動くクラスターの仕組みがあるが、まだ試していない
-- VM で使う workerd の機能のうち、R2 のバケットと DO のディスクへの保存は workerd が実験的（`--experimental`）としているもの。そのため `package.json` で workerd の版を固定している
-- VM のバックアップは止めてから写す。動かしたまま写す仕組みはない
-- Docker のイメージと systemd のユニットは、このリポジトリの検証（`bun run check`）では動かしていない
 - Blood 版のコマンドは Ctrl-C を受け取らないので、`hold` や `push --wait` を止めたときの借用と待ちは、リースが切れるまで残る
 - コマンドの `push` は、同じ行を変えた相手とのマージを手伝わない（断って、どの行かを示すだけ）。シンボリックリンクと、サーバーが受け付けないパス（`#` を含むものなど）は追わない

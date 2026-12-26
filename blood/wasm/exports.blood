@@ -1,6 +1,6 @@
 namespace bcore_wasm
 
-// The module's exports. `bw_*` is the server (src/core/host.ts calls them); `bc_*` is the core's
+// The module's exports. `bw_*` is the server (its host calls them; see README); `bc_*` is the core's
 // region and line calculations on their own, for the tests that hold them against the Lean model.
 //
 // bc_*: text goes in as UTF-8 bytes and comes back in `out`; numbers go in and out as u32. Each

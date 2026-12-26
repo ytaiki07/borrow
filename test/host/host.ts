@@ -1,8 +1,7 @@
-// The bridge between the runtime and the server. The server itself (routing, tokens, settings,
-// the content store, and every rule about borrows, integrations, freezes and pointers) is Blood,
-// compiled to WebAssembly (blood/server, built into src/generated/core.wasm). This file holds no
-// rules: it gives the module what only the runtime has (the clock, the Durable Object's SQLite,
-// the R2 bucket, the request's body) and does what the module asks for.
+// The tests' host for the server (dist/borrow.wasm, built from blood/server). It is not shipped:
+// it is one way to give the module what the README's "実行環境に求めるもの" lists, on workerd. It
+// holds no rules: it gives the module the clock, a Durable Object's SQLite, an R2 bucket and the
+// request's body, and does what the module asks for.
 //
 // R2 is asynchronous and WebAssembly calls are not, so each call into the module is an attempt:
 // when the module asks for something the bridge has not fetched yet (an object, a listing, the
@@ -11,12 +10,12 @@
 // one SQLite transaction, so a message happens whole or not at all. What the module wants done
 // afterwards (send, close, set the alarm, delete objects, answer) comes back as effects, done once
 // the attempt has committed.
-import wasm from '../generated/core.wasm'
+import wasm from '../../dist/borrow.wasm'
 
 export interface Env {
   REPO: DurableObjectNamespace
   OBJECTS: R2Bucket
-  // On a VM, workerd fills these from its environment variables; one that is not set is null.
+  // The settings, as the tests' config gives them; one that is not set may be null.
   TOKENS?: string | null
   LEASE_MS?: string | null
   MAX_BORROW_MS?: string | null
@@ -123,7 +122,7 @@ const imports = {
 
 function module(): Exports {
   if (instance) return instance
-  if (!(wasm instanceof WebAssembly.Module)) throw new Error('core.wasm must be imported as a compiled module')
+  if (!(wasm instanceof WebAssembly.Module)) throw new Error('borrow.wasm must be imported as a compiled module')
   instance = new WebAssembly.Instance(wasm, imports).exports as unknown as Exports
   instance.__wasm_call_ctors?.()
   return instance

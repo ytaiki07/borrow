@@ -12,6 +12,6 @@
     "skipLibCheck": true,
     "paths": { "#target": ["./test/targets/workers.ts"] }
   },
-  "include": ["src/core", "src/generated", "test", "e2e", "vitest.config.ts"],
-  "exclude": ["test/targets/vm.ts", "test/vm", "e2e/vm", "test/vm-global-setup.ts"]
+  "include": ["test", "e2e", "vitest.config.ts"],
+  "exclude": ["test/targets/net.ts", "test/net", "e2e/net", "test/net-global-setup.ts"]
 }
