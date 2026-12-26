@@ -41,6 +41,21 @@ describe('the client refuses what it cannot do', () => {
     }
   })
 
+  test('--version, help and <command> --help answer without a working copy or a server', async () => {
+    const d = await dir()
+    expect(await cli(d, ['--version'], agent)).toMatchObject({ code: 0, output: 'borrow 0.1.0\n' })
+    const all = await cli(d, ['help'], agent)
+    expect([all.code, all.output.includes('BORROW_EXTRA_HEADER')]).toEqual([0, true])
+    for (const args of [['help', 'push'], ['push', '--help']]) {
+      const r = await cli(d, args, agent)
+      expect(r.code).toBe(0)
+      expect(r.output).toContain('usage: borrow push [-m <message>] [--wait]')
+    }
+    const unknown = await cli(d, ['frobnicate'], agent)
+    expect([unknown.code, unknown.output.startsWith('borrow: unknown command frobnicate')]).toEqual([2, true])
+    expect((await cli(d, ['help', 'frobnicate'], agent)).code).toBe(2)
+  })
+
   test('without BORROW_NAME or a login name, nothing is sent', async () => {
     const d = await dir()
     const r = await cli(d, ['clone', 'http://127.0.0.1:1/repos/a'], {})

@@ -173,6 +173,18 @@ describe('destroying a repository', () => {
   })
 })
 
+describe('reading the record', () => {
+  test('the log comes a page at a time, and a page is at most 1000 entries', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    for (const t of ['t1', 't2', 't3']) await repo.task('a1', t)
+    const first = (await repo.send('admin', 'log', { limit: 2 })).body
+    expect(first.map((e: any) => e.kind)).toEqual(['init', 'open'])
+    const rest = (await repo.send('admin', 'log', { after: first[1].seq })).body
+    expect(rest.map((e: any) => e.kind)).toEqual(['open', 'open'])
+    for (const limit of [0, 1001, 1.5]) expect((await repo.send('admin', 'log', { limit })).body.reason).toBe('bad-limit')
+  })
+})
+
 describe('withdrawing a waiting integration', () => {
   test('the task can take back its own waiting integration, which then settles as withdrawn and keeps the borrows', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })

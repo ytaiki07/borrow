@@ -19,7 +19,7 @@ pub struct Workdir {
 }
 
 pub fn is_trackable(p: str) -> bool {
-    !p.contains("#") && bcore.region_path(p) == .Some(p.clone()) && p.len() > 0
+    !p.contains("#") && bcore.region_path(p) == .Some(p.clone()) && p.len() > 0 && bcore.safe_path(p)
 }
 
 priv fn state_path(root: str) -> str {
@@ -110,8 +110,23 @@ pub fn Workdir.read(w: Workdir, path: str) -> Option<Vec<u8>> needs { std.sys.Fs
     try { .Some(std.sys.Fs.read(full)?) } catch { _ => .None }
 }
 
+// Refuses a path whose directories (or the file itself) are symbolic links: following one could
+// write or delete outside the working copy.
+priv fn Workdir.no_links(w: Workdir, path: str) needs { std.sys.Fs } fails { Fail } {
+    let at = w.root.clone()
+    for seg in path.split("/") {
+        at.push("/")
+        at.push(seg)
+        let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.lstat(at)?.kind) } catch { _ => .None }
+        if kind is .Some(std.sys.FileKind.Symlink) { fail oops("refusing to write through the symbolic link $at") }
+        if kind.is_none() { return }
+    }
+}
+
 pub fn Workdir.write(w: Workdir, path: str, data: [u8]) needs { std.sys.Fs } fails { Fail } {
     let full = w.full(path)?
+    w.no_links(path)?
+    w.no_links("$path.borrow-tmp")?
     let dir = try { std.path.parent(full)? } catch { _ => w.root.clone() }
     try {
         std.sys.Fs.make_dir_all(dir)?
@@ -122,6 +137,7 @@ pub fn Workdir.write(w: Workdir, path: str, data: [u8]) needs { std.sys.Fs } fai
 
 pub fn Workdir.remove(w: Workdir, path: str) needs { std.sys.Fs } fails { Fail } {
     let full = w.full(path)?
+    w.no_links(path)?
     try { std.sys.Fs.remove(full)? } catch { _ => () }
     // Empty directories that held it go too.
     let dir = try { std.path.parent(full)? } catch { _ => w.root.clone() }

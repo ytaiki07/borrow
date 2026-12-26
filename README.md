@@ -32,6 +32,8 @@
 - `durable.ts`：1 つのリポジトリ。SQLite・接続・alarm を持ち、`bw_init`・`bw_admit`・`bw_message`・`bw_alarm` を呼ぶ
 - `host.ts`：試みのやり直し（`drive`）、求められた中身を取ってくるところ（`fulfil`）、終わったあとにすること
 
+要求の本体は `MAX_OBJECT_BYTES` を 1 バイト超えたところで読むのをやめて渡すこと（`main.ts` の `bodyUpTo`）。`Content-Length` のない本体をまるごと読むと、そこでメモリを使い切りうる。
+
 ビルドしたものは [Releases](https://github.com/ytaiki07/borrow/releases) にも置く（`v` で始まるタグを打つと `.github/workflows/release.yml` が作る）。`borrow.wasm` と、Linux（x86_64・arm64）と macOS（arm64）のコマンド、`SHA256SUMS`。
 
 ### 誰がつないでいるか
@@ -92,8 +94,9 @@ borrow pull
 | `borrow pointers` | ポインターの一覧 |
 | `borrow switch <ポインター>` | 変更のない作業コピーを別のポインターの版にする |
 | `borrow remote [set-url <URL>]` | リポジトリの URL を見る・変える |
+| `borrow help [<コマンド>]`・`borrow <コマンド> --help` | 使い方（全体か、そのコマンドだけ）。`borrow --version` で版 |
 
-- 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から、`!` で前の行が外したものを戻す）が使える。`.gitignore` と同じく最後に当てはまった行が決め、外したディレクトリの中は戻せない
+- 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。どこかの段が `.git` か `.borrow`（大文字小文字を問わない）のパスや NUL を含むパスは、サーバーが `bad-path` で断り、コマンドも書かない。シンボリックリンクになったディレクトリを通して書くことも断る（作業コピーの外に書かないため）。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から、`!` で前の行が外したものを戻す）が使える。`.gitignore` と同じく最後に当てはまった行が決め、外したディレクトリの中は戻せない
 - 同じ行を変えていて `push` が断られたら、変更を控えて `borrow restore <パス>`、`borrow pull` して変え直す。マージの印は入れない
 
 ## API
@@ -123,7 +126,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `condition`     | admin   | `{ pointer \| tag, check, remove? }`                                                                                                       |
 | `version`       | 誰でも  | `{ version }`。版とその木。統合のときに `message` を付けていれば、それも返す                                                               |
 | `tree`          | 誰でも  | `{ hash }`                                                                                                                                 |
-| `log`           | 誰でも  | `{ after? }`。状態を変えた出来事の記録（TLA+ の仕様とのトレースの突き合わせに使う）                                                         |
+| `log`           | 誰でも  | `{ after?, limit? }`。1 回に最大 1000 件で、続きは最後の `seq` を `after` に渡して読む。状態を変えた出来事の記録（TLA+ の仕様とのトレースの突き合わせに使う）                                                         |
 | `open`          | agent   | `{ task }` でタスクを開く（リースを取る）                                                                                                  |
 | `task`          | agent   | `{ task }`。持っている借用・待っている借用・待っている統合                                                                                 |
 | `heartbeat`     | agent   | `{ task }`。リースを延ばす。借用・統合・返却でも延びる                                                                                     |

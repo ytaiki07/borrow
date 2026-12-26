@@ -221,6 +221,9 @@ pub fn blockers_json(bs: [Blocker]) -> str {
 // ---------------------------------------------------------------------------------------------
 // What a message has to hand: the settings, who sent it and from which connection.
 
+// The most entries one `log` answers; ask again with `after` for the next ones.
+pub const LOG_PAGE: i64 = 1000
+
 @derive(Copy)
 pub struct Ctx {
     settings: Settings,
@@ -364,8 +367,11 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
     }
     if kind == "log" {
         let after: i64 = if field(m, "after").is_none() { 0 } else { req_int(field(m, "after"), "after")? }
+        // A page at a time, so a long record never has to fit in memory at once.
+        let limit: i64 = if field(m, "limit").is_none() { LOG_PAGE } else { req_int(field(m, "limit"), "limit")? }
+        if limit < 1 || limit > LOG_PAGE { fail refuse(400, "bad-limit") }
         let items: Vec<str> = []
-        for r in sql("SELECT seq, at, kind, data FROM log WHERE seq > ? ORDER BY seq", [aint(after)])? { items.push(r.json()) }
+        for r in sql("SELECT seq, at, kind, data FROM log WHERE seq > ? ORDER BY seq LIMIT ?", [aint(after), aint(limit)])? { items.push(r.json()) }
         return ok(ja(items.view_of()))
     }
     if kind == "pending" {
@@ -422,7 +428,7 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
 // A file path as a key of `files` or `changes`: normalized, not the root, no `#`.
 priv fn check_path(path: str) fails { Refusal } {
     let norm = bcore.region_path(path)
-    let fine = if norm is .Some(n) { n != "" && n == path } else { false }
+    let fine = if norm is .Some(n) { n != "" && n == path && bcore.safe_path(n) } else { false }
     if !fine || path.contains("#") { fail refuse_with(400, "bad-path", jo([("path", jq(path))])) }
 }
 
