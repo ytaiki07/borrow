@@ -407,6 +407,7 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
         }
     }
     s.delete(doomed.view_of())
+    exec("INSERT INTO meta (key, value) VALUES ('gc_at', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [atext(ji(t))])?
     log("gc", jo([("graceMs", ji(grace_ms)), ("objects", ji(doomed.len().to_i64())), ("trees", ji(trees))]))?
     jo([("deleted", ji(doomed.len().to_i64())), ("kept", ji(kept)), ("freedBytes", ji(freed)), ("trees", ji(trees))])
 }
@@ -471,9 +472,34 @@ pub fn sweep(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
     }
 }
 
-// Sets the alarm for the next lease, freeze end or stall.
+// When the repository next runs `gc` by itself, counting from the last `gc` (or from the first
+// time it is asked, for a repository that never ran one); none when GC_INTERVAL_MS is 0.
+pub fn next_gc(c: Ctx) -> Option<i64> needs { bhost.Host } fails { Broken } {
+    if c.settings.gc_interval_ms == 0 { return .None }
+    let last = if one("SELECT value FROM meta WHERE key = 'gc_at'", [])? is .Some(r) {
+        try { std.num.parse_i64(r.text("value"))? } catch { std.Malformed { .. } | std.Overflow { .. } => now() }
+    } else {
+        let t = now()
+        exec("INSERT INTO meta (key, value) VALUES ('gc_at', ?)", [atext(ji(t))])?
+        t
+    }
+    .Some(last + c.settings.gc_interval_ms)
+}
+
+// Runs `gc` when its time has come, with the usual grace for new contents.
+pub fn auto_gc(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
+    let .Some(at) = next_gc(c)? else { return }
+    if now() < at { return }
+    let _ = try { gc(c.settings.gc_grace_ms)? } catch {
+        Refusal { reason, .. } => fail Broken { message: "gc could not run: $reason" },
+        _ => ?,
+    }
+}
+
+// Sets the alarm for the next lease, freeze end, stall or `gc`.
 pub fn schedule(c: Ctx) needs { bhost.Host } fails { Broken } {
     let best: Option<i64> = .None
+    if next_gc(c)? is .Some(v) { best = earliest(best, v) }
     if one("SELECT MIN(lease_until) AS t FROM tasks", [])? is .Some(r) {
         if r.opt_int("t") is .Some(v) { best = earliest(best, v + 1) }
     }

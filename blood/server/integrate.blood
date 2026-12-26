@@ -432,10 +432,14 @@ pub fn apply_remap(updates: [Remap]) needs { bhost.Host } fails { Broken } {
             drop_borrow(u.b, why, true)?
         } else if u.stale {
             exec("UPDATE borrows SET stale = 1 WHERE id = ?", [aint(u.b.id)])?
-            log("stale", jo([("task", jq(u.b.task)), ("pointer", jq(u.b.pointer)), ("region", jq(region_of(u.b)))]))?
+            log("stale", jo([("id", ji(u.b.id)), ("task", jq(u.b.task)), ("pointer", jq(u.b.pointer)), ("region", jq(region_of(u.b)))]))?
             notify(u.b.agent, jo([("event", jq("changed")), ("task", jq(u.b.task)), ("pointer", jq(u.b.pointer)), ("region", jq(region_of(u.b)))]))
         } else {
             exec("UPDATE borrows SET start = ?, \"end\" = ? WHERE id = ?", [aint(u.start), aint(u.end), aint(u.b.id)])?
+            if u.b.start != .Some(u.start) || u.b.end != .Some(u.end) {
+                let moved = bcore.line_region(u.b.path, u.start.to_u64(), u.end.to_u64()) ?? u.b.path.clone()
+                log("remap", jo([("id", ji(u.b.id)), ("task", jq(u.b.task)), ("pointer", jq(u.b.pointer)), ("region", jq(moved))]))?
+            }
         }
     }
 }
