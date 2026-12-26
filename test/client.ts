@@ -31,6 +31,9 @@ export const lines = (n: number, prefix = 'line') => Array.from({ length: n }, (
 
 const open: Session[] = []
 
+// The repositories a test connected to, for test/trace-setup.ts.
+export const usedRepos: Repo[] = []
+
 export function closeAll() {
   for (const s of open.splice(0)) s.close()
 }
@@ -73,6 +76,7 @@ export class Repo {
   connection(token: Token): Promise<Session> {
     let s = this.sessions.get(token)
     if (!s) {
+      if (this.sessions.size === 0) usedRepos.push(this)
       s = session(this.path, token, this.target).then((x) => {
         open.push(x)
         return x
