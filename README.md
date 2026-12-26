@@ -32,6 +32,8 @@
 - `durable.ts`：1 つのリポジトリ。SQLite・接続・alarm を持ち、`bw_init`・`bw_admit`・`bw_message`・`bw_alarm` を呼ぶ
 - `host.ts`：試みのやり直し（`drive`）、求められた中身を取ってくるところ（`fulfil`）、終わったあとにすること
 
+要求の本体は `MAX_OBJECT_BYTES` を 1 バイト超えたところで読むのをやめて渡すこと（`main.ts` の `bodyUpTo`）。`Content-Length` のない本体をまるごと読むと、そこでメモリを使い切りうる。
+
 ビルドしたものは [Releases](https://github.com/ytaiki07/borrow/releases) にも置く（`v` で始まるタグを打つと `.github/workflows/release.yml` が作る）。`borrow.wasm` と、Linux（x86_64・arm64）と macOS（arm64）のコマンド、`SHA256SUMS`。
 
 ### 誰がつないでいるか
