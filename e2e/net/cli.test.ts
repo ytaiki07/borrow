@@ -18,17 +18,19 @@ async function dir() {
 }
 
 const url = (repo: Repo) => `${inject('borrowUrl')}${repo.path}`
-const as = (token: string) => ({ BORROW_TOKEN: token })
+import { PEOPLE, type Token } from '../../test/client.ts'
 
-async function ok(cwd: string, args: string[], token = 'a1') {
-  const r = await cli(cwd, args, as(token))
+const as = (who: Token) => ({ BORROW_NAME: PEOPLE[who].name })
+
+async function ok(cwd: string, args: string[], who: Token = 'a1') {
+  const r = await cli(cwd, args, as(who))
   if (r.code !== 0) throw new Error(`borrow ${args.join(' ')} exited ${r.code}:\n${r.output}`)
   return r.output
 }
 
-async function cloned(repo: Repo, token = 'a1') {
+async function cloned(repo: Repo, who: Token = 'a1') {
   const parent = await dir()
-  await ok(parent, ['clone', url(repo), 'wc'], token)
+  await ok(parent, ['clone', url(repo), 'wc'], who)
   return join(parent, 'wc')
 }
 
@@ -185,12 +187,12 @@ describe('creating a repository from a directory', () => {
     await expect(read(wc, 'build/out.js')).rejects.toThrow()
   })
 
-  test('login saves a token so commands need no BORROW_TOKEN', async () => {
-    const home = await dir()
+  test('without BORROW_NAME, commands go by the login name, which the version records', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const env = { XDG_CONFIG_HOME: home }
-    expect((await cli(home, ['login', inject('borrowUrl')], env, 'a1\n')).code).toBe(0)
-    expect((await cli(home, ['clone', url(repo), 'wc'], env)).code).toBe(0)
-    expect(await read(join(home, 'wc'), 'a.txt')).toBe('a\n')
+    const home = await dir()
+    expect((await cli(home, ['clone', url(repo), 'wc'], { USER: 'someone' })).code).toBe(0)
+    await writeFile(join(home, 'wc', 'a.txt'), 'b\n')
+    expect((await cli(join(home, 'wc'), ['push'], { USER: 'someone' })).code).toBe(0)
+    expect((await repo.send('admin', 'version', { version: 2 })).body.agent).toBe('someone')
   })
 })

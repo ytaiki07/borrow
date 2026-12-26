@@ -4,17 +4,10 @@ import { chmod, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-export const TOKENS = JSON.stringify({
-  admin: { role: 'admin', name: 'admin' },
-  a1: { role: 'agent', name: 'agent-1' },
-  a2: { role: 'agent', name: 'agent-2' },
-  ci: { role: 'checker', name: 'ci' },
-})
-
 const ROOT = resolve(import.meta.dirname, '../..')
 const WORKERD = join(ROOT, 'node_modules/.bin/workerd')
 // The tests' host (test/host) as a network server: workerd with the host and dist/borrow.wasm
-// compiled into one binary. test/net-global-setup.ts builds it with the test tokens.
+// compiled into one binary. test/net-global-setup.ts builds it.
 export const SERVER = join(ROOT, 'dist/test-server')
 // The Blood build of the borrow command (`bun run build:cli`). BORROW_CLI names another.
 const CLI = process.env.BORROW_CLI || join(ROOT, 'dist/client/borrow')
@@ -51,13 +44,12 @@ export async function tempDir(): Promise<{ path: string; remove(): Promise<void>
   return { path, remove: () => rm(path, { recursive: true, force: true }) }
 }
 
-// Builds the tests' host into a binary at `path`, with `vars` over test/host/wrangler.jsonc
-// (TOKENS is the test tokens unless `vars` sets it).
+// Builds the tests' host into a binary at `path`, with `vars` over test/host/wrangler.jsonc.
 export async function compile(path: string, vars: Record<string, string> = {}): Promise<void> {
   const config = JSON.parse((await readFile(join(ROOT, 'test/host/wrangler.jsonc'), 'utf8')).replace(/^\s*\/\/.*$/gm, ''))
   // The config stays next to the code it names, in dist/ (which git ignores).
   const file = join(ROOT, `dist/test-wrangler-${process.pid}-${Math.random().toString(36).slice(2)}.json`)
-  await writeFile(file, JSON.stringify({ ...config, $schema: undefined, main: '../test/host/main.ts', vars: { ...config.vars, TOKENS, ...vars } }))
+  await writeFile(file, JSON.stringify({ ...config, $schema: undefined, main: '../test/host/main.ts', vars: { ...config.vars, ...vars } }))
   try {
     const child = spawn(WORKERD, ['compile', file], { stdio: ['ignore', 'pipe', 'pipe'] })
     const out = createWriteStream(`${path}.tmp`)

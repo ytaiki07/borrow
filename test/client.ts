@@ -4,7 +4,18 @@ import type { Target } from './targets/types.ts'
 
 import { session, type Reply, type Session } from './session.ts'
 
-export type Token = 'admin' | 'a1' | 'a2' | 'ci'
+// The names and roles the tests connect as. The server takes them on trust, as git takes
+// user.name: there is no authentication of its own.
+export const PEOPLE = {
+  admin: { role: 'admin', name: 'admin' },
+  a1: { role: 'agent', name: 'agent-1' },
+  a2: { role: 'agent', name: 'agent-2' },
+  ci: { role: 'checker', name: 'ci' },
+} as const
+
+export type Token = keyof typeof PEOPLE
+
+export const as = (who: Token): Record<string, string> => ({ 'borrow-name': PEOPLE[who].name, 'borrow-role': PEOPLE[who].role })
 
 export async function hashOf(data: string | Uint8Array): Promise<string> {
   const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data
@@ -12,10 +23,8 @@ export async function hashOf(data: string | Uint8Array): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-export function objects(repoPath: string, method: string, hash: string, body?: string | Uint8Array, token: Token | null = 'a1', target: Target = defaultTarget) {
-  const headers: Record<string, string> = {}
-  if (token) headers.authorization = `Bearer ${token}`
-  return target.request(`${repoPath}/objects/${hash}`, { method, headers, body })
+export function objects(repoPath: string, method: string, hash: string, body?: string | Uint8Array, target: Target = defaultTarget) {
+  return target.request(`${repoPath}/objects/${hash}`, { method, body })
 }
 
 export const lines = (n: number, prefix = 'line') => Array.from({ length: n }, (_, i) => `${prefix} ${i + 1}\n`).join('')
@@ -52,13 +61,13 @@ export class Repo {
 
   async put(data: string | Uint8Array): Promise<string> {
     const hash = await hashOf(data)
-    const res = await objects(this.path, 'PUT', hash, data, 'a1', this.target)
+    const res = await objects(this.path, 'PUT', hash, data, this.target)
     if (res.status !== 200) throw new Error(`put failed: ${res.status}`)
     return hash
   }
 
   async text(hash: string): Promise<string> {
-    return (await objects(this.path, 'GET', hash, undefined, 'a1', this.target)).text()
+    return (await objects(this.path, 'GET', hash, undefined, this.target)).text()
   }
 
   connection(token: Token): Promise<Session> {

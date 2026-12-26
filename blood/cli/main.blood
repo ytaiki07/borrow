@@ -6,7 +6,6 @@ priv fn run(argv: [str]) -> u8
     if argv.len() == 0 { fail usage(USAGE) }
     let cmd = argv[0].clone()
     let rest = argv[1..argv.len()]
-    if cmd == "login" { return cmd_login(rest)? }
     if cmd == "clone" { return cmd_clone(rest)? }
     if cmd == "init" { return cmd_init(rest)? }
     if cmd == "status" { return cmd_status(rest)? }

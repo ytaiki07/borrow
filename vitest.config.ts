@@ -2,17 +2,10 @@ import { cloudflareTest } from '@cloudflare/vitest-plugin'
 import { resolve } from 'node:path'
 import { defineConfig } from 'vitest/config'
 
-const TOKENS = JSON.stringify({
-  admin: { role: 'admin', name: 'admin' },
-  a1: { role: 'agent', name: 'agent-1' },
-  a2: { role: 'agent', name: 'agent-2' },
-  ci: { role: 'checker', name: 'ci' },
-})
-
 const targetOf = (name: 'workers' | 'net') => ({ alias: { '#target': resolve(import.meta.dirname, `test/targets/${name}.ts`) } })
 
 const workers = (timing: { LEASE_MS: string; MAX_BORROW_MS: string }) =>
-  cloudflareTest({ wrangler: { configPath: './test/host/wrangler.jsonc' }, miniflare: { bindings: { TOKENS, ...timing } } })
+  cloudflareTest({ wrangler: { configPath: './test/host/wrangler.jsonc' }, miniflare: { bindings: { ...timing } } })
 
 const normal = workers({ LEASE_MS: '600000', MAX_BORROW_MS: '6000000' })
 
