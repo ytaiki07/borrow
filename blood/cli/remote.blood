@@ -1,0 +1,215 @@
+namespace bcli
+
+pub fn credentials_file() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) {
+        if x.len() > 0 { return "$x/borrow/credentials.json" }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "$home/.config/borrow/credentials.json"
+}
+
+pub fn read_credentials() -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let file = credentials_file()
+    let exists = try { std.sys.Fs.exists(file)? } catch { _ => false }
+    if !exists { return std.json.object().finish() }
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => fail oops("cannot read $file") }
+    let .Some(v) = jparse(text) else { fail oops("$file is not JSON") }
+    if !(v is .Object { .. }) { fail oops("$file is not a JSON object") }
+    v
+}
+
+pub fn save_token(server: str, token: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let file = credentials_file()
+    let all = read_credentials()?
+    let o = std.json.object()
+    if all is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != server { o.push(keys[i], values[i]) }
+        }
+    }
+    o.push(server, jstr(token))
+    let dir = try { std.path.parent(file)? } catch { _ => "." }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_fail(e) }
+    let text = jtext_of(o.finish())
+    text.push("\n")
+    // Written to a new file with mode 600, then moved over the old one.
+    let tmp = "$file.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.Truncate, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    } catch { e => fail io_fail(e) }
+    try { std.sys.Fs.rename(tmp, file)? } catch { e => fail io_fail(e) }
+    file
+}
+
+// BORROW_TOKEN wins; otherwise the token saved by `borrow login` for that server.
+pub fn token_for(server: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    if std.sys.Env.var("BORROW_TOKEN") is .Some(t) {
+        if t.len() > 0 { return t }
+    }
+    if jtext(read_credentials()?, server) is .Some(t) {
+        if t.len() > 0 { return t }
+    }
+    fail oops("no token for $server: run `borrow login $server` or set BORROW_TOKEN")
+}
+
+pub struct Remote {
+    address: Address,
+    token: str,
+}
+
+pub fn Remote.of(url: str) -> Remote needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    let address = parse_address(url)?
+    let token = token_for(address.server)?
+    Remote { address, token }
+}
+
+priv fn hex(bytes: [u8; 32]) -> str {
+    std.enc.hex_32(bytes)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    hex(std.crypto.sha256(data))
+}
+
+priv fn fetch_fail(what: str, e: http.ClientError) -> Fail {
+    oops("$what: $e")
+}
+
+pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails { Fail } {
+    let url = "${r.address.url}/objects/$hash"
+    let req = try { http.ClientRequest.get(url).with_bearer(r.token)?.with_max_response_bytes(200_000_000) } catch { _ => fail oops("bad token") }
+    let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not download ${hash[0..12]}", e) }
+    if resp.status == 401 { fail oops("the server did not accept the token") }
+    if resp.status != 200 { fail oops("could not download ${hash[0..12]}: HTTP ${resp.status}") }
+    if sha256_hex(resp.body.view_of()) != hash { fail oops("the server sent content that does not match $hash") }
+    resp.body
+}
+
+pub fn Remote.put(r: Remote, data: [u8]) -> str needs { http.Client } fails { Fail } {
+    let hash = sha256_hex(data)
+    let url = "${r.address.url}/objects/$hash"
+    let req = try { http.ClientRequest.put(url).with_bearer(r.token)?.with_bytes_body(data.to_vec()) } catch { _ => fail oops("bad token") }
+    let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not upload ${hash[0..12]}", e) }
+    if resp.status == 401 { fail oops("the server did not accept the token") }
+    if resp.status == 413 { fail oops("a file is larger than the server accepts (${data.len()} bytes)") }
+    if resp.status != 200 { fail oops("could not upload ${hash[0..12]}: HTTP ${resp.status}") }
+    hash
+}
+
+pub struct Reply {
+    status: u64,
+    body: std.json.Value,
+}
+
+// One WebSocket connection to a repository. Notices (messages with `event`) that arrive while
+// waiting for a reply are kept in `events` until someone asks for them.
+pub struct Session {
+    conn: http.WsConn,
+    next: u64,
+    events: Vec<std.json.Value>,
+}
+
+priv fn ws_url(url: str) -> str {
+    if url.starts_with("https://") { "wss://${url[8..url.len()]}" } else { "ws://${url[7..url.len()]}" }
+}
+
+pub fn Session.open(r: Remote) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fail } {
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${r.token}")]
+    let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+    let conn = try { http.WsConn.connect(ws_url(r.address.url), headers.view_of(), .None, cfg)? } catch {
+        e => {
+            let text = "$e"
+            if text.contains("401") { fail oops("the server did not accept the token") }
+            fail oops("could not connect to ${r.address.url}: $text")
+        },
+    }
+    Session { conn, next: 1, events: [] }
+}
+
+pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Session { conn, next: _, events: _ } = move s
+    http.WsConn.close(move conn, http.WsClose.normal(), 1000)
+}
+
+// The next message from the server, or none when `ms` pass first.
+priv fn Session.read(mut s: Session, ms: u64) -> Option<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {
+    let deadline = http.read_deadline(std.sys.Clock.now(), ms)
+    loop {
+        let ev = try { s.conn.next_event(deadline)? } catch {
+            e => {
+                let text = "$e"
+                if text.contains("timeout") || text.contains("Timeout") || text.contains("timed out") { return .None }
+                fail oops("the connection to the server was lost ($text)")
+            },
+        }
+        match move ev {
+            .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => {
+                if jparse(t) is .Some(v) { return .Some(v) }
+            },
+            .Some(http.WsEvent.Closed(_)) | .None => fail oops("the server closed the connection"),
+            .Some(_) => (),
+        }
+    }
+}
+
+pub fn Session.send(mut s: Session, kind: str, move fields: std.json.ObjectBuilder) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {
+    let req = "r"
+    std.text.push_u64(mut req, s.next)
+    s.next = s.next + 1
+    fields.push("type", jstr(kind))
+    fields.push("req", jstr(req))
+    let want: Option<str> = .Some(req.clone())
+    let reply_kind: Option<str> = .Some("reply")
+    let text = jtext_of(fields.finish())
+    let deadline = http.read_deadline(std.sys.Clock.now(), 10_000)
+    try { s.conn.send_text(text, deadline)? } catch { e => fail oops("could not send to the server: $e") }
+    loop {
+        let .Some(m) = s.read(60_000)? else { fail oops("the server did not answer $kind") }
+        if jtext(m, "type") == reply_kind && jtext(m, "req") == want {
+            let status = jint(m, "status") ?? 0
+            let body = jget(m, "body") ?? std.json.Value.Null
+            return Reply { status, body }
+        }
+        if jget(m, "event") is .Some(_) { s.events.push(m) }
+    }
+}
+
+// A reply that must be 200; anything else becomes the reason.
+pub fn Session.must(mut s: Session, kind: str, move fields: std.json.ObjectBuilder) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {
+    let r = s.send(kind, move fields)?
+    if r.status != 200 { fail refusal(kind, r) }
+    r.body
+}
+
+pub fn refusal(what: str, r: Reply) -> Fail {
+    let reason = jtext(r.body, "reason") ?? "status ${r.status}"
+    if r.status == 403 { return oops("$what: this token's role is not allowed to do that ($reason)") }
+    let detail = if jget(r.body, "detail") is .Some(d) { " ${jtext_of(d)}" } else { "" }
+    oops("$what refused: $reason$detail")
+}
+
+// Waits for a notice that `wanted` accepts, sending a heartbeat for `task` every few seconds so
+// the lease does not run out meanwhile.
+pub fn Session.wait_event(mut s: Session, task: str, wanted: std.json.Value -> bool) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {
+    loop {
+        let i: u64 = 0
+        while i < s.events.len() {
+            if wanted(s.events[i]) { return s.events[i].clone() }
+            i = i + 1
+        }
+        if s.read(5_000)? is .Some(m) {
+            if jget(m, "event") is .Some(_) { s.events.push(m) }
+        } else {
+            let hb = std.json.object()
+            hb.push("task", jstr(task))
+            let _ = s.send("heartbeat", move hb)?
+        }
+    }
+}

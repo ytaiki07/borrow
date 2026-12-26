@@ -119,7 +119,9 @@ describe('pushing', () => {
     const repo = await Repo.create({ 'a.txt': lines(4) })
     const one = await cloned(repo, 'a1')
     const two = await cloned(repo, 'a2')
-    const holder = spawn('bun', [join(import.meta.dirname, '../../src/vm/main.ts'), 'hold', 'a.txt#L2-2'], {
+    const other = process.env.BORROW_CLI
+    const [file, args] = other ? [other, ['hold', 'a.txt#L2-2']] : ['bun', [join(import.meta.dirname, '../../src/vm/main.ts'), 'hold', 'a.txt#L2-2']]
+    const holder = spawn(file, args, {
       cwd: one,
       env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') },
     })

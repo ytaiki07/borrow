@@ -1,0 +1,60 @@
+namespace bcli
+
+priv fn run(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    if argv.len() == 0 { fail usage(USAGE) }
+    let cmd = argv[0].clone()
+    let rest = argv[1..argv.len()]
+    if cmd == "login" { return cmd_login(rest)? }
+    if cmd == "clone" { return cmd_clone(rest)? }
+    if cmd == "init" { return cmd_init(rest)? }
+    if cmd == "status" { return cmd_status(rest)? }
+    if cmd == "diff" { return cmd_diff(rest)? }
+    if cmd == "pull" { return cmd_pull(rest)? }
+    if cmd == "push" { return cmd_push(rest)? }
+    if cmd == "hold" { return cmd_hold(rest)? }
+    if cmd == "restore" { return cmd_restore(rest)? }
+    if cmd == "log" { return cmd_log(rest)? }
+    if cmd == "pointers" { return cmd_pointers(rest)? }
+    if cmd == "switch" { return cmd_switch(rest)? }
+    if cmd == "remote" { return cmd_remote(rest)? }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        say(USAGE)
+        return 0
+    }
+    fail usage(USAGE)
+}
+
+priv fn report(move r: Result<u8, Fail>) -> u8 needs { std.sys.Stdio } {
+    match move r {
+        .Ok(code) => code,
+        .Err(Fail { msg, code }) => {
+            std.sys.Stdio.eprintln("borrow: $msg")
+            code
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        let fetch = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        // SSL_CERT_FILE replaces the system's trust roots, as it does for OpenSSL.
+        if std.sys.Env.var("SSL_CERT_FILE") is .Some(file) {
+            let pem = std.bytes.Bytes.new()
+            let read_ok = try { std.sys.Fs.read_into(file, mut pem)?; true } catch { _ => false }
+            if !read_ok {
+                std.sys.Stdio.eprintln("borrow: cannot read SSL_CERT_FILE $file")
+                return 1
+            }
+            provide { bcli.PemRoots(move pem), http.DnsLookup, http.ClientFetch(fetch) } {
+                report(try { run(argv.view_of())? })
+            }
+        } else {
+            provide { http.DnsLookup, http.ClientFetch(fetch) } {
+                report(try { run(argv.view_of())? })
+            }
+        }
+    }
+}

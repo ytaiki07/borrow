@@ -1,0 +1,65 @@
+namespace bcli
+
+// Small helpers for the JSON messages the server speaks.
+
+pub fn jstr(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn jnum(n: u64) -> std.json.Value {
+    let t = ""
+    std.text.push_u64(mut t, n)
+    .Number { value: std.json.Number { text: t } }
+}
+
+pub fn jbool(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+pub fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(v.get(key)?) } catch { NotFound { .. } => .None }
+}
+
+pub fn jtext(v: std.json.Value, key: str) -> Option<str> {
+    if jget(v, key) is .Some(x) {
+        if x is .Str { value } { return .Some(value.clone()) }
+    }
+    .None
+}
+
+pub fn jnum_of(v: std.json.Value) -> Option<u64> {
+    if v is .Number { value } {
+        return try { .Some(std.num.parse_u64(value.text)?) } catch { _ => .None }
+    }
+    .None
+}
+
+pub fn jint(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(x) = jget(v, key) else { return .None }
+    jnum_of(x)
+}
+
+// An object of path -> hash (a version's files, a set of changes).
+pub fn jfiles(v: std.json.Value) -> std.OrderedMap<str, str> {
+    let out = std.OrderedMap.new<str, str>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i] is .Str { value } { out.insert(keys[i].clone(), value.clone()) }
+        }
+    }
+    out
+}
+
+pub fn jobject_of_files(files: std.OrderedMap<str, str>) -> std.json.Value {
+    let o = std.json.object()
+    files.for_each { k, v => o.push(k, jstr(v)) }
+    o.finish()
+}
+
+pub fn jtext_of(v: std.json.Value) -> str {
+    std.text.show(v)
+}
+
+pub fn jparse(s: str) -> Option<std.json.Value> {
+    try { .Some(std.json.decode_value_bytes(std.bytes.of_str(s).view_of(), 64)?) } catch { std.json.Bad { .. } => .None }
+}

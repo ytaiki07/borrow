@@ -48,10 +48,12 @@ describe('the client refuses what it cannot do', () => {
     expect(r.output).toContain('no token for http://127.0.0.1:1')
   })
 
-  test('a token the server does not know is reported as such', async () => {
+  test('a token the server does not know is reported as such, and the refused clone leaves no directory', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const r = await cli(await dir(), ['clone', url(repo)], { BORROW_TOKEN: 'nobody' })
+    const d = await dir()
+    const r = await cli(d, ['clone', url(repo), 'wc'], { BORROW_TOKEN: 'nobody' })
     expect([r.code, r.output.includes('did not accept the token')]).toEqual([1, true])
+    await expect(readFile(join(d, 'wc'))).rejects.toThrow('ENOENT')
   })
 
   test('commands that need a working copy say so outside one', async () => {

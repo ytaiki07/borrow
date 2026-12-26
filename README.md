@@ -15,7 +15,7 @@ browser-runtime の `packages/borrow` を一般化したもの。作業領域（
 | `src/workers/`  | Workers の土台。Worker の入口（`index.ts`）、`Host` を DO の SQLite と alarm と Hibernation の WebSocket で満たす DO（`repo.ts`）、R2（`r2.ts`）  |
 | `src/cli/`      | git のように手元の作業コピーで使うコマンド（`clone`・`push`・`pull` など）。作業コピーの状態は `.borrow/` に置き、借用と統合はサーバーの WebSocket の口をそのまま使う |
 | `src/vm/`       | VM の土台。Bun のサーバー（`server.ts`）、リポジトリごとの SQLite とタイマーの alarm（`registry.ts`）、ディスクの中身（`fs-bucket.ts`）、トークン（`tokens.ts`）、バックアップ（`backup.ts`）、コマンド（`main.ts`） |
-| `blood/`        | [Blood](https://github.com/anomalyco/blood) で書いた純粋な計算。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`wasm/` がそれを WebAssembly として外に出す口。`src/core/regions.ts` が読み込んで本体から呼ぶ（Workers も Bun も同じ `.wasm`） |
+| `blood/`        | [Blood](https://github.com/anomalyco/blood) で書いた部分。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`wasm/` がそれを WebAssembly として外に出す口で、`src/core/regions.ts` が読み込んで本体から呼ぶ（Workers も Bun も同じ `.wasm`）。`cli/` が手元用のコマンドで、同じ `core` をネイティブで使う |
 | `proofs/`       | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                             |
 | `spec/`         | TLA+ の仕様。借用・統合・凍結・ポインターの移動・リース切れを状態遷移として書き、TLC で検査する                                                 |
 | `test/`         | 境界値と、受け付けてはいけない入力・状態だけを確かめる。`test/vm/` は VM だけのもの（起動を断る設定、トークンの管理、バックアップを断る場合）    |
@@ -42,7 +42,8 @@ bun run test
 
 - `bun run test`：Blood の core を WebAssembly にビルドし、Workers（unit・e2e・e2e-timing）と VM（unit-vm・e2e-vm）のテストを流す。片方だけなら `test:workers` か `test:vm`
 - `bun run check:proofs`：Lean の証明をビルドし、表を作り直し（コミット済みの表と食い違えば失敗）、Blood の実装と突き合わせる
-- `cd blood && blood test`：Blood の core のテスト（Lean の表とは別の、境界の例）
+- `bun run test:blood`：Blood のテスト（core の境界の例と、コマンドの URL・除外の規則）
+- `bun run test:cli`：Blood 版のコマンドを作り、コマンドのテスト（`test/vm/cli.test.ts`・`e2e/vm/cli.test.ts`）をそれに対して流す。`BORROW_CLI` に実行ファイルを渡すと、ほかの版でも同じテストを流せる
 - `bun run check:spec`：TLC で仕様の安全性（`Borrow.cfg`）と活性（`Liveness.cfg`）を検査する
 - `bun run check`：型検査・テスト・証明・仕様をまとめて行う
 - `bun run deploy`：Cloudflare にデプロイする（`wrangler login` と R2 のバケット `borrow-objects` が要る）
@@ -122,7 +123,12 @@ docker exec borrow borrow token add admin admin
 
 ## コマンドで使う（git のように）
 
-API を直接話さなくても、`borrow` の実行ファイルで手元のディレクトリを作業コピーにして使える。git と違って競合を後で直すのではなく、`push` のときに「自分が変えた行だけ」を借りてから統合するので、ほかの人と同じ行を変えていればその場で断られる。違う行なら、古い版から変えたものでもサーバーが今の版に差し込む。
+API を直接話さなくても、`borrow` のコマンドで手元のディレクトリを作業コピーにして使える。コマンドは git と同じように、手元の 1 つの実行ファイルをダウンロードして使う。サーバー（Workers か VM）はホスティングだけを受け持つ。
+
+- **`dist/client/borrow`**：[Blood](https://github.com/anomalyco/blood) で書いた手元用のコマンド（`blood/cli`、約 2 MB のネイティブの実行ファイル）。`bun run build:cli` で作る。https と wss には Blood の TLS 1.3 を使う。**Blood の TLS と暗号はまだ監査されていない（Blood 自身が本番では使わないよう書いている）ので、トークンを送る経路として扱うときはこの点を承知のうえで使う**。社内の CA などで署名した証明書のサーバーには、`SSL_CERT_FILE` にその PEM を渡す（システムの信頼するルートの代わりになる）
+- **`dist/borrow`**：サーバーの実行ファイル（Bun）にも同じコマンドが入っている（`src/cli/`）。作業コピーの形は同じなので、どちらで作った作業コピーにも、もう片方を使える
+
+git と違って競合を後で直すのではなく、`push` のときに「自分が変えた行だけ」を借りてから統合するので、ほかの人と同じ行を変えていればその場で断られる。違う行なら、古い版から変えたものでもサーバーが今の版に差し込む。
 
 ```sh
 echo "<agent-token>" | borrow login https://borrow.example.com   # トークンを ~/.config/borrow/credentials.json に置く（BORROW_TOKEN でもよい）
@@ -145,7 +151,7 @@ borrow log                                                        # ポインタ
 | `borrow diff [<パス>...]` | 変更した行（文脈の行は付けない） |
 | `borrow pull` | ポインターの最新の版に手元をそろえる。手元でも変えたファイルがサーバーでも変わっていたら、何も書き換えずに断る |
 | `borrow push [-m <メッセージ>] [--wait]` | 変えたテキストファイルは変えた行だけを、新しいファイル・消したファイル・バイナリはファイルごとに `&mut` で借り、統合して返す。ほかのタスクが持っていれば断る（`--wait` なら返されるのを待つ）。条件の検査や凍結で待つときは、ハートビートを送りながら結果を待つ |
-| `borrow hold <領域>... [--wait]` | 編集の前に領域（`src/a.ts`、`src/a.ts#L10-20`、ディレクトリ）を借りて持ち続ける。前に出したまま動かし、同じ作業コピーの `push` が統合すると終わる。Ctrl-C で返す |
+| `borrow hold <領域>... [--wait]` | 編集の前に領域（`src/a.ts`、`src/a.ts#L10-20`、ディレクトリ）を借りて持ち続ける。前に出したまま動かし、同じ作業コピーの `push` が統合すると終わる。Ctrl-C で止めると、Bun 版はその場で返し、Blood 版はリース（`LEASE_MS`）が切れたときに返る |
 | `borrow restore <パス>...` | 手元の変更を捨てて、手元の版の中身に戻す（新しく作ったファイルは触らない） |
 | `borrow log [-n <数>]` | ポインターの版を新しい順に（`*` が手元の版） |
 | `borrow pointers` | ポインターの一覧 |
@@ -281,4 +287,5 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 - VM の土台は 1 台で動く。複数台に分けたり、別の台に写し続けたりすることはまだしない（バックアップを取って戻すだけ）
 - VM の土台は起動のときにすべてのリポジトリを開く。リポジトリが数万を超えるような使い方はまだ考えていない
 - Docker のイメージは、このリポジトリの検証（`bun run check`）では作っていない
+- Blood 版のコマンドは Ctrl-C を受け取らないので、`hold` や `push --wait` を止めたときの借用と待ちは、リースが切れるまで残る
 - コマンドの `push` は、同じ行を変えた相手とのマージを手伝わない（断って、どの行かを示すだけ）。シンボリックリンクと、サーバーが受け付けないパス（`#` を含むものなど）は追わない

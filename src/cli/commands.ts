@@ -181,11 +181,12 @@ async function clone(io: Io, argv: string[]) {
   const remote = await remoteOf(io, p.args[0]!)
   const dir = resolve(io.cwd, p.args[1] ?? remote.address.repo)
   if (!(await emptyDir(dir))) throw new CliError(`${dir} already exists and is not empty`)
-  await mkdir(dir, { recursive: true })
+  // Ask the server first, so a refused clone leaves no empty directory behind.
   const { version, files } = await withConnection(remote, async (c) => {
     const { version } = await c.must<{ version: number }>('pointer', { pointer })
     return { version, files: await versionFiles(c, version) }
   })
+  await mkdir(dir, { recursive: true })
   const w = await Workdir.create(dir, { url: remote.address.url, pointer, version, files: {}, task: newTask() })
   await checkout(w, remote, files, {})
   w.state.files = files

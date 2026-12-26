@@ -1,0 +1,21 @@
+namespace bcli
+
+// Every way a command can stop: what to tell the person, and the exit status (2 for a usage
+// error, 1 otherwise).
+@derive(Show)
+pub struct Fail {
+    msg: str,
+    code: u8 = 1,
+}
+
+pub fn usage(msg: str) -> Fail {
+    Fail { msg: msg.clone(), code: 2 }
+}
+
+pub fn oops(msg: str) -> Fail {
+    Fail { msg: msg.clone(), code: 1 }
+}
+
+pub fn io_fail(e: std.sys.IoError) -> Fail {
+    oops("${e}")
+}
