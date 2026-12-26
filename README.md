@@ -123,7 +123,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `condition`     | admin   | `{ pointer \| tag, check, remove? }`                                                                                                       |
 | `version`       | 誰でも  | `{ version }`。版とその木。統合のときに `message` を付けていれば、それも返す                                                               |
 | `tree`          | 誰でも  | `{ hash }`                                                                                                                                 |
-| `log`           | 誰でも  | `{ after? }`。状態を変えた出来事の記録（TLA+ の仕様とのトレースの突き合わせに使う）                                                         |
+| `log`           | 誰でも  | `{ after?, limit? }`。1 回に最大 1000 件で、続きは最後の `seq` を `after` に渡して読む。状態を変えた出来事の記録（TLA+ の仕様とのトレースの突き合わせに使う）                                                         |
 | `open`          | agent   | `{ task }` でタスクを開く（リースを取る）                                                                                                  |
 | `task`          | agent   | `{ task }`。持っている借用・待っている借用・待っている統合                                                                                 |
 | `heartbeat`     | agent   | `{ task }`。リースを延ばす。借用・統合・返却でも延びる                                                                                     |

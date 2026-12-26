@@ -7,11 +7,13 @@ import { violation, type Entry } from './trace.ts'
 // (see test/trace.ts). Runs before test/setup.ts closes the connections.
 afterEach(async () => {
   for (const repo of usedRepos.splice(0)) {
-    const r = await repo.send('admin', 'log').catch(() => undefined)
-    if (!r || r.status !== 200 || !Array.isArray(r.body)) continue
-    const log = (r.body as { seq: number; at: number; kind: string; data: string | Record<string, any> }[]).map(
-      (e): Entry => ({ ...e, data: typeof e.data === 'string' ? JSON.parse(e.data) : e.data }),
-    )
+    const log: Entry[] = []
+    for (;;) {
+      const r = await repo.send('admin', 'log', { after: log.at(-1)?.seq ?? 0 }).catch(() => undefined)
+      if (!r || r.status !== 200 || !Array.isArray(r.body) || r.body.length === 0) break
+      for (const e of r.body as { seq: number; at: number; kind: string; data: string | Record<string, any> }[])
+        log.push({ ...e, data: typeof e.data === 'string' ? JSON.parse(e.data) : e.data })
+    }
     expect(violation(log), repo.path).toBeUndefined()
   }
 })
