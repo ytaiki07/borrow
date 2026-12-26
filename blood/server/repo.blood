@@ -400,6 +400,7 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
     }
     if kind == "borrow" { return borrow(c, caller, task, m)? }
     if kind == "cancel" { return ok(cancel_wait(caller, task, req_int(field(m, "wait"), "wait")?)?) }
+    if kind == "withdraw" { return ok(withdraw(caller, task, req_str(field(m, "op"), "op")?)?) }
     if kind == "release" {
         touch(c, caller, task)?
         let pointer: Option<str> = as_str(field(m, "pointer"))

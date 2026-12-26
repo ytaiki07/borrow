@@ -496,6 +496,19 @@ pub fn list_pending() -> str needs { bhost.Host } fails { Broken } {
     ja(items.view_of())
 }
 
+// Takes back a waiting integration of the caller's own task. It is settled as rejected
+// (withdrawn), so a resend with the same op answers that, and the borrows stay with the task.
+pub fn withdraw(caller: Caller, task: str, op: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let _ = own_task(caller.name, task)?
+    let .Some(row) = one("SELECT * FROM pending WHERE task = ? AND op = ?", [atext(task), atext(op)])? else { fail refuse(404, "no-such-pending") }
+    let p = Pending.from_row(row)
+    exec("DELETE FROM pending WHERE id = ?", [aint(p.id)])?
+    let outcome = Outcome.rejected("withdrawn", .None)
+    remember_outcome(task, op, outcome)?
+    log("settle", jo([("op", jq(op)), ("task", jq(task)), ("outcome", jq(outcome.status))]))?
+    outcome.json
+}
+
 pub fn approve(id: i64) -> Outcome needs { bhost.Host } fails { Refusal, Need, Broken } {
     let .Some(row) = one("SELECT * FROM pending WHERE id = ?", [aint(id)])? else { fail refuse(404, "no-such-pending") }
     let p = Pending.from_row(row)
