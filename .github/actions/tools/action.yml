@@ -1,0 +1,38 @@
+name: tools
+description: Installs Blood (and, for the full check, Lean, Java and TLA+) the way the README does.
+
+inputs:
+  proofs:
+    description: Also install Lean, Java and the TLA+ tools.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@v2
+    - name: Clang and wasm-ld
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -q && sudo apt-get install -yq clang lld
+    - name: Blood
+      shell: bash
+      run: |
+        version="$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' blood/workspace.blood)"
+        curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
+        sh "$RUNNER_TEMP/install.sh" --version "$version"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        cd blood && "$HOME/.blood/bin/blood" pkg fetch
+    - uses: actions/setup-java@v4
+      if: inputs.proofs == 'true'
+      with:
+        distribution: temurin
+        java-version: "21"
+    - name: Lean and TLA+
+      if: inputs.proofs == 'true'
+      shell: bash
+      run: |
+        curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+        mkdir -p "$HOME/.local/opt/tlaplus"
+        curl -fsSL -o "$HOME/.local/opt/tlaplus/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+        echo "JAVA=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"

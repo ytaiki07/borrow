@@ -24,7 +24,15 @@
 - **中身の置き場**（`bh_io`・`bh_put`）：キーの頭で一覧できるもの（R2・S3・ディスクなど）。WebAssembly からは待てないので、1 回の呼び出しは「試み」になる。まだ持っていない中身を求められたら（`-1`）、その試みの SQLite への書き込みを巻き戻し、求められたものを取ってきて同じ呼び出しをやり直す。置いてと頼まれた中身は、コミットの前に置く
 - **終わったあとにすること**（`bh_effect`）：応答・リポジトリへの転送・接続への送信・切断・次の alarm の時刻・中身の削除。コミットしてから、この順に行う
 
-呼ぶのは `bw_fetch`（HTTP の要求）、`bw_admit`（WebSocket を受け入れてよいか）、`bw_message`（届いたメッセージ）、`bw_alarm`（決めた時刻が来た）、`bw_init`（リポジトリを開いたとき）。テストが使う `test/host/`（Cloudflare の Durable Object と R2 で満たしたもの）が例になる。
+呼ぶのは `bw_fetch`（HTTP の要求）、`bw_admit`（WebSocket を受け入れてよいか）、`bw_message`（届いたメッセージ）、`bw_alarm`（決めた時刻が来た）、`bw_init`（リポジトリを開いたとき）。
+
+テストが使う `test/host/`（約 400 行、配るものではない）が、これを workerd の Durable Object と R2 で満たした例になる。自分の環境に置くときは、ここを写して置き換えるとよい。
+
+- `main.ts`：HTTP の要求を `bw_fetch` に渡し、WebSocket の要求をリポジトリに転送する
+- `durable.ts`：1 つのリポジトリ。SQLite・接続・alarm を持ち、`bw_init`・`bw_admit`・`bw_message`・`bw_alarm` を呼ぶ
+- `host.ts`：試みのやり直し（`drive`）、求められた中身を取ってくるところ（`fulfil`）、終わったあとにすること
+
+ビルドしたものは [Releases](https://github.com/ytaiki07/borrow/releases) にも置く（`v` で始まるタグを打つと `.github/workflows/release.yml` が作る）。`borrow.wasm` と、Linux（x86_64・arm64）と macOS（arm64）のコマンド、`SHA256SUMS`。
 
 ### 誰がつないでいるか
 
@@ -48,7 +56,7 @@ git のサーバーと同じく、サーバーは誰も認証しない。つな�
 
 ## コマンドで使う（git のように）
 
-手元用のコマンド `dist/client/borrow`（`blood/cli`、ネイティブの実行ファイル）で、手元のディレクトリを作業コピーにする。`bun run build:cli` で作る。
+手元用のコマンド `borrow`（`blood/cli`、ネイティブの実行ファイル）で、手元のディレクトリを作業コピーにする。Releases から取るか、`bun run build:cli` で `dist/client/borrow` に作る。
 
 名前は `BORROW_NAME`、なければログイン名（`USER`）で名乗る。`init` は `admin`、ほかは `agent` として送る。https と wss には Blood の TLS 1.3 を使うが、**Blood の TLS と暗号はまだ監査されていない**。社内の CA で署名したサーバーには、`SSL_CERT_FILE` にその PEM を渡す。
 
@@ -208,7 +216,7 @@ bun run check
 - `bun run test:blood`・`bun run test:cli`：Blood のテストと、コマンドのテストだけ（`BORROW_CLI` でほかの実行ファイルにも使える）
 - `bun run check:proofs`：Lean の証明をビルドし、証明済みのモデルの表を作り直して Blood の実装と突き合わせる
 - `bun run check:spec`：TLC で `Borrow.cfg`（安全性）と `Liveness.cfg`（活性）を検査する
-- `bun run check`：型検査・テスト・証明・仕様をまとめて行う
+- `bun run check`：型検査・テスト・証明・仕様をまとめて行う。GitHub Actions（`.github/workflows/check.yml`）が push と pull request のたびに流す
 
 ## 検証
 
