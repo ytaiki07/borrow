@@ -387,6 +387,7 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
     }
     if kind == "destroy" {
         need_admin(caller)?
+        if !c.settings.allow_destroy { fail refuse(403, "destroy-disabled") }
         if as_str(field(m, "confirm")) != .Some("destroy") { fail refuse(400, "confirm-required") }
         return ok(destroy()?)
     }
