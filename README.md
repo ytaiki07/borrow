@@ -24,7 +24,15 @@
 - **中身の置き場**（`bh_io`・`bh_put`）：キーの頭で一覧できるもの（R2・S3・ディスクなど）。WebAssembly からは待てないので、1 回の呼び出しは「試み」になる。まだ持っていない中身を求められたら（`-1`）、その試みの SQLite への書き込みを巻き戻し、求められたものを取ってきて同じ呼び出しをやり直す。置いてと頼まれた中身は、コミットの前に置く
 - **終わったあとにすること**（`bh_effect`）：応答・リポジトリへの転送・接続への送信・切断・次の alarm の時刻・中身の削除。コミットしてから、この順に行う
 
-呼ぶのは `bw_fetch`（HTTP の要求）、`bw_admit`（WebSocket を受け入れてよいか）、`bw_message`（届いたメッセージ）、`bw_alarm`（決めた時刻が来た）、`bw_init`（リポジトリを開いたとき）。テストが使う `test/host/`（Cloudflare の Durable Object と R2 で満たしたもの）が例になる。
+呼ぶのは `bw_fetch`（HTTP の要求）、`bw_admit`（WebSocket を受け入れてよいか）、`bw_message`（届いたメッセージ）、`bw_alarm`（決めた時刻が来た）、`bw_init`（リポジトリを開いたとき）。
+
+テストが使う `test/host/`（約 400 行、配るものではない）が、これを workerd の Durable Object と R2 で満たした例になる。自分の環境に置くときは、ここを写して置き換えるとよい。
+
+- `main.ts`：HTTP の要求を `bw_fetch` に渡し、WebSocket の要求をリポジトリに転送する
+- `durable.ts`：1 つのリポジトリ。SQLite・接続・alarm を持ち、`bw_init`・`bw_admit`・`bw_message`・`bw_alarm` を呼ぶ
+- `host.ts`：試みのやり直し（`drive`）、求められた中身を取ってくるところ（`fulfil`）、終わったあとにすること
+
+ビルドしたものは [Releases](https://github.com/ytaiki07/borrow/releases) にも置く（`v` で始まるタグを打つと `.github/workflows/release.yml` が作る）。`borrow.wasm` と、Linux（x86_64・arm64）と macOS（arm64）のコマンド、`SHA256SUMS`。
 
 ### 誰がつないでいるか
 
@@ -34,6 +42,8 @@ git のサーバーと同じく、サーバーは誰も認証しない。つな�
 - `borrow-role`：`agent`・`checker`・`admin` のどれか（省くと `agent`、ほかは `400` の `bad-role`）
 
 役割も名乗るだけなので、サーバーに届く人は誰でも `admin` として振る舞える（`destroy` も含む）。**誰が届くかは、置く人が前段（リバースプロキシ・VPN・ネットワークの制限など）で決める。** TLS もサーバーは持たないので、同じところで付ける。
+
+前段が人を確かめて、誰かをヘッダーで渡す（`X-Forwarded-User` など）なら、設定の `NAME_HEADER` にそのヘッダーの名前を入れる。サーバーは名前をそのヘッダーからだけ取り、`borrow-name` は見なくなるので、版に残る名前を偽れない。役割も前段が決めるなら `ROLE_HEADER` も入れる（入れなければ役割は `borrow-role` で名乗るまま）。どちらも、前段が受け取った要求にある同じヘッダーを消してから付ける前提。
 
 ### 設定
 
@@ -45,12 +55,14 @@ git のサーバーと同じく、サーバーは誰も認証しない。つな�
 | `MAX_BORROW_MS`    | `3600000`   | 借用を持っていられる長さ                   |
 | `GC_GRACE_MS`      | `86400000`  | `gc` が置いたばかりの中身を消さない猶予    |
 | `MAX_OBJECT_BYTES` | `104857600` | 1 つの中身の大きさの上限（超えると `413`） |
+| `NAME_HEADER`      | `borrow-name` | 名前を取るヘッダー（前段が付けるもの）     |
+| `ROLE_HEADER`      | `borrow-role` | 役割を取るヘッダー（前段が付けるもの）     |
 
 ## コマンドで使う（git のように）
 
-手元用のコマンド `dist/client/borrow`（`blood/cli`、ネイティブの実行ファイル）で、手元のディレクトリを作業コピーにする。`bun run build:cli` で作る。
+手元用のコマンド `borrow`（`blood/cli`、ネイティブの実行ファイル）で、手元のディレクトリを作業コピーにする。Releases から取るか、`bun run build:cli` で `dist/client/borrow` に作る。
 
-名前は `BORROW_NAME`、なければログイン名（`USER`）で名乗る。`init` は `admin`、ほかは `agent` として送る。https と wss には Blood の TLS 1.3 を使うが、**Blood の TLS と暗号はまだ監査されていない**。社内の CA で署名したサーバーには、`SSL_CERT_FILE` にその PEM を渡す。
+名前は `BORROW_NAME`、なければログイン名（`USER`）で名乗る。`init` は `admin`、ほかは `agent` として送る。前段が自分の資格情報を求めるときは、git の `http.extraHeader` と同じく `BORROW_EXTRA_HEADER`（`Name: value`）に入れると、すべての要求に付けて送る。https と wss には Blood の TLS 1.3 を使うが、**Blood の TLS と暗号はまだ監査されていない**。社内の CA で署名したサーバーには、`SSL_CERT_FILE` にその PEM を渡す。
 
 git と違って、`push` のときに自分が変えた行だけを借りてから統合する。同じ行をほかの人が変えていればその場で断られ、違う行なら古い版から変えたものでもサーバーが今の版に差し込む。
 
@@ -208,7 +220,7 @@ bun run check
 - `bun run test:blood`・`bun run test:cli`：Blood のテストと、コマンドのテストだけ（`BORROW_CLI` でほかの実行ファイルにも使える）
 - `bun run check:proofs`：Lean の証明をビルドし、証明済みのモデルの表を作り直して Blood の実装と突き合わせる
 - `bun run check:spec`：TLC で `Borrow.cfg`（安全性）と `Liveness.cfg`（活性）を検査する
-- `bun run check`：型検査・テスト・証明・仕様をまとめて行う
+- `bun run check`：型検査・テスト・証明・仕様をまとめて行う。GitHub Actions（`.github/workflows/check.yml`）が push と pull request のたびに流す
 
 ## 検証
 

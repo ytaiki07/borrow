@@ -11,16 +11,34 @@ pub fn own_name() -> str needs { std.sys.Env } fails { Fail } {
     fail oops("set BORROW_NAME to the name you work under")
 }
 
+// A header that BORROW_EXTRA_HEADER asks to send with every request, as git's http.extraHeader
+// does: "Name: value", for a proxy in front of the server that wants credentials of its own.
+pub fn extra_header() -> Option<(str, str)> needs { std.sys.Env } fails { Fail } {
+    let .Some(raw) = std.sys.Env.var("BORROW_EXTRA_HEADER") else { return .None }
+    if raw.trim() == "" { return .None }
+    let colon = try { raw.find(":")? } catch { std.NotFound { .. } => fail oops("BORROW_EXTRA_HEADER must look like \"Name: value\"") }
+    let name = raw[0..colon].trim()
+    let value = raw[colon + 1..raw.len()].trim()
+    if name == "" { fail oops("BORROW_EXTRA_HEADER must look like \"Name: value\"") }
+    .Some((name, value))
+}
+
 pub struct Remote {
     address: Address,
     name: str,
     // agent, or admin for commands that create repositories
     role: str,
+    extra: Option<(str, str)>,
 }
 
 pub fn Remote.of(url: str) -> Remote needs { std.sys.Env } fails { Fail } {
     let address = parse_address(url)?
-    Remote { address, name: own_name()?, role: "agent" }
+    Remote { address, name: own_name()?, role: "agent", extra: extra_header()? }
+}
+
+priv fn with_extra(move req: http.ClientRequest, r: Remote) -> http.ClientRequest fails { Fail } {
+    let .Some((name, value)) = r.extra.clone() else { return move req }
+    try { req.with_header(name, value)? } catch { _ => fail oops("BORROW_EXTRA_HEADER is not a header that can be sent") }
 }
 
 priv fn hex(bytes: [u8; 32]) -> str {
@@ -37,7 +55,7 @@ priv fn fetch_fail(what: str, e: http.ClientError) -> Fail {
 
 pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails { Fail } {
     let url = "${r.address.url}/objects/$hash"
-    let req = http.ClientRequest.get(url).with_max_response_bytes(200_000_000)
+    let req = with_extra(http.ClientRequest.get(url).with_max_response_bytes(200_000_000), r)?
     let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not download ${hash[0..12]}", e) }
     if resp.status != 200 { fail oops("could not download ${hash[0..12]}: HTTP ${resp.status}") }
     if sha256_hex(resp.body.view_of()) != hash { fail oops("the server sent content that does not match $hash") }
@@ -47,7 +65,7 @@ pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails {
 pub fn Remote.put(r: Remote, data: [u8]) -> str needs { http.Client } fails { Fail } {
     let hash = sha256_hex(data)
     let url = "${r.address.url}/objects/$hash"
-    let req = http.ClientRequest.put(url).with_bytes_body(data.to_vec())
+    let req = with_extra(http.ClientRequest.put(url).with_bytes_body(data.to_vec()), r)?
     let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not upload ${hash[0..12]}", e) }
     if resp.status == 413 { fail oops("a file is larger than the server accepts (${data.len()} bytes)") }
     if resp.status != 200 { fail oops("could not upload ${hash[0..12]}: HTTP ${resp.status}") }
@@ -77,6 +95,7 @@ priv fn ws_url(url: str) -> str {
 pub fn Session.open(r: Remote) -> Session
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fail } {
     let headers: Vec<(str, str)> = [("borrow-name", r.name.clone()), ("borrow-role", r.role.clone())]
+    if r.extra.clone() is .Some((name, value)) { headers.push((name, value)) }
     let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
     let conn = try { http.WsConn.connect(ws_url(r.address.url), headers.view_of(), .None, cfg)? } catch {
         e => {

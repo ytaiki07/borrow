@@ -248,7 +248,11 @@ pub fn bw_fetch(env: [u8], request: [u8]) -> i32 needs { bhost.Host } {
 // The settings `env` gives, as a `settings` effect, or an `invalid` effect with the reason.
 @export("bw_settings")
 pub fn bw_settings(env: [u8]) -> i32 needs { bhost.Host } {
-    let answer = try { bserver.jo([("t", bserver.jq("settings")), ("settings", bserver.read_settings(value_of(env))?.to_json())]) } catch {
+    let answer = try {
+        let settings = bserver.read_settings(value_of(env))?
+        let _ = bserver.read_identity(value_of(env))?
+        bserver.jo([("t", bserver.jq("settings")), ("settings", settings.to_json())])
+    } catch {
         bserver.SettingsError { message } => bserver.jo([("t", bserver.jq("invalid")), ("message", bserver.jq(message))]),
     }
     bserver.effect(answer)
