@@ -172,3 +172,23 @@ describe('destroying a repository', () => {
     expect((await repo.send('admin', 'init', { pointer: 'main', files: {} })).status).toBe(200)
   })
 })
+
+describe('withdrawing a waiting integration', () => {
+  test('the task can take back its own waiting integration, which then settles as withdrawn and keeps the borrows', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const q = await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' }, 'main', 'op-1')
+    expect(q.status).toBe(202)
+    await repo.task('a2', 't2')
+    expect((await repo.send('a2', 'withdraw', { task: 't2', op: 'op-1' })).body.reason).toBe('no-such-pending')
+    expect((await repo.send('a1', 'withdraw', { task: 't1', op: 'nope' })).status).toBe(404)
+    const w = await repo.send('a1', 'withdraw', { task: 't1', op: 'op-1' })
+    expect([w.status, w.body]).toEqual([200, { status: 'rejected', reason: 'withdrawn' }])
+    expect((await repo.send('ci', 'pending')).body).toEqual([])
+    expect((await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' }, 'main', 'op-1')).body).toEqual({ status: 'rejected', reason: 'withdrawn' })
+    expect((await repo.send('a1', 'task', { task: 't1' })).body.borrows).toHaveLength(1)
+    expect(await repo.version()).toBe(1)
+  })
+})

@@ -205,6 +205,24 @@ describe('pushing', () => {
     expect(await readdir(outside)).toEqual([])
   })
 
+  test('Ctrl-C while push waits for a check withdraws the integration and gives the borrows back', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
+    const wc = await cloned(repo)
+    await writeFile(join(wc, 'a.txt'), 'mine\n')
+    const pusher = spawn(cliPath(), ['push'], { cwd: wc, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') } })
+    const exit = new Promise<number | null>((ok) => pusher.on('exit', ok))
+    let err = ''
+    await new Promise<void>((ok) => pusher.stderr.on('data', (d) => ((err += d), err.includes('waiting for required checks') && ok())))
+    pusher.kill('SIGINT')
+    expect(await exit).toBe(130)
+    expect(err).toContain('withdrawn')
+    expect((await repo.send('ci', 'pending')).body).toEqual([])
+    await repo.task('a2', 't2')
+    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
+    expect(await repo.version()).toBe(1)
+  })
+
   test('a file over 4 MiB goes as chunks and comes back whole, and an edit sends only the chunks it changed', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     // The objects the repository has on the server's disk (workerd keeps one JSON file per object).

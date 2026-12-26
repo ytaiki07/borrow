@@ -315,7 +315,16 @@ pub fn cmd_push(argv: [str]) -> u8
         warn("waiting for $why (pending ${jint(reply.body, "pending") ?? 0})...")
         let found = s.wait_event(task, watch) { m => jtext(m, "event") == .Some("settled") && jtext(m, "op") == .Some(op.clone()) }?
         let .Some(e) = found else {
-            warn("stopped; the push stays queued while the lease lasts (LEASE_MS) and is refused once it runs out")
+            let wd = std.json.object()
+            wd.push("task", jstr(task))
+            wd.push("op", jstr(op))
+            let back = s.send("withdraw", move wd)?
+            if back.status == 200 && borrowed { give_back(mut s, task)? }
+            if back.status == 200 {
+                warn("stopped; the waiting push was withdrawn and nothing was integrated")
+            } else {
+                warn("stopped; the push had already been settled, so check `borrow log`")
+            }
             return STOPPED
         }
         outcome = jget(e, "outcome") ?? std.json.Value.Null
