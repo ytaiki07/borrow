@@ -1,9 +1,9 @@
 import { DurableObject } from 'cloudflare:workers'
 
-import type { Caller, Peer } from '../core/host.ts'
-import { json } from '../core/http.ts'
-import { Repo as Core } from '../core/repo.ts'
-import { readSettings } from '../core/settings.ts'
+import type { Caller, Peer } from './host.ts'
+import { json } from './http.ts'
+import { Repo as Core } from './repo.ts'
+import { readSettings } from './settings.ts'
 import type { Env } from './env.ts'
 import { r2Bucket } from './r2.ts'
 

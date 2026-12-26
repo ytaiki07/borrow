@@ -1,11 +1,16 @@
+// The one server. `bun run deploy` puts it on Cloudflare Workers; on a VM, workerd serves this
+// same file (`bun run serve`, or the binary from `bun run build:server`). See README.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "borrow",
-  "main": "src/workers/index.ts",
+  "main": "src/core/main.ts",
   "compatibility_date": "2026-12-01",
   "durable_objects": {
     "bindings": [{ "name": "REPO", "class_name": "Repo" }]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Repo"] }],
-  "r2_buckets": [{ "binding": "OBJECTS", "bucket_name": "borrow-objects" }]
+  "r2_buckets": [{ "binding": "OBJECTS", "bucket_name": "borrow-objects" }],
+  "secrets": { "required": ["TOKENS"] },
+  // Empty means the default (see src/core/settings.ts).
+  "vars": { "LEASE_MS": "", "MAX_BORROW_MS": "", "GC_GRACE_MS": "", "MAX_OBJECT_BYTES": "" }
 }

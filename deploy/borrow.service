@@ -9,12 +9,14 @@ Type=simple
 User=borrow
 Group=borrow
 Environment=BORROW_DATA=/var/lib/borrow
-EnvironmentFile=-/etc/borrow/borrow.env
-ExecStart=/usr/local/bin/borrow serve
+EnvironmentFile=/etc/borrow/borrow.env
+ExecStart=/usr/local/bin/borrow-serve
 Restart=on-failure
 RestartSec=2s
+# The server ends at SIGTERM once no connection is open; connected agents keep it waiting, so
+# after 10 seconds it is killed. What a repository has committed is on disk either way.
 KillSignal=SIGTERM
-TimeoutStopSec=15s
+TimeoutStopSec=10s
 StateDirectory=borrow
 StateDirectoryMode=0700
 UMask=0077

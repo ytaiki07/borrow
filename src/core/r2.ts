@@ -1,4 +1,4 @@
-import type { Bucket } from '../core/objects.ts'
+import type { Bucket } from './objects.ts'
 
 export function r2Bucket(r2: R2Bucket): Bucket {
   return {

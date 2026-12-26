@@ -1,6 +1,6 @@
 import { env, exports } from 'cloudflare:workers'
 
-import { r2Bucket } from '../../src/workers/r2.ts'
+import { r2Bucket } from '../../src/core/r2.ts'
 import type { Target } from './types.ts'
 
 export const target: Target = {

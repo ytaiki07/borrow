@@ -4,21 +4,22 @@
   "type": "module",
   "scripts": {
     "build:core": "scripts/build-core.sh",
-    "build:vm": "bun run build:core && bun build src/vm/main.ts --compile --minify --sourcemap --outfile dist/borrow",
+    "build:server": "bun run build:core && scripts/build-server.sh",
     "build:cli": "scripts/build-cli.sh",
+    "build": "bun run build:core && scripts/build-server.sh && scripts/build-cli.sh",
     "typecheck": "bun run build:core && tsc -p . && tsc -p tsconfig.vm.json",
-    "test:unit": "bun run build:core && vitest run --project unit --project unit-vm",
-    "test:e2e": "bun run build:core && vitest run --project e2e --project e2e-timing --project e2e-vm",
+    "test:unit": "bun run build && vitest run --project unit --project unit-vm",
+    "test:e2e": "bun run build && vitest run --project e2e --project e2e-timing --project e2e-vm",
     "test:workers": "bun run build:core && vitest run --project unit --project e2e --project e2e-timing",
-    "test:vm": "bun run build:core && vitest run --project unit-vm --project e2e-vm",
-    "test": "bun run build:core && vitest run",
+    "test:vm": "bun run build && vitest run --project unit-vm --project e2e-vm",
+    "test": "bun run build && vitest run",
     "test:blood": "cd blood && blood test",
-    "test:cli": "bun run build:core && bun run build:cli && BORROW_CLI=$PWD/dist/client/borrow vitest run --project unit-vm --project e2e-vm test/vm/cli.test.ts e2e/vm/cli.test.ts",
+    "test:cli": "bun run build && vitest run --project unit-vm --project e2e-vm test/vm/cli.test.ts e2e/vm/cli.test.ts",
     "check:proofs": "scripts/check-proofs.sh",
     "check:spec": "scripts/check-spec.sh",
-    "check": "bun run typecheck && bun run test && bun run test:blood && bun run test:cli && bun run check:proofs && bun run check:spec",
+    "check": "bun run typecheck && bun run test && bun run test:blood && bun run check:proofs && bun run check:spec",
     "dev": "bun run build:core && wrangler dev",
-    "serve": "bun run build:core && bun src/vm/main.ts serve",
+    "serve": "bun run build:server && BORROW_DATA=./data BORROW_SERVER=dist/borrow-server deploy/borrow-serve",
     "deploy": "bun run build:core && wrangler deploy"
   },
   "devDependencies": {
@@ -27,6 +28,7 @@
     "@types/bun": "^1.5.0",
     "typescript": "^7.1.2",
     "vitest": "^5.1.2",
+    "workerd": "1.20261217.1",
     "wrangler": "^4.177.0"
   }
 }

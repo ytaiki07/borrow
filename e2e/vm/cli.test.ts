@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { afterEach, describe, expect, inject, test } from 'vitest'
 
 import { lines, Repo } from '../../test/client.ts'
-import { cli, tempDir } from '../../test/vm/server.ts'
+import { cli, cliPath, tempDir } from '../../test/vm/server.ts'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => {
@@ -119,9 +119,7 @@ describe('pushing', () => {
     const repo = await Repo.create({ 'a.txt': lines(4) })
     const one = await cloned(repo, 'a1')
     const two = await cloned(repo, 'a2')
-    const other = process.env.BORROW_CLI
-    const [file, args] = other ? [other, ['hold', 'a.txt#L2-2']] : ['bun', [join(import.meta.dirname, '../../src/vm/main.ts'), 'hold', 'a.txt#L2-2']]
-    const holder = spawn(file, args, {
+    const holder = spawn(cliPath(), ['hold', 'a.txt#L2-2'], {
       cwd: one,
       env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') },
     })
