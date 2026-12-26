@@ -53,6 +53,12 @@ describe('a server whose settings are wrong', () => {
       return (await t.request(`/repos/x/objects/${hash}`, { method: 'PUT', body })).status
     }
     expect(await put(new Uint8Array(1025))).toBe(413)
+    // Sent in pieces with no Content-Length, the body is still cut off past the limit.
+    const big = new Uint8Array(4096).fill(7)
+    const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', big))].map((b) => b.toString(16).padStart(2, '0')).join('')
+    const stream = new ReadableStream({ start: (c) => { for (let i = 0; i < 4; i++) c.enqueue(big.slice(i * 1024, (i + 1) * 1024)); c.close() } })
+    const res = await fetch(`${s.url}/repos/x/objects/${hash}`, { method: 'PUT', body: stream, duplex: 'half' } as RequestInit)
+    expect(res.status).toBe(413)
     expect(await put(new Uint8Array(1024).fill(1))).toBe(200)
   })
 })

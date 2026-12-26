@@ -4,6 +4,38 @@ import { drive, envBytes, respond, utf8, type Env } from './host.ts'
 
 export { Repo } from './durable.ts'
 
+// MAX_OBJECT_BYTES as the server reads it (8 MiB when not set or not a number).
+const maxObjectBytes = (env: Env) => {
+  const n = Number(env.MAX_OBJECT_BYTES)
+  return env.MAX_OBJECT_BYTES && Number.isSafeInteger(n) && n > 0 ? n : 8 * 1024 * 1024
+}
+
+// The request's body, read until it is longer than `max`: a body without a Content-Length (or
+// with a false one) is never held whole, and the server sees that it is too large.
+async function bodyUpTo(request: Request, max: number): Promise<Uint8Array> {
+  if (!request.body) return new Uint8Array()
+  const reader = request.body.getReader()
+  const parts: Uint8Array[] = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    parts.push(value)
+    size += value.length
+    if (size > max) {
+      await reader.cancel()
+      break
+    }
+  }
+  const out = new Uint8Array(size)
+  let at = 0
+  for (const p of parts) {
+    out.set(p, at)
+    at += p.length
+  }
+  return out
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const seen = {
@@ -13,7 +45,7 @@ export default {
       upgrade: request.headers.get('upgrade'),
       contentLength: request.headers.get('content-length'),
     }
-    const io = { bucket: env.OBJECTS, body: async () => new Uint8Array(await request.arrayBuffer()) }
+    const io = { bucket: env.OBJECTS, body: () => bodyUpTo(request, maxObjectBytes(env)) }
     const effects = await drive(io, [envBytes(env), utf8(JSON.stringify(seen))], (e, [v, r]) => e.bw_fetch(v!.ptr, v!.len, r!.ptr, r!.len))
     let response: Response | undefined
     for (const effect of effects) {
