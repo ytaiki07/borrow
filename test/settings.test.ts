@@ -4,7 +4,7 @@ import { settingsOf } from './host/host.ts'
 
 type SettingName = 'LEASE_MS' | 'MAX_BORROW_MS' | 'GC_GRACE_MS' | 'MAX_OBJECT_BYTES' | 'NAME_HEADER' | 'ROLE_HEADER'
 
-const DEFAULTS = { leaseMs: 30_000, maxBorrowMs: 3_600_000, gcGraceMs: 86_400_000, maxObjectBytes: 100 * 1024 * 1024 }
+const DEFAULTS = { leaseMs: 30_000, maxBorrowMs: 3_600_000, gcGraceMs: 86_400_000, maxObjectBytes: 8 * 1024 * 1024 }
 
 const read = (vars: Partial<Record<SettingName, string | null>>) => settingsOf(vars)
 

@@ -9,7 +9,9 @@ TLA2TOOLS="${TLA2TOOLS:-$HOME/.local/opt/tlaplus/tla2tools.jar}"
 META="$(mktemp -d)"
 trap 'rm -rf "$META"' EXIT
 cd "$ROOT/spec"
-for cfg in Borrow.cfg Liveness.cfg; do
+for run in Borrow.cfg:Borrow.tla Liveness.cfg:Borrow.tla Store.cfg:MCStore.tla; do
+  cfg="${run%%:*}"
+  module="${run#*:}"
   echo "check-spec: $cfg"
-  "$JAVA" -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC -workers auto -noGenerateSpecTE -metadir "$META/$cfg" -config "$cfg" Borrow.tla
+  "$JAVA" -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC -workers auto -noGenerateSpecTE -metadir "$META/$cfg" -config "$cfg" "$module"
 done

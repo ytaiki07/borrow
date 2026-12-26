@@ -16,7 +16,7 @@ pub struct Settings {
 }
 
 pub fn Settings.defaults() -> Settings {
-    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 104857600 }
+    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 8388608 }
 }
 
 pub struct SettingsError {
@@ -148,8 +148,26 @@ priv fn objects(method: str, content_length: str, store: Store, hash: str, max_b
         let data = io(jo([("op", jq("body"))]))? ?? []
         if data.len().to_i64() > max_bytes { return respond_json(413, reason("too-large")) }
         if sha256_hex(data.view_of()) != hash { return respond_json(400, reason("hash-mismatch")) }
+        if bcore.is_manifest(data.view_of()) {
+            // A large file sent as chunks: every chunk must be here already, and none too large.
+            let .Some(chunks) = bcore.parse_manifest(data.view_of()) else { return respond_json(400, reason("bad-manifest")) }
+            let names: Vec<str> = []
+            for c in chunks {
+                if c.size > bcore.CHUNKS.max { return respond_json(400, reason("bad-manifest")) }
+                names.push(c.hash.clone())
+            }
+            let gone = store.missing(names.view_of())?
+            if gone.len() > 0 { return respond_json(409, jo([("reason", jq("missing-chunk")), ("hash", jq(gone[0]))])) }
+            store.put_manifest(data.view_of(), hash)?
+            return respond_json(200, jo([("hash", jq(hash))]))
+        }
         let _ = store.put(data.view_of(), .Some(hash.clone()))?
         return respond_json(200, jo([("hash", jq(hash))]))
+    }
+    if method == "HEAD" {
+        let status = if store.has(hash)? { "200" } else { "404" }
+        effect_with(jo([("t", jq("respond")), ("status", status), ("headers", jo([]))]), [])
+        return
     }
     if method == "GET" {
         let .Some(data) = store.get(hash)? else { return respond_json(404, reason("no-such-object")) }

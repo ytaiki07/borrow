@@ -388,10 +388,17 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
         for i in 0..files.len() { let _ = referenced.insert(files.hash(i)) }
     }
     let s = store()?
+    let listed = s.list()?
+    // The chunks of every manifest that stays stay too.
+    let manifests: Vec<str> = []
+    for o in listed {
+        if o.encoding == MANIFEST && (referenced.contains(o.hash) || t - o.uploaded < grace_ms) { manifests.push(o.hash.clone()) }
+    }
+    for c in chunks_of(s, manifests.view_of())? { let _ = referenced.insert(c.clone()) }
     let doomed: Vec<str> = []
     let kept: i64 = 0
     let freed: i64 = 0
-    for o in s.list()? {
+    for o in listed {
         if referenced.contains(o.hash) || t - o.uploaded < grace_ms {
             kept += 1
         } else {
@@ -402,6 +409,20 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
     s.delete(doomed.view_of())
     log("gc", jo([("graceMs", ji(grace_ms)), ("objects", ji(doomed.len().to_i64())), ("trees", ji(trees))]))?
     jo([("deleted", ji(doomed.len().to_i64())), ("kept", ji(kept)), ("freedBytes", ji(freed)), ("trees", ji(trees))])
+}
+
+// The chunks the manifests `hashes` name. Asks for all the manifests before waiting.
+priv fn chunks_of(s: Store, hashes: [str]) -> Vec<str> needs { bhost.Host } fails { Need, Broken } {
+    let need = false
+    let out: Vec<str> = []
+    for h in hashes {
+        let got = try { s.get(h)? } catch { Need {} => { need = true; .None }, _ => ? }
+        let .Some(data) = got else { continue }
+        let .Some(chunks) = bcore.parse_manifest(data.view_of()) else { fail Broken { message: "manifest $h is malformed" } }
+        for c in chunks { out.push(c.hash.clone()) }
+    }
+    if need { fail Need {} }
+    out
 }
 
 pub fn destroy() -> str needs { bhost.Host } fails { Need, Broken } {

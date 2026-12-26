@@ -53,7 +53,7 @@ priv fn fetch_fail(what: str, e: http.ClientError) -> Fail {
     oops("$what: $e")
 }
 
-pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails { Fail } {
+priv fn Remote.fetch(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails { Fail } {
     let url = "${r.address.url}/objects/$hash"
     let req = with_extra(http.ClientRequest.get(url).with_max_response_bytes(200_000_000), r)?
     let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not download ${hash[0..12]}", e) }
@@ -62,13 +62,53 @@ pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails {
     resp.body
 }
 
-pub fn Remote.put(r: Remote, data: [u8]) -> str needs { http.Client } fails { Fail } {
-    let hash = sha256_hex(data)
+// The content of a file: one object, or for a large file the chunks its manifest names.
+pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails { Fail } {
+    let top = r.fetch(hash)?
+    if !bcore.is_manifest(top.view_of()) { return top }
+    let .Some(chunks) = bcore.parse_manifest(top.view_of()) else { fail oops("the server sent a malformed manifest for ${hash[0..12]}") }
+    let out: Vec<u8> = []
+    for c in chunks {
+        let part = r.fetch(c.hash)?
+        if part.len() != c.size { fail oops("chunk ${c.hash[0..12]} of ${hash[0..12]} has the wrong size") }
+        out.append_move(move part)
+    }
+    out
+}
+
+priv fn Remote.has(r: Remote, hash: str) -> bool needs { http.Client } fails { Fail } {
+    let url = "${r.address.url}/objects/$hash"
+    let req = with_extra(http.ClientRequest.head(url), r)?
+    let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not ask for ${hash[0..12]}", e) }
+    resp.status == 200
+}
+
+priv fn Remote.upload(r: Remote, data: [u8], hash: str) needs { http.Client } fails { Fail } {
     let url = "${r.address.url}/objects/$hash"
     let req = with_extra(http.ClientRequest.put(url).with_bytes_body(data.to_vec()), r)?
     let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not upload ${hash[0..12]}", e) }
     if resp.status == 413 { fail oops("a file is larger than the server accepts (${data.len()} bytes)") }
     if resp.status != 200 { fail oops("could not upload ${hash[0..12]}: HTTP ${resp.status}") }
+}
+
+// Sends a file and answers what the tree calls it. A file larger than bcore.WHOLE_LIMIT goes as
+// chunks, each sent only if the server does not have it yet, and then its manifest.
+pub fn Remote.put(r: Remote, data: [u8]) -> str needs { http.Client } fails { Fail } {
+    if data.len() <= bcore.WHOLE_LIMIT {
+        let hash = sha256_hex(data)
+        r.upload(data, hash)?
+        return hash
+    }
+    let start: u64 = 0
+    for end in bcore.chunk_ends(data, bcore.CHUNKS) {
+        let part = data[start..end]
+        let h = sha256_hex(part)
+        if !r.has(h)? { r.upload(part, h)? }
+        start = end
+    }
+    let manifest = bcore.manifest_for(data)
+    let hash = sha256_hex(manifest.view_of())
+    r.upload(manifest.view_of(), hash)?
     hash
 }
 

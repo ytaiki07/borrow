@@ -232,7 +232,7 @@ pub fn Workdir.scan(w: Workdir) -> Scan needs { std.sys.Fs } fails { Fail } {
                     skipped.push(path)
                 } else {
                     let data = try { std.sys.Fs.read("${w.root}/$path")? } catch { err => fail io_fail(err) }
-                    found.push((path, sha256_hex(data.view_of())))
+                    found.push((path, bcore.file_id(data.view_of())))
                 }
             } else {
                 skipped.push(path)

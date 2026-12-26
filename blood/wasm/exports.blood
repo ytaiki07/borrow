@@ -105,6 +105,14 @@ pub fn bc_line_hunks(a: [u8], b: [u8], mut out: [u32]) -> i32 {
     (hs.len() * 4).to_i32()
 }
 
+@export("bc_chunk_ends")
+pub fn bc_chunk_ends(data: [u8], min: u32, mask: u32, max: u32, mut out: [u32]) -> i32 {
+    let ends = bcore.chunk_ends(data, bcore.ChunkSizes { min: min.to_u64(), mask: mask.to_u64(), max: max.to_u64() })
+    if ends.len() > out.len() { return SHORT }
+    for i in 0..ends.len() { out[i] = ends[i].to_u32() }
+    ends.len().to_i32()
+}
+
 @export("bc_map_position")
 pub fn bc_map_position(pos: u32, hunks: [u32], after: i32) -> i32 {
     let hs = hunks_from(hunks)

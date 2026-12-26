@@ -17,6 +17,7 @@ interface Exports {
   bc_line_count(p: number, n: number): number
   bc_line_hunks(a: number, an: number, b: number, bn: number, out: number, outN: number): number
   bc_map_position(pos: number, h: number, hn: number, after: number): number
+  bc_chunk_ends(d: number, dn: number, min: number, mask: number, max: number, out: number, outN: number): number
   bc_map_range(start: number, end: number, h: number, hn: number, own: number, out: number, outN: number): number
   bc_touches_inside(h: number, hn: number, start: number, end: number): number
   bc_splice(b: number, bn: number, o: number, on: number, t: number, tn: number, r: number, rn: number, out: number, outN: number): number
@@ -247,5 +248,16 @@ export function splice(base: string, ours: string, theirs: string, ranges: numbe
     const n = e.bc_splice(bb.ptr, bb.count, oo.ptr, oo.count, tt.ptr, tt.count, rr.ptr, rr.count, out.ptr, out.count)
     if (n === SHORT) throw new Error('the spliced text did not fit')
     return n === NONE ? undefined : c.readText(out, n)
+  })
+}
+
+// Where each content-defined chunk of `data` ends (blood/core/chunks.blood).
+export function chunkEnds(data: Uint8Array, min: number, mask: number, max: number): number[] {
+  return call((c) => {
+    const d = c.bytes(data)
+    const out = c.outU32(data.length + 1)
+    const n = e.bc_chunk_ends(d.ptr, d.count, min, mask, max, out.ptr, out.count)
+    if (n < 0) throw new Error('the core could not cut chunks')
+    return c.readU32(out, n)
   })
 }

@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { afterEach, describe, expect, inject, test } from 'vitest'
@@ -189,6 +189,35 @@ describe('pushing', () => {
     await repo.task('a2', 't3')
     expect((await repo.borrow('a2', 't3', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
     expect(await repo.version()).toBe(1)
+  })
+
+  test('a file over 4 MiB goes as chunks and comes back whole, and an edit sends only the chunks it changed', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    // The objects the repository has on the server's disk (workerd keeps one JSON file per object).
+    const count = async () => {
+      const dir = join(inject('borrowData'), 'r2', 'objects')
+      let n = 0
+      for (const name of await readdir(dir)) if ((await readFile(join(dir, name), 'utf8')).includes(`borrow-objects/${repo.name}/`)) n++
+      return n
+    }
+    const big = new Uint8Array(10 * 1024 * 1024)
+    for (let i = 0; i < big.length; i += 65536) big.set(crypto.getRandomValues(new Uint8Array(65536)), i)
+    const wc = await cloned(repo)
+    await writeFile(join(wc, 'big.bin'), big)
+    await ok(wc, ['push'])
+    const hash = (await repo.send('admin', 'version', { version: 2 })).body.files['big.bin']
+    expect((await repo.text(hash)).startsWith('\u0000borrow-chunks 1\n')).toBe(true)
+    expect(await ok(wc, ['status'])).toContain('nothing changed')
+    const other = await cloned(repo, 'a2')
+    expect(new Uint8Array(await readFile(join(other, 'big.bin')))).toEqual(big)
+    const before = await count()
+    big[5 * 1024 * 1024] = big[5 * 1024 * 1024]! ^ 1
+    await writeFile(join(wc, 'big.bin'), big)
+    await ok(wc, ['push'])
+    // The manifest and the one or two chunks around the edit.
+    expect((await count()) - before).toBeLessThanOrEqual(3)
+    await ok(other, ['pull'], 'a2')
+    expect(new Uint8Array(await readFile(join(other, 'big.bin')))).toEqual(big)
   })
 
   test('restore puts back the version of a changed file and leaves new files alone', async () => {
