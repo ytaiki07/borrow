@@ -75,6 +75,18 @@ describe('borrowing lines and integrating', () => {
     ])
   })
 
+  test('a message sent with an integration is kept on the new version, and a version without one has none', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const changes = { 'a.txt': await repo.put('b\n') }
+    const r = await repo.send('a1', 'integrate', { task: 't1', op: crypto.randomUUID(), pointer: 'main', base, changes, message: 'fix the greeting' })
+    expect(r.body.status).toBe('integrated')
+    expect((await repo.send('a1', 'version', { version: r.body.versions.main })).body.message).toBe('fix the greeting')
+    expect((await repo.send('a1', 'version', { version: base })).body.message).toBeNull()
+  })
+
   test('sending the same operation again returns the first answer without a second version', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const base = await repo.version()

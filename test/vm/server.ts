@@ -27,6 +27,23 @@ export function run(args: string[], env: Record<string, string>): Promise<Exit> 
   })
 }
 
+// Runs bun itself (not the borrow entry point) with the given arguments, in a directory of choice.
+export function bun(args: string[], opts: { env?: Record<string, string>; cwd?: string; stdin?: string } = {}): Promise<Exit> {
+  return new Promise((ok) => {
+    const child = spawn('bun', args, { cwd: opts.cwd, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...opts.env } })
+    let output = ''
+    child.stdout.on('data', (d) => (output += d))
+    child.stderr.on('data', (d) => (output += d))
+    child.on('exit', (code) => ok({ code, output }))
+    child.stdin.end(opts.stdin ?? '')
+  })
+}
+
+// Runs a borrow client command (clone, push, ...) in a working directory.
+export function cli(cwd: string, args: string[], env: Record<string, string> = {}, stdin?: string): Promise<Exit> {
+  return bun([MAIN, ...args], { cwd, env, stdin })
+}
+
 export async function tempDir(): Promise<{ path: string; remove(): Promise<void> }> {
   const path = await mkdtemp(join(tmpdir(), 'borrow-vm-'))
   return { path, remove: () => rm(path, { recursive: true, force: true }) }

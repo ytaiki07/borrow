@@ -149,6 +149,19 @@ describe('borrowing', () => {
 })
 
 describe('integrating', () => {
+  test('a commit message that is not a string, or is longer than 4096 characters, is refused', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const changes = { 'a.txt': await repo.put('b\n') }
+    for (const message of [42, 'x'.repeat(4097)]) {
+      const r = await repo.send('a1', 'integrate', { task: 't1', op: crypto.randomUUID(), pointer: 'main', base, changes, message })
+      expect([r.status, r.body.reason]).toEqual([400, 'bad-commit-message'])
+    }
+    expect(await repo.version()).toBe(base)
+  })
+
   test('a change outside the borrowed lines is refused', async () => {
     const repo = await Repo.create({ 'a.txt': lines(5) })
     const base = await repo.version()

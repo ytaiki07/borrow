@@ -13,6 +13,7 @@ browser-runtime の `packages/borrow` を一般化したもの。作業領域（
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | `src/core/`     | 土台によらない本体。借用・統合・凍結の規則（`repo.ts`）、HTTP の口と認証（`http.ts`）、中身のストア（`objects.ts`）、設定（`settings.ts`）。土台には `host.ts` の `Host`（SQL・トランザクション・alarm・接続・バケット）だけを求める |
 | `src/workers/`  | Workers の土台。Worker の入口（`index.ts`）、`Host` を DO の SQLite と alarm と Hibernation の WebSocket で満たす DO（`repo.ts`）、R2（`r2.ts`）  |
+| `src/cli/`      | git のように手元の作業コピーで使うコマンド（`clone`・`push`・`pull` など）。作業コピーの状態は `.borrow/` に置き、借用と統合はサーバーの WebSocket の口をそのまま使う |
 | `src/vm/`       | VM の土台。Bun のサーバー（`server.ts`）、リポジトリごとの SQLite とタイマーの alarm（`registry.ts`）、ディスクの中身（`fs-bucket.ts`）、トークン（`tokens.ts`）、バックアップ（`backup.ts`）、コマンド（`main.ts`） |
 | `core/`         | MoonBit で書いた純粋な計算：領域の判定（`region.mbt`）と行の差分・行番号の写し・`splice`（`lines.mbt`）。JS に出して本体から呼ぶ               |
 | `proofs/`       | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                             |
@@ -118,6 +119,42 @@ docker exec borrow borrow token add admin admin
 `borrow backup <ディレクトリ>` は、動かしたまま、各リポジトリの SQLite を `VACUUM INTO` で写し、中身とトークンを写す。中身は変わらないので、前のバックアップと同じディレクトリに取れば新しい中身だけを写す。戻すときは、そのディレクトリを `BORROW_DATA` にして起動するだけでよい。バックアップの途中に `gc` を呼ばない。
 
 
+## コマンドで使う（git のように）
+
+API を直接話さなくても、`borrow` の実行ファイルで手元のディレクトリを作業コピーにして使える。git と違って競合を後で直すのではなく、`push` のときに「自分が変えた行だけ」を借りてから統合するので、ほかの人と同じ行を変えていればその場で断られる。違う行なら、古い版から変えたものでもサーバーが今の版に差し込む。
+
+```sh
+echo "<agent-token>" | borrow login https://borrow.example.com   # トークンを ~/.config/borrow/credentials.json に置く（BORROW_TOKEN でもよい）
+borrow clone https://borrow.example.com/repos/app                 # main の今の版を ./app に取ってくる（-p で別のポインター）
+cd app
+vim src/a.ts
+borrow status                                                     # 変えたファイル（M・A・D）と、ポインターが先に進んでいるか
+borrow diff                                                       # 変えた行
+borrow push -m "a を直す"                                          # 変えた行を借りて、統合して、手元を新しい版にそろえる
+borrow pull                                                       # ほかの人の統合を取り込む
+borrow log                                                        # ポインターの版の履歴（メッセージ付き）
+```
+
+| コマンド | 中身 |
+| --- | --- |
+| `borrow login <サーバーの URL>` | 標準入力から読んだトークンを、そのサーバー用に保存する（600） |
+| `borrow init <リポジトリの URL> [-p <ポインター>]` | 今のディレクトリの中身で新しいリポジトリを作り、作業コピーにする（admin のトークンが要る） |
+| `borrow clone <リポジトリの URL> [<ディレクトリ>] [-p <ポインター>]` | ポインターの今の版を新しいディレクトリに取ってくる |
+| `borrow status` | 手元の版からの変更と、ポインターが進んでいるか |
+| `borrow diff [<パス>...]` | 変更した行（文脈の行は付けない） |
+| `borrow pull` | ポインターの最新の版に手元をそろえる。手元でも変えたファイルがサーバーでも変わっていたら、何も書き換えずに断る |
+| `borrow push [-m <メッセージ>] [--wait]` | 変えたテキストファイルは変えた行だけを、新しいファイル・消したファイル・バイナリはファイルごとに `&mut` で借り、統合して返す。ほかのタスクが持っていれば断る（`--wait` なら返されるのを待つ）。条件の検査や凍結で待つときは、ハートビートを送りながら結果を待つ |
+| `borrow hold <領域>... [--wait]` | 編集の前に領域（`src/a.ts`、`src/a.ts#L10-20`、ディレクトリ）を借りて持ち続ける。前に出したまま動かし、同じ作業コピーの `push` が統合すると終わる。Ctrl-C で返す |
+| `borrow restore <パス>...` | 手元の変更を捨てて、手元の版の中身に戻す（新しく作ったファイルは触らない） |
+| `borrow log [-n <数>]` | ポインターの版を新しい順に（`*` が手元の版） |
+| `borrow pointers` | ポインターの一覧 |
+| `borrow switch <ポインター>` | 変更のない作業コピーを別のポインターの版にする |
+| `borrow remote [set-url <URL>]` | リポジトリの URL を見る・変える |
+
+- 作業コピーの状態（URL・ポインター・手元の版・その木・タスク）は `.borrow/state.json` に、手元の版の中身の写しは `.borrow/objects/` に置く。`.git` と `.borrow` は追わない。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/` でディレクトリだけ、`/` を含むものは根から）が使える。否定（`!`）はまだない
+- 作業コピーはそれぞれ 1 つのタスクを持ち、`hold` と `push` はそのタスクで借りる。同じ作業コピーで `hold` したまま `push` すると、持っている借用はもう一度借りない
+- 同じ行を変えていて `push` が断られたら、自分の変更を控えてから `borrow restore <パス>`、`borrow pull` して変え直す。マージの印を入れたファイルを作ることはしない
+
 ## 考え方
 
 仕組みは 3 つだけで、運用はその組み合わせで作る。
@@ -152,7 +189,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `freeze`        | admin   | `{ pointer, paths?, borrow?: 'allow' \| 'reject', until? }`。`until` は ISO 8601 の時刻で、過ぎると alarm で自動で外れる                    |
 | `unfreeze`      | admin   | `{ pointer }`。凍結を外し、待っている統合を順に流す                                                                                         |
 | `condition`     | admin   | `{ pointer \| tag, check, remove? }`                                                                                                       |
-| `version`       | 誰でも  | `{ version }`。版とその木                                                                                                                  |
+| `version`       | 誰でも  | `{ version }`。版とその木。統合のときに `message` を付けていれば、それも返す                                                               |
 | `tree`          | 誰でも  | `{ hash }`                                                                                                                                 |
 | `log`           | 誰でも  | `{ after? }`。状態を変えた出来事の記録（TLA+ の仕様とのトレースの突き合わせに使う）                                                         |
 | `open`          | agent   | `{ task }` でタスクを開く（リースを取る）                                                                                                  |
@@ -161,7 +198,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `borrow`        | agent   | `{ task, targets: [{ pointer \| tag, region, base? }], kind?: 'mut' \| 'shared', wait? }`。全部取るか何も取らない。`wait: true` なら空くまで待つ（`202`） |
 | `cancel`        | agent   | `{ task, wait }`。待っている借用を取り下げる                                                                                               |
 | `release`       | agent   | `{ task, pointer? }` の借用を返す                                                                                                          |
-| `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null } }` か `{ task, op, parts: [...] }`（複数のポインターに 1 度に入れる）            |
+| `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` か `{ task, op, parts: [...], message? }`（複数のポインターに 1 度に入れる）。`message` は 4096 文字までの説明で、新しい版に残る |
 | `pending`       | checker | 待っている統合と、それぞれに足りない検査                                                                                                   |
 | `check`         | checker | `{ tree, name, passed }`。待っている統合を流し直す                                                                                         |
 | `approve`       | admin   | `{ pending }`。凍結中の統合を承認して通す                                                                                                  |
@@ -242,3 +279,4 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 - VM の土台は 1 台で動く。複数台に分けたり、別の台に写し続けたりすることはまだしない（バックアップを取って戻すだけ）
 - VM の土台は起動のときにすべてのリポジトリを開く。リポジトリが数万を超えるような使い方はまだ考えていない
 - Docker のイメージは、このリポジトリの検証（`bun run check`）では作っていない
+- コマンドの `push` は、同じ行を変えた相手とのマージを手伝わない（断って、どの行かを示すだけ）。シンボリックリンクと、サーバーが受け付けないパス（`#` を含むものなど）は追わない

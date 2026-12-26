@@ -80,7 +80,13 @@ interface Part {
   pointer: string
   base: number
   changes: Record<string, string | null>
+  message?: string
 }
+
+const MAX_MESSAGE_LENGTH = 4096
+
+// Repositories created before versions had a message gain the column here; the statement fails harmlessly once it exists.
+const MIGRATIONS = [`ALTER TABLE versions ADD COLUMN message TEXT`]
 
 interface Pending {
   id: number
@@ -123,7 +129,7 @@ const now = () => Temporal.Now.instant().epochMilliseconds
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS trees (hash TEXT PRIMARY KEY, files TEXT NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER, tree TEXT NOT NULL, task TEXT, agent TEXT, at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER, tree TEXT NOT NULL, task TEXT, agent TEXT, at INTEGER NOT NULL, message TEXT)`,
   `CREATE TABLE IF NOT EXISTS pointers (name TEXT PRIMARY KEY, version INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS tags (pointer TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (pointer, tag))`,
   `CREATE TABLE IF NOT EXISTS freezes (pointer TEXT PRIMARY KEY, paths TEXT NOT NULL, borrow TEXT NOT NULL, until INTEGER, since INTEGER NOT NULL)`,
@@ -148,6 +154,11 @@ export class Repo {
 
   constructor(private readonly host: Host) {
     for (const statement of SCHEMA) this.sql.exec(statement)
+    for (const statement of MIGRATIONS) {
+      try {
+        this.sql.exec(statement)
+      } catch {}
+    }
   }
 
   private get sql() {
@@ -549,7 +560,7 @@ export class Repo {
   }
 
   private version(id: number) {
-    const v = this.row<{ id: number; parent: number | null; tree: string; task: string | null; agent: string | null; at: number }>(
+    const v = this.row<{ id: number; parent: number | null; tree: string; task: string | null; agent: string | null; at: number; message: string | null }>(
       `SELECT * FROM versions WHERE id = ?`,
       id,
     )
@@ -862,6 +873,8 @@ export class Repo {
   private parts(body: Record<string, unknown>): Part[] {
     const raw = Array.isArray(body.parts) ? body.parts : [{ pointer: body.pointer, base: body.base, changes: body.changes }]
     if (raw.length === 0) throw new Refusal(400, 'bad-parts')
+    const message = body.message
+    if (message !== undefined && (typeof message !== 'string' || message.length > MAX_MESSAGE_LENGTH)) throw new Refusal(400, 'bad-commit-message')
     const seen = new Set<string>()
     return raw.map((p: Record<string, unknown>) => {
       const pointer = str(p.pointer, 'pointer')
@@ -875,7 +888,7 @@ export class Repo {
         if (hash !== null && (typeof hash !== 'string' || !isHash(hash))) throw new Refusal(400, 'bad-hash', { path })
         changes[path] = hash as string | null
       }
-      return { pointer, base: num(p.base, 'base'), changes }
+      return message === undefined || message === '' ? { pointer, base: num(p.base, 'base'), changes } : { pointer, base: num(p.base, 'base'), changes, message }
     })
   }
 
@@ -898,11 +911,20 @@ export class Repo {
       if (failed.length > 0) return { status: 'rejected', reason: 'check-failed', detail: { pointer: pl.pointer, failed } }
       if (missing.length > 0) return this.enqueue(op, task, agent, parts, 'checks', trees)
     }
+    const message = parts[0]?.message ?? null
     const remaps = await Promise.all(plans.map((pl) => this.remapPlan(pl.pointer, pl.changed, task)))
     const versions: Record<string, number> = {}
     this.host.transaction(() => {
       plans.forEach((pl, i) => {
-        this.sql.exec(`INSERT INTO versions (parent, tree, task, agent, at) VALUES (?, ?, ?, ?, ?)`, pl.from, pl.tree, task, agent, now())
+        this.sql.exec(
+          `INSERT INTO versions (parent, tree, task, agent, at, message) VALUES (?, ?, ?, ?, ?, ?)`,
+          pl.from,
+          pl.tree,
+          task,
+          agent,
+          now(),
+          message,
+        )
         const id = this.row<{ id: number }>(`SELECT last_insert_rowid() AS id`)!.id
         this.sql.exec(`UPDATE pointers SET version = ? WHERE name = ?`, id, pl.pointer)
         versions[pl.pointer] = id
