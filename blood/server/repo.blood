@@ -421,7 +421,7 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
 // A file path as a key of `files` or `changes`: normalized, not the root, no `#`.
 priv fn check_path(path: str) fails { Refusal } {
     let norm = bcore.region_path(path)
-    let fine = if norm is .Some(n) { n != "" && n == path } else { false }
+    let fine = if norm is .Some(n) { n != "" && n == path && bcore.safe_path(n) } else { false }
     if !fine || path.contains("#") { fail refuse_with(400, "bad-path", jo([("path", jq(path))])) }
 }
 
