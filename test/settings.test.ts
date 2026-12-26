@@ -2,9 +2,9 @@ import { describe, expect, test } from 'vitest'
 
 import { settingsOf } from './host/host.ts'
 
-type SettingName = 'LEASE_MS' | 'MAX_BORROW_MS' | 'GC_GRACE_MS' | 'MAX_OBJECT_BYTES' | 'GC_INTERVAL_MS' | 'NAME_HEADER' | 'ROLE_HEADER'
+type SettingName = 'LEASE_MS' | 'MAX_BORROW_MS' | 'GC_GRACE_MS' | 'MAX_OBJECT_BYTES' | 'GC_INTERVAL_MS' | 'NAME_HEADER' | 'ROLE_HEADER' | 'ALLOW_DESTROY'
 
-const DEFAULTS = { leaseMs: 30_000, maxBorrowMs: 3_600_000, gcGraceMs: 86_400_000, maxObjectBytes: 8 * 1024 * 1024, gcIntervalMs: 86_400_000 }
+const DEFAULTS = { leaseMs: 30_000, maxBorrowMs: 3_600_000, gcGraceMs: 86_400_000, maxObjectBytes: 8 * 1024 * 1024, gcIntervalMs: 86_400_000, allowDestroy: false }
 
 const read = (vars: Partial<Record<SettingName, string | null>>) => settingsOf(vars)
 
@@ -15,6 +15,9 @@ describe('settings', () => {
     expect(read({ GC_GRACE_MS: '0', MAX_OBJECT_BYTES: '1' }).settings).toMatchObject({ gcGraceMs: 0, maxObjectBytes: 1 })
     expect(read({ LEASE_MS: '007' }).settings).toMatchObject({ leaseMs: 7 })
     expect(read({ GC_INTERVAL_MS: '0' }).settings).toMatchObject({ gcIntervalMs: 0 })
+    expect(read({ ALLOW_DESTROY: 'true' }).settings).toMatchObject({ allowDestroy: true })
+    expect(read({ ALLOW_DESTROY: '1' }).settings).toMatchObject({ allowDestroy: true })
+    expect(read({ ALLOW_DESTROY: 'false' }).settings).toMatchObject({ allowDestroy: false })
     expect(read({ NAME_HEADER: 'X-Forwarded-User', ROLE_HEADER: '' }).settings).toEqual(DEFAULTS)
   })
 
@@ -28,6 +31,7 @@ describe('settings', () => {
       { MAX_OBJECT_BYTES: String(2 ** 31) },
       { LEASE_MS: '9007199254740993' },
       { GC_INTERVAL_MS: '-1' },
+      { ALLOW_DESTROY: 'yes' },
       { NAME_HEADER: 'x user' },
       { ROLE_HEADER: 'x-role:' },
     ])

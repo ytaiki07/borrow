@@ -57,16 +57,29 @@ describe('a server whose settings are wrong', () => {
   })
 })
 
-// Asks a repository for one version over a WebSocket, as `headers` say who is asking.
-async function version(url: string, path: string, headers: Record<string, string>, n: number) {
+// Sends one message to a repository over a WebSocket, as `headers` say who is asking.
+async function ask(url: string, path: string, headers: Record<string, string>, message: Record<string, unknown>) {
   const ws = new WebSocket(`${url.replace(/^http/, 'ws')}${path}`, { headers } as never)
   await new Promise<void>((ok, ng) => ((ws.onopen = () => ok()), (ws.onerror = () => ng(new Error('could not connect')))))
   const reply = new Promise<any>((ok) => ws.addEventListener('message', (e) => ok(JSON.parse(String(e.data)))))
-  ws.send(JSON.stringify({ type: 'version', req: 'v', version: n }))
+  ws.send(JSON.stringify({ ...message, req: 'q' }))
   const r = await reply
   ws.close()
-  return r.body
+  return r as { status: number; body: any }
 }
+
+const version = async (url: string, path: string, headers: Record<string, string>, n: number) => (await ask(url, path, headers, { type: 'version', version: n })).body
+
+describe('a server that does not allow destroy', () => {
+  test('refuses destroy even from an admin, and leaves the repository as it was', async () => {
+    const s = await server(await dir(), { server: await built({ ALLOW_DESTROY: '' }) })
+    const admin = { 'borrow-name': 'admin', 'borrow-role': 'admin' }
+    expect((await ask(s.url, '/repos/p', admin, { type: 'init', pointer: 'main', files: {} })).status).toBe(200)
+    const r = await ask(s.url, '/repos/p', admin, { type: 'destroy', confirm: 'destroy' })
+    expect([r.status, r.body.reason]).toEqual([403, 'destroy-disabled'])
+    expect((await ask(s.url, '/repos/p', admin, { type: 'pointer', pointer: 'main' })).status).toBe(200)
+  })
+})
 
 describe('a server behind a proxy that says who people are', () => {
   test('takes the name from NAME_HEADER alone, and borrow-name no longer names anyone', async () => {

@@ -15,10 +15,13 @@ pub struct Settings {
     max_object_bytes: i64,
     // How often each repository runs `gc` by itself; 0 turns that off.
     gc_interval_ms: i64,
+    // Whether `destroy` may run at all. Roles are only claimed, so it is off unless the
+    // deployer turns it on (ALLOW_DESTROY).
+    allow_destroy: bool,
 }
 
 pub fn Settings.defaults() -> Settings {
-    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 8388608, gc_interval_ms: 86400000 }
+    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 8388608, gc_interval_ms: 86400000, allow_destroy: false }
 }
 
 pub struct SettingsError {
@@ -44,6 +47,15 @@ priv fn whole(raw: Option<str>, name: str, fallback: i64, min: i64, max: i64) ->
     n
 }
 
+priv fn flag(raw: Option<str>, name: str, fallback: bool) -> bool fails { SettingsError } {
+    let .Some(r) = raw else { return fallback }
+    let v = r.trim().lower()
+    if v == "" { return fallback }
+    if v == "1" || v == "true" { return true }
+    if v == "0" || v == "false" { return false }
+    fail SettingsError { message: "$name must be true or false, not ${jq(r)}" }
+}
+
 // The same names on Cloudflare (Worker vars) and on a VM; an empty or missing value means the
 // default.
 pub fn read_settings(env: std.json.Value) -> Settings fails { SettingsError } {
@@ -54,6 +66,7 @@ pub fn read_settings(env: std.json.Value) -> Settings fails { SettingsError } {
         gc_grace_ms: whole(as_str(field(env, "GC_GRACE_MS")), "GC_GRACE_MS", d.gc_grace_ms, 0, MAX_SAFE_INTEGER)?,
         max_object_bytes: whole(as_str(field(env, "MAX_OBJECT_BYTES")), "MAX_OBJECT_BYTES", d.max_object_bytes, 1, 2147483647)?,
         gc_interval_ms: whole(as_str(field(env, "GC_INTERVAL_MS")), "GC_INTERVAL_MS", d.gc_interval_ms, 0, MAX_SAFE_INTEGER)?,
+        allow_destroy: flag(as_str(field(env, "ALLOW_DESTROY")), "ALLOW_DESTROY", d.allow_destroy)?,
     }
 }
 
@@ -90,6 +103,7 @@ pub fn Settings.to_json(s: Settings) -> str {
         ("gcGraceMs", ji(s.gc_grace_ms)),
         ("maxObjectBytes", ji(s.max_object_bytes)),
         ("gcIntervalMs", ji(s.gc_interval_ms)),
+        ("allowDestroy", if s.allow_destroy { "true" } else { "false" }),
     ])
 }
 
