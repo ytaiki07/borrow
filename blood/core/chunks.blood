@@ -122,6 +122,7 @@ pub fn parse_manifest(data: [u8]) -> Option<Vec<Chunk>> {
     let line = ""
     for i in 0..text.len() {
         let c = text.byte(i)
+        if c >= 128 { return .None }
         if c != '\n' {
             line.push_byte(c)
             continue
@@ -131,7 +132,7 @@ pub fn parse_manifest(data: [u8]) -> Option<Vec<Chunk>> {
         let digits = line[65..line.len()].clone()
         if !hex_hash(hash) || digits.len() == 0 || digits.len() > 12 { return .None }
         for j in 0..digits.len() { if digits.byte(j) < '0' || digits.byte(j) > '9' { return .None } }
-        let size = try { std.num.parse_u64(digits)? } catch { _ => return .None }
+        let size = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
         if size == 0 { return .None }
         out.push(Chunk { hash, size })
         line = ""
@@ -160,4 +161,5 @@ test "chunks split data into pieces of the allowed sizes, and a manifest reads b
     let back = parse_manifest(m.view_of()) ?? []
     assert(back.len() == 2 && back[1].size == 7)
     assert(parse_manifest(std.bytes.of_str("hello").view_of()).is_none())
+    assert(parse_manifest(std.bytes.of_str("${MANIFEST_MAGIC}é").view_of()).is_none())
 }

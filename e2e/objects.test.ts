@@ -107,7 +107,7 @@ describe('large files as chunks', () => {
     const repo = new Repo()
     const a = bytes(100, 3)
     await objects(repo.path, 'PUT', await hashOf(a), a)
-    for (const bad of [MAGIC, `${MAGIC}zz 1\n`, `${MAGIC}${await hashOf(a)} 100`, `${MAGIC}${await hashOf(a)} 0\n`, `${MAGIC}${await hashOf(a)} ${4 * 1024 * 1024 + 1}\n`]) {
+    for (const bad of [MAGIC, `${MAGIC}zz 1\n`, `${MAGIC}é\n`, `${MAGIC}${await hashOf(a)} 100`, `${MAGIC}${await hashOf(a)} 0\n`, `${MAGIC}${await hashOf(a)} ${4 * 1024 * 1024 + 1}\n`]) {
       const r = await objects(repo.path, 'PUT', await hashOf(bad), bad)
       expect([r.status, ((await r.json()) as { reason: string }).reason], JSON.stringify(bad)).toEqual([400, 'bad-manifest'])
     }
