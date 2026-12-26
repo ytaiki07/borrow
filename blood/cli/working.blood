@@ -171,8 +171,10 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
     refusal("borrow", Reply { status, body: body.clone() })
 }
 
-priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions: [str], wait: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Fail } {
+// Borrows `regions`, waiting for them when `wait` says so. Answers false when Ctrl-C stopped the
+// wait, after withdrawing it.
+priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions: [str], wait: bool, watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals } fails { Fail } {
     let targets = std.buf.new<std.json.Value>()
     for reg in regions {
         let t = std.json.object()
@@ -187,7 +189,7 @@ priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions
     o.push("kind", jstr("mut"))
     o.push("wait", jbool(wait))
     let r = s.send("borrow", move o)?
-    if r.status == 200 { return }
+    if r.status == 200 { return true }
     if r.status != 202 { fail explain_borrow(r.status, r.body, pointer, base) }
     let who = ""
     if jget(r.body, "blockers") is .Some(.List { items }) {
@@ -198,14 +200,26 @@ priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions
         }
     }
     warn("waiting for ${if who.len() > 0 { who } else { "others" }} to be returned...")
-    let req = jtext(r.body, "req") ?? ""
-    let e = s.wait_event(task) { m => jtext(m, "task") == .Some(task.clone()) && (jtext(m, "event") == .Some("granted") || jtext(m, "event") == .Some("refused")) }?
-    if jtext(e, "event") == .Some("granted") { return }
-    let _ = req
+    let found = s.wait_event(task, watch) { m => jtext(m, "task") == .Some(task.clone()) && (jtext(m, "event") == .Some("granted") || jtext(m, "event") == .Some("refused")) }?
+    let .Some(e) = found else {
+        let c = std.json.object()
+        c.push("task", jstr(task))
+        c.push("wait", jnum(jint(r.body, "wait") ?? 0))
+        let _ = s.send("cancel", move c)?
+        return false
+    }
+    if jtext(e, "event") == .Some("granted") { return true }
     let body = std.json.object()
     body.push("reason", jget(e, "reason") ?? std.json.Value.Null)
     body.push("detail", jget(e, "detail") ?? std.json.Value.Null)
     fail explain_borrow(409, body.finish(), pointer, base)
+}
+
+// Gives back every borrow of `task`, for a command that Ctrl-C stopped.
+priv fn give_back(mut s: Session, task: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {
+    let rel = std.json.object()
+    rel.push("task", jstr(task))
+    let _ = s.send("release", move rel)?
 }
 
 priv fn reason_text(reason: str) -> str {
@@ -220,7 +234,7 @@ priv fn reason_text(reason: str) -> str {
 }
 
 pub fn cmd_push(argv: [str]) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Signals }
     fails { Fail } {
     let a = parse_args(argv, ["-m", "--message"], ["--wait"])?
     if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait]") }
@@ -242,6 +256,8 @@ pub fn cmd_push(argv: [str]) -> u8
     let pushed = local.clone()
     let s = Session.open(r)?
     defer Session.close(move s)
+    let watch = watch_signals()
+    defer unwatch_signals(move watch)
     let open = std.json.object()
     open.push("task", jstr(task))
     let info = s.must("open", move open)?
@@ -263,7 +279,13 @@ pub fn cmd_push(argv: [str]) -> u8
         if !covered { missing.push(reg.clone()) }
     }
     let borrowed = missing.len() > 0
-    if borrowed { take_borrows(mut s, task, pointer, base, missing.view_of(), wait)? }
+    if borrowed {
+        if !take_borrows(mut s, task, pointer, base, missing.view_of(), wait, watch)? {
+            give_back(mut s, task)?
+            warn("stopped; nothing was pushed, and what this push held was given back")
+            return STOPPED
+        }
+    }
     let edits = std.json.object()
     for c in ch {
         if c.kind == Kind.Deleted {
@@ -291,7 +313,11 @@ pub fn cmd_push(argv: [str]) -> u8
     if reply.status == 202 {
         let why = if jtext(reply.body, "reason") == .Some("frozen") { "the freeze to be lifted or an approval" } else { "required checks" }
         warn("waiting for $why (pending ${jint(reply.body, "pending") ?? 0})...")
-        let e = s.wait_event(task) { m => jtext(m, "event") == .Some("settled") && jtext(m, "op") == .Some(op.clone()) }?
+        let found = s.wait_event(task, watch) { m => jtext(m, "event") == .Some("settled") && jtext(m, "op") == .Some(op.clone()) }?
+        let .Some(e) = found else {
+            warn("stopped; the push stays queued while the lease lasts (LEASE_MS) and is refused once it runs out")
+            return STOPPED
+        }
         outcome = jget(e, "outcome") ?? std.json.Value.Null
     } else if reply.status != 200 && reply.status != 409 {
         fail refusal("integrate", reply)
@@ -320,7 +346,7 @@ pub fn cmd_push(argv: [str]) -> u8
 }
 
 pub fn cmd_hold(argv: [str]) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Signals }
     fails { Fail } {
     let a = parse_args(argv, [], ["--wait"])?
     if a.args.len() == 0 { fail usage("usage: borrow hold <path>[#L<from>-<to>]... [--wait]") }
@@ -339,12 +365,18 @@ pub fn cmd_hold(argv: [str]) -> u8
     let task = w.state.task.clone()
     let s = Session.open(r)?
     defer Session.close(move s)
+    let watch = watch_signals()
+    defer unwatch_signals(move watch)
     let open = std.json.object()
     open.push("task", jstr(task))
     let _ = s.must("open", move open)?
-    take_borrows(mut s, task, w.state.pointer, w.state.version, regions.view_of(), a.has("--wait"))?
+    if !take_borrows(mut s, task, w.state.pointer, w.state.version, regions.view_of(), a.has("--wait"), watch)? {
+        give_back(mut s, task)?
+        warn("stopped before anything was held")
+        return STOPPED
+    }
     let joined = std.text.join(regions, ", ")
-    say("holding $joined on ${w.state.pointer} (from v${w.state.version}); edit, then run `borrow push`. The borrows end when this stops (Ctrl-C) and the lease runs out.")
+    say("holding $joined on ${w.state.pointer} (from v${w.state.version}); edit, then run `borrow push`. Ctrl-C gives them back.")
     loop {
         // Notices that arrive while holding.
         let i: u64 = 0
@@ -357,7 +389,14 @@ pub fn cmd_hold(argv: [str]) -> u8
             i = i + 1
         }
         s.events.clear()
-        std.time.sleep(std.time.millis(1000))
+        for _ in 0..10 {
+            if stopped(watch) {
+                give_back(mut s, task)?
+                say("stopped; $joined given back")
+                return STOPPED
+            }
+            std.time.sleep(std.time.millis(100))
+        }
         let o = std.json.object()
         o.push("task", jstr(task))
         let r2 = s.send("heartbeat", move o)?
