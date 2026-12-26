@@ -48,6 +48,12 @@ describe('the client refuses what it cannot do', () => {
     expect(r.output).toContain('set BORROW_NAME')
   })
 
+  test('a BORROW_EXTRA_HEADER that is not "Name: value" stops the command before anything is sent', async () => {
+    const r = await cli(await dir(), ['clone', 'http://127.0.0.1:1/repos/a'], { ...agent, BORROW_EXTRA_HEADER: 'no colon' })
+    expect(r.code).toBe(1)
+    expect(r.output).toContain('BORROW_EXTRA_HEADER must look like')
+  })
+
   test('commands that need a working copy say so outside one', async () => {
     for (const cmd of ['status', 'push', 'pull', 'log', 'diff']) {
       const r = await cli(await dir(), [cmd], agent)
