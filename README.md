@@ -1,9 +1,11 @@
 # borrow
 
-多数のエージェントが同じリポジトリを並列に変更するための、借用ベースの VCS。競合をマージのときに解くのではなく、Rust の借用のように編集の前に防ぐ。同じ本体が 2 つの土台で動く。
+多数のエージェントが同じリポジトリを並列に変更するための、借用ベースの VCS。競合をマージのときに解くのではなく、Rust の借用のように編集の前に防ぐ。
 
-- **Cloudflare Workers**：リポジトリごとに 1 つの Durable Object（DO）が借用マネージャーになり、中身は R2 に置く
-- **普通の VM**：1 つの実行ファイル（`borrow serve`）がすべてのリポジトリを持ち、状態はリポジトリごとの SQLite、中身はディスクに置く
+サーバーは 1 つだけで、Cloudflare Workers にも普通の VM にも、同じコード・同じ設定（`wrangler.jsonc`）のまま置く。違うのは入れ方だけ。
+
+- **Cloudflare Workers**：`bun run deploy`。リポジトリごとに 1 つの Durable Object（DO）が借用マネージャーになり、中身は R2 に置く
+- **普通の VM**：`bun run build:server` で、[workerd](https://github.com/cloudflare/workerd)（Cloudflare の Workers のランタイムのオープンソース版）に同じコードを入れた 1 つの実行ファイル `dist/borrow-server` を作って置く。DO も R2 も workerd が手元のディスクで動かす
 
 browser-runtime の `packages/borrow` を一般化したもの。作業領域（サンドボックス）からは切り離してあり、エージェントはどこで作業してもよい。サーバーが持つのは版・ポインター・借用・統合の待ちの列だけ。
 
@@ -11,24 +13,22 @@ browser-runtime の `packages/borrow` を一般化したもの。作業領域（
 
 | 場所            | 中身                                                                                                                                          |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/core/`     | 土台によらない本体。借用・統合・凍結の規則（`repo.ts`）、HTTP の口と認証（`http.ts`）、中身のストア（`objects.ts`）、設定（`settings.ts`）。土台には `host.ts` の `Host`（SQL・トランザクション・alarm・接続・バケット）だけを求める |
-| `src/workers/`  | Workers の土台。Worker の入口（`index.ts`）、`Host` を DO の SQLite と alarm と Hibernation の WebSocket で満たす DO（`repo.ts`）、R2（`r2.ts`）  |
-| `src/cli/`      | git のように手元の作業コピーで使うコマンド（`clone`・`push`・`pull` など）。作業コピーの状態は `.borrow/` に置き、借用と統合はサーバーの WebSocket の口をそのまま使う |
-| `src/vm/`       | VM の土台。Bun のサーバー（`server.ts`）、リポジトリごとの SQLite とタイマーの alarm（`registry.ts`）、ディスクの中身（`fs-bucket.ts`）、トークン（`tokens.ts`）、バックアップ（`backup.ts`）、コマンド（`main.ts`） |
-| `blood/`        | [Blood](https://github.com/anomalyco/blood) で書いた部分。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`wasm/` がそれを WebAssembly として外に出す口で、`src/core/regions.ts` が読み込んで本体から呼ぶ（Workers も Bun も同じ `.wasm`）。`cli/` が手元用のコマンドで、同じ `core` をネイティブで使う |
+| `src/core/`     | サーバーのすべて。入口（`main.ts`）、リポジトリごとの DO（`durable.ts`）、R2（`r2.ts`）、借用・統合・凍結の規則（`repo.ts`）、HTTP の口と認証（`http.ts`）、中身のストア（`objects.ts`）、設定（`settings.ts`）。規則は `host.ts` の `Host`（SQL・トランザクション・alarm・接続・バケット）だけを求め、`durable.ts` がそれを DO で満たす |
+| `blood/`        | [Blood](https://github.com/anomalyco/blood) で書いた部分。`core/` が領域の判定（`region.blood`）と行の差分・行番号の写し・`splice`（`lines.blood`）、`wasm/` がそれを WebAssembly として外に出す口で、`src/core/regions.ts` が読み込んで本体から呼ぶ（Workers でも VM でも同じ `.wasm`）。`cli/` が手元用のコマンドで、同じ `core` をネイティブで使う |
 | `proofs/`       | Lean 4 の証明。領域の判定と行番号の写しの性質を証明し、証明済みのモデルの答えを `test/lean-vectors.json` に書き出す                             |
 | `spec/`         | TLA+ の仕様。借用・統合・凍結・ポインターの移動・リース切れを状態遷移として書き、TLC で検査する                                                 |
-| `test/`         | 境界値と、受け付けてはいけない入力・状態だけを確かめる。`test/vm/` は VM だけのもの（起動を断る設定、トークンの管理、バックアップを断る場合）    |
-| `e2e/`          | 正常系をすべて確かめる。同じテストを Workers（workerd の中）と VM（実際に `borrow serve` を起動して）の両方で流す。`e2e/timing/` は Workers の alarm を直接動かすもの、`e2e/vm/` は再起動・停止・トークンの読み直し・バックアップ |
-| `deploy/`       | VM に置く systemd のユニットと環境変数の例                                                                                                     |
+| `test/`         | 境界値と、受け付けてはいけない入力・状態だけを確かめる。`test/vm/` は VM に置いたときだけのもの（設定の誤り、同じデータディレクトリの 2 つ目のサーバー、中身の大きさの上限）とコマンドのテスト |
+| `e2e/`          | 正常系をすべて確かめる。同じテストを Workers（vitest の中の workerd）と VM（`dist/borrow-server` を `deploy/borrow-serve` で実際に起動して）の両方で流す。`e2e/timing/` は Workers の alarm を直接動かすもの、`e2e/vm/` は再起動・停止・トークンの入れ替え・データディレクトリの写し |
+| `deploy/`       | VM に置くための起動スクリプト（`borrow-serve`）、systemd のユニット、環境変数の例                                                              |
+| `wrangler.jsonc` | サーバーの設定。Workers へのデプロイにも、VM の実行ファイルにもこれを使う                                                                     |
 
 - 中身（ファイルの内容）は、リポジトリごとの名前空間（`<リポジトリ>/<SHA-256>`）で置き、本体はハッシュしか持たない。同じリポジトリの中で同じ中身は 1 つだけ置く。版はファイルのパスからハッシュへの表（木）で、木もハッシュで指す
 - 中身は gzip で縮むときだけ縮めて置き、読むときに戻してからハッシュを確かめる
-- 1 つのリポジトリの操作は 1 つずつ順に行い、書き込みはトランザクションでまとめる。Workers では DO が ID ごとに世界で 1 つしか動かないこと、VM ではデータディレクトリのロックが 1 つのプロセスしか持てないことで、マネージャーが 2 つになることはない
+- 1 つのリポジトリの操作は 1 つずつ順に行い、書き込みはトランザクションでまとめる。Workers では DO が ID ごとに世界で 1 つしか動かないこと、VM では `deploy/borrow-serve` がデータディレクトリのロック（`flock`）を 1 つのプロセスにしか持たせないことで、マネージャーが 2 つになることはない
 
 ## セットアップ
 
-Blood は `~/.blood`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く。どれも PATH になくてよい（スクリプトが見つける）。Blood で WebAssembly を作るには Clang 16 以上と `wasm-ld`（LLVM の lld）も要る。
+Blood は `~/.blood`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く。どれも PATH になくてよい（スクリプトが見つける）。Blood で WebAssembly を作るには Clang 16 以上と `wasm-ld`（LLVM の lld）も要る。workerd は `bun install` で入る（`package.json` で版を固定している）。
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh   # blood/workspace.blood が 0.0.23 を指定している
@@ -40,93 +40,98 @@ bun install
 bun run test
 ```
 
-- `bun run test`：Blood の core を WebAssembly にビルドし、Workers（unit・e2e・e2e-timing）と VM（unit-vm・e2e-vm）のテストを流す。片方だけなら `test:workers` か `test:vm`
+- `bun run test`：Blood の core を WebAssembly に、VM の実行ファイルを `dist/borrow-server` に、Blood 版のコマンドを `dist/client/borrow` に作り、Workers（unit・e2e・e2e-timing）と VM（unit-vm・e2e-vm）のテストを流す。片方だけなら `test:workers` か `test:vm`
 - `bun run check:proofs`：Lean の証明をビルドし、表を作り直し（コミット済みの表と食い違えば失敗）、Blood の実装と突き合わせる
 - `bun run test:blood`：Blood のテスト（core の境界の例と、コマンドの URL・除外の規則）
-- `bun run test:cli`：Blood 版のコマンドを作り、コマンドのテスト（`test/vm/cli.test.ts`・`e2e/vm/cli.test.ts`）をそれに対して流す。`BORROW_CLI` に実行ファイルを渡すと、ほかの版でも同じテストを流せる
+- `bun run test:cli`：コマンドのテスト（`test/vm/cli.test.ts`・`e2e/vm/cli.test.ts`）だけを流す。`BORROW_CLI` に実行ファイルを渡すと、ほかの版でも同じテストを流せる（`BORROW_SERVER` でサーバーの実行ファイルも替えられる）
 - `bun run check:spec`：TLC で仕様の安全性（`Borrow.cfg`）と活性（`Liveness.cfg`）を検査する
 - `bun run check`：型検査・テスト・証明・仕様をまとめて行う
 - `bun run deploy`：Cloudflare にデプロイする（`wrangler login` と R2 のバケット `borrow-objects` が要る）
-- `bun run build:vm`：VM に置く 1 つの実行ファイル `dist/borrow` を作る（Bun も Node も要らない、glibc の Linux で動く）
-- `bun run serve`：VM の土台を手元で動かす
+- `bun run build:server`：VM に置く 1 つの実行ファイル `dist/borrow-server` を作る（約 150 MB。Bun も Node も要らない、glibc の Linux で動く）
+- `bun run serve`：VM と同じ形で手元に動かす（データは `./data`、トークンは環境変数 `TOKENS`）
 
 役割は 3 つ。`agent` はタスクを開いて借用し統合する。`checker` は統合を待っている木を取ってきて検査の結果を返す。`admin` はそれに加えて、初期化・ポインター・タグ・凍結・条件・承認・掃除・削除を扱う。どのトークンもすべてのリポジトリに使える。
 
-### Workers に置く
+トークンは JSON で、キーがトークン、値が役割と名前。Workers でも VM でも同じ形で、名前も同じ `TOKENS`。
 
-トークンは Worker の secret `TOKENS` に JSON で置く。どのトークンもすべてのリポジトリに使える。キーがトークン、値が役割と名前。
+```json
+{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"checker","name":"ci"},"<admin-token>":{"role":"admin","name":"admin"}}
+```
+
+トークンには長いランダムな文字列を使う（`openssl rand -base64 32 | tr '+/' '-_' | tr -d '='` など）。`TOKENS` がないか読めない形のとき、サーバーは何も受け付けず、`/healthz` を含むすべての要求に `500` の `misconfigured` と理由を返す。
+
+設定は `wrangler.jsonc` の `vars` に書く。空なら既定。おかしな値のときも `misconfigured` を返す。
+
+| 変数               | 既定        | 意味                                         |
+| ------------------ | ----------- | -------------------------------------------- |
+| `LEASE_MS`         | `30000`     | リースの長さ                                 |
+| `MAX_BORROW_MS`    | `3600000`   | 借用を持っていられる長さ                     |
+| `GC_GRACE_MS`      | `86400000`  | `gc` が置いたばかりの中身を消さない猶予      |
+| `MAX_OBJECT_BYTES` | `104857600` | 1 つの中身の大きさの上限（超えると `413`）   |
+
+### Workers に置く
 
 ```sh
 bunx wrangler r2 bucket create borrow-objects
-echo '{"<agent-token>":{"role":"agent","name":"agent-1"},"<ci-token>":{"role":"checker","name":"ci"},"<admin-token>":{"role":"admin","name":"admin"}}' | bunx wrangler secret put TOKENS
+echo 'TOKENS=<上の JSON>' > .secrets && bun run build:core && bunx wrangler deploy --secrets-file .secrets && rm .secrets   # 初回
+echo '<上の JSON>' | bunx wrangler secret put TOKENS                                                                     # 2 回目からトークンを替えるとき
+bun run deploy                                                                                                          # 2 回目からコードや vars を替えるとき
 ```
 
-リースの長さ（`LEASE_MS`、既定 30 秒）、借用を持っていられる長さ（`MAX_BORROW_MS`、既定 1 時間）、`gc` の猶予（`GC_GRACE_MS`、既定 24 時間）は Worker の vars で変えられる。
+`wrangler.jsonc` が `TOKENS` を必須の secret にしているので、`TOKENS` のない Worker は作られない（初回だけ `--secrets-file` で一緒に渡す）。
 
 ### VM に置く
 
+VM に置くのは、ビルドした実行ファイル `dist/borrow-server` と、起動スクリプト `deploy/borrow-serve` の 2 つだけ。`borrow-serve` は 1 つのデータディレクトリをロックしてから、DO・R2 の置き場をすべてそこに向けて `borrow-server` を起動する。
+
 ```sh
-bun run build:vm
-scp dist/borrow deploy/borrow.service deploy/borrow.env vm:
+bun run build:server
+scp dist/borrow-server deploy/borrow-serve deploy/borrow.service deploy/borrow.env vm:
 ssh vm
-sudo install -m 755 borrow /usr/local/bin/borrow
+sudo install -m 755 borrow-server borrow-serve /usr/local/bin/
 sudo useradd --system --home /var/lib/borrow --shell /usr/sbin/nologin borrow
 sudo install -d -m 700 -o borrow -g borrow /var/lib/borrow
-sudo install -D -m 644 borrow.env /etc/borrow/borrow.env
+sudo install -D -m 600 borrow.env /etc/borrow/borrow.env   # TOKENS='<上の JSON>' をここに書く（一重引用符で囲む）
 sudo install -m 644 borrow.service /etc/systemd/system/borrow.service
-sudo -u borrow BORROW_DATA=/var/lib/borrow borrow token add admin admin
-sudo -u borrow BORROW_DATA=/var/lib/borrow borrow token add agent agent-1
 sudo systemctl daemon-reload && sudo systemctl enable --now borrow
 curl -s http://127.0.0.1:8787/healthz
 ```
 
-`token add` はトークンを一度だけ表示する。トークンの追加と取り消し（`token revoke <名前>`）は、動いているサーバーが 1 秒以内に読み直すので、止めなくてよい。読めない形に書き換えられたときは、前のトークンのまま動き続けて `tokens-reload-failed` を記録する。
+| 環境変数         | 既定               | 意味                                                         |
+| ---------------- | ------------------ | ------------------------------------------------------------ |
+| `TOKENS`         | なし               | トークン（Workers の secret と同じ形）                        |
+| `BORROW_DATA`    | `/var/lib/borrow`  | データディレクトリ                                           |
+| `BORROW_LISTEN`  | `127.0.0.1:8787`   | 待ち受けるアドレス。ポートが `0` なら空いているものを使う    |
+| `BORROW_SERVER`  | `borrow-serve` と同じ場所の `borrow-server` | 起動する実行ファイル                    |
+
+- トークンを替えるときは `/etc/borrow/borrow.env` を書き換えて `sudo systemctl restart borrow`。リポジトリの状態はディスクにあるので、再起動で失われない（つながっていたエージェントはつなぎ直す）
+- `vars` の設定を替えるときは、`wrangler.jsonc` を書き換えて `bun run build:server` し直し、実行ファイルを置き換える（Workers でデプロイし直すのと同じ）
+- サーバー自身は TLS を持たない。ネットワークに出すときは、WebSocket を通せるリバースプロキシで TLS を付ける（Caddy なら `reverse_proxy 127.0.0.1:8787` だけでよい）。トークンは平文の HTTP では盗み見られる
+- SIGTERM を受けると、新しい接続を断り、開いている接続が終わってから止まる。エージェントがつながったままだと止まらないので、ユニットは 10 秒で強制的に止める。リポジトリが書き込みを終えた状態はそのままディスクに残る
+- 同じデータディレクトリで 2 つ目のサーバーを起動しようとすると、`borrow-serve` が断る
 
 Docker で動かすときは、先に作った実行ファイルをイメージに入れる。
 
 ```sh
-bun run build:vm && docker build -t borrow .
-docker run -d --name borrow -p 127.0.0.1:8787:8787 -v borrow-data:/data borrow
-docker exec borrow borrow token add admin admin
+bun run build:server && docker build -t borrow .
+docker run -d --name borrow -p 127.0.0.1:8787:8787 -v borrow-data:/data -e TOKENS='<上の JSON>' borrow
 ```
 
-設定はすべて環境変数で渡す。おかしな値のときは起動を断る。
+データディレクトリの中身（workerd が作る）：
 
-| 変数                       | 既定                         | 意味                                                                                    |
-| -------------------------- | ---------------------------- | --------------------------------------------------------------------------------------- |
-| `BORROW_HOST`              | `127.0.0.1`                  | 待ち受けるアドレス。ループバック以外で TLS なしのときは警告を記録する                    |
-| `BORROW_PORT`              | `8787`                       | 待ち受けるポート。`0` なら空いているものを使う                                          |
-| `BORROW_DATA`              | `./data`                     | データディレクトリ                                                                      |
-| `BORROW_TOKENS_FILE`       | `$BORROW_DATA/tokens.json`   | トークンのファイル（形は Workers の `TOKENS` と同じ）                                    |
-| `BORROW_TOKENS`            | なし                         | トークンを JSON で直接渡す（ファイルの代わり。`BORROW_TOKENS_FILE` とは一緒に使えない） |
-| `BORROW_TLS_CERT` / `_KEY` | なし                         | 2 つそろえて渡すと、サーバー自身が TLS で待ち受ける                                     |
-| `BORROW_LEASE_MS`          | `30000`                      | リースの長さ                                                                            |
-| `BORROW_MAX_BORROW_MS`     | `3600000`                    | 借用を持っていられる長さ                                                                |
-| `BORROW_GC_GRACE_MS`       | `86400000`                   | `gc` が置いたばかりの中身を消さない猶予                                                  |
-| `BORROW_MAX_OBJECT_BYTES`  | `104857600`                  | 1 つの中身の大きさの上限（超えると 413）                                                 |
+| 場所                         | 中身                                                                             |
+| ---------------------------- | -------------------------------------------------------------------------------- |
+| `borrow-Repo/<ID>.sqlite`    | リポジトリごとの DO の状態（SQLite）。`metadata.sqlite` は alarm などの workerd の記録 |
+| `r2/`                        | 中身（R2 のバケット）。オブジェクトごとの JSON（`objects/`）と中身のバイト（`blobs/`） |
+| `lock`                       | `borrow-serve` が持つロック。プロセスが死ねば OS が外す                           |
 
-トークンは平文の HTTP では盗み見られるので、ネットワークに出すときは TLS を付ける。前に置くリバースプロキシは WebSocket を通せるものなら何でもよい（Caddy なら `reverse_proxy 127.0.0.1:8787` だけでよい）。
-
-データディレクトリの中身：
-
-| 場所                                         | 中身                                                                                         |
-| -------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `repos/<名前>.sqlite`                         | リポジトリの状態（WAL、`synchronous=FULL`）                                                  |
-| `objects/<名前>/<先頭 2 文字>/<ハッシュ>[.gz]` | 中身。一時ファイルに書いて fsync してから名前を付けるので、途中で落ちても壊れた中身は残らない |
-| `lock.sqlite`                                 | 1 つのサーバーだけが持てる排他ロック。プロセスが死ねば OS が外す                              |
-| `tokens.json`                                 | トークン（`token add` が 600 で作る）                                                          |
-
-起動するとすべてのリポジトリを開き、期限が来ているリースや凍結を片付けて、次の alarm を掛け直す。SIGTERM を受けると、新しい接続を断り、処理中のメッセージを終え、全員に `1001` を送って切ってから止まる（5 秒で閉じない接続は切る）。
-
-`borrow backup <ディレクトリ>` は、動かしたまま、各リポジトリの SQLite を `VACUUM INTO` で写し、中身とトークンを写す。中身は変わらないので、前のバックアップと同じディレクトリに取れば新しい中身だけを写す。戻すときは、そのディレクトリを `BORROW_DATA` にして起動するだけでよい。バックアップの途中に `gc` を呼ばない。
-
+バックアップは、止めてからデータディレクトリを丸ごと写す（`sudo systemctl stop borrow && sudo cp -a /var/lib/borrow /backup/borrow-$(date +%F) && sudo systemctl start borrow`）。戻すときは、写したディレクトリを `BORROW_DATA` にして起動するだけでよい。
 
 ## コマンドで使う（git のように）
 
-API を直接話さなくても、`borrow` のコマンドで手元のディレクトリを作業コピーにして使える。コマンドは git と同じように、手元の 1 つの実行ファイルをダウンロードして使う。サーバー（Workers か VM）はホスティングだけを受け持つ。
+API を直接話さなくても、`borrow` のコマンドで手元のディレクトリを作業コピーにして使える。コマンドは git と同じように、手元の 1 つの実行ファイル（`dist/client/borrow`）をダウンロードして使う。サーバー（Workers か VM）はホスティングだけを受け持つ。
 
 - **`dist/client/borrow`**：[Blood](https://github.com/anomalyco/blood) で書いた手元用のコマンド（`blood/cli`、約 2 MB のネイティブの実行ファイル）。`bun run build:cli` で作る。https と wss には Blood の TLS 1.3 を使う。**Blood の TLS と暗号はまだ監査されていない（Blood 自身が本番では使わないよう書いている）ので、トークンを送る経路として扱うときはこの点を承知のうえで使う**。社内の CA などで署名した証明書のサーバーには、`SSL_CERT_FILE` にその PEM を渡す（システムの信頼するルートの代わりになる）
-- **`dist/borrow`**：サーバーの実行ファイル（Bun）にも同じコマンドが入っている（`src/cli/`）。作業コピーの形は同じなので、どちらで作った作業コピーにも、もう片方を使える
 
 git と違って競合を後で直すのではなく、`push` のときに「自分が変えた行だけ」を借りてから統合するので、ほかの人と同じ行を変えていればその場で断られる。違う行なら、古い版から変えたものでもサーバーが今の版に差し込む。
 
@@ -151,7 +156,7 @@ borrow log                                                        # ポインタ
 | `borrow diff [<パス>...]` | 変更した行（文脈の行は付けない） |
 | `borrow pull` | ポインターの最新の版に手元をそろえる。手元でも変えたファイルがサーバーでも変わっていたら、何も書き換えずに断る |
 | `borrow push [-m <メッセージ>] [--wait]` | 変えたテキストファイルは変えた行だけを、新しいファイル・消したファイル・バイナリはファイルごとに `&mut` で借り、統合して返す。ほかのタスクが持っていれば断る（`--wait` なら返されるのを待つ）。条件の検査や凍結で待つときは、ハートビートを送りながら結果を待つ |
-| `borrow hold <領域>... [--wait]` | 編集の前に領域（`src/a.ts`、`src/a.ts#L10-20`、ディレクトリ）を借りて持ち続ける。前に出したまま動かし、同じ作業コピーの `push` が統合すると終わる。Ctrl-C で止めると、Bun 版はその場で返し、Blood 版はリース（`LEASE_MS`）が切れたときに返る |
+| `borrow hold <領域>... [--wait]` | 編集の前に領域（`src/a.ts`、`src/a.ts#L10-20`、ディレクトリ）を借りて持ち続ける。前に出したまま動かし、同じ作業コピーの `push` が統合すると終わる。Ctrl-C で止めると、リース（`LEASE_MS`）が切れたときに返る |
 | `borrow restore <パス>...` | 手元の変更を捨てて、手元の版の中身に戻す（新しく作ったファイルは触らない） |
 | `borrow log [-n <数>]` | ポインターの版を新しい順に（`*` が手元の版） |
 | `borrow pointers` | ポインターの一覧 |
@@ -285,8 +290,9 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 - Blood はまだ pre-alpha で、1.0 までは書き方が変わる。`blood/workspace.blood` で版を 0.0.23 に固定している
 - 中身は版ごとにファイル全体を置く（gzip で縮めるだけ）。Git の packfile のように、似た中身を差分で詰めることはまだしない
 - `gc` は手で呼ぶ。決まった間隔で自動で動かすことはまだしない
-- VM の土台は 1 台で動く。複数台に分けたり、別の台に写し続けたりすることはまだしない（バックアップを取って戻すだけ）
-- VM の土台は起動のときにすべてのリポジトリを開く。リポジトリが数万を超えるような使い方はまだ考えていない
-- Docker のイメージは、このリポジトリの検証（`bun run check`）では作っていない
+- VM に置いたサーバーは 1 台で動く。workerd にはバケットを共有して複数台で動くクラスターの仕組みがあるが、まだ試していない
+- VM で使う workerd の機能のうち、R2 のバケットと DO のディスクへの保存は workerd が実験的（`--experimental`）としているもの。そのため `package.json` で workerd の版を固定している
+- VM のバックアップは止めてから写す。動かしたまま写す仕組みはない
+- Docker のイメージと systemd のユニットは、このリポジトリの検証（`bun run check`）では動かしていない
 - Blood 版のコマンドは Ctrl-C を受け取らないので、`hold` や `push --wait` を止めたときの借用と待ちは、リースが切れるまで残る
 - コマンドの `push` は、同じ行を変えた相手とのマージを手伝わない（断って、どの行かを示すだけ）。シンボリックリンクと、サーバーが受け付けないパス（`#` を含むものなど）は追わない

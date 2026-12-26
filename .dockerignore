@@ -1,2 +1,3 @@
 *
-!dist/borrow
+!dist/borrow-server
+!deploy/borrow-serve

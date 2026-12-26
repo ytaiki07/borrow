@@ -36,10 +36,12 @@ function authenticate(request: Request, tokens: Tokens): Caller | null {
   return (m && tokens.get(m[1]!)) || null
 }
 
-async function objects(request: Request, store: Store, hash: string): Promise<Response> {
+async function objects(request: Request, store: Store, hash: string, maxBytes: number): Promise<Response> {
   if (!isHash(hash)) return json(400, { reason: 'bad-hash' })
   if (request.method === 'PUT') {
+    if (Number(request.headers.get('content-length') ?? 0) > maxBytes) return json(413, { reason: 'too-large' })
     const data = new Uint8Array(await request.arrayBuffer())
+    if (data.length > maxBytes) return json(413, { reason: 'too-large' })
     if ((await sha256(data)) !== hash) return json(400, { reason: 'hash-mismatch' })
     await store.put(data, hash)
     return json(200, { hash })
@@ -53,14 +55,14 @@ async function objects(request: Request, store: Store, hash: string): Promise<Re
   return json(405, { reason: 'method-not-allowed' })
 }
 
-export async function route(request: Request, tokens: Tokens, bucket: Bucket): Promise<Routed> {
+export async function route(request: Request, tokens: Tokens, bucket: Bucket, maxObjectBytes: number): Promise<Routed> {
   const url = new URL(request.url)
   if (url.pathname === '/healthz') return { response: json(200, { ok: true }) }
   const caller = authenticate(request, tokens)
   if (!caller) return { response: json(401, { reason: 'unauthenticated' }) }
   const [head, name, ...rest] = url.pathname.split('/').filter(Boolean)
   if (head !== 'repos' || !name || !isRepoName(name)) return { response: json(404, { reason: 'no-such-route' }) }
-  if (rest.length === 2 && rest[0] === 'objects') return { response: await objects(request, new Store(bucket, name), rest[1]!) }
+  if (rest.length === 2 && rest[0] === 'objects') return { response: await objects(request, new Store(bucket, name), rest[1]!, maxObjectBytes) }
   if (rest.length > 0) return { response: json(404, { reason: 'no-such-route' }) }
   if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket') return { response: json(426, { reason: 'websocket-required' }) }
   return { repository: name, caller }
