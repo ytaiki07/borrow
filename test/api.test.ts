@@ -76,6 +76,8 @@ describe('objects and initialization', () => {
     const missing = await hashOf('never stored')
     expect((await fresh.send('admin', 'init', { pointer: 'main', files: { a: missing } })).body.reason).toBe('missing-object')
     expect((await fresh.send('admin', 'init', { pointer: 'main', files: { '../a': missing } })).body.reason).toBe('bad-path')
+    for (const p of ['.git/hooks/post-checkout', 'sub/.GIT/config', '.borrow/state.json', 'a\u0000b'])
+      expect((await fresh.send('admin', 'init', { pointer: 'main', files: { [p]: missing } })).body.reason, p).toBe('bad-path')
   })
 })
 
@@ -262,6 +264,7 @@ describe('integrating', () => {
     const send = (body: unknown) => repo.send('a1', 'integrate', { task: 't1', ...(body as object) })
     expect((await send({ pointer: 'main', base: 1, changes: {} })).body.reason).toBe('bad-op')
     expect((await send({ op: 'x', pointer: 'main', base: 1, changes: { 'a.txt#L1': null } })).body.reason).toBe('bad-path')
+    expect((await send({ op: 'x', pointer: 'main', base: 1, changes: { '.git/config': null } })).body.reason).toBe('bad-path')
     expect((await send({ op: 'x', pointer: 'main', base: 1, changes: { 'a.txt': 'zz' } })).body.reason).toBe('bad-hash')
     expect((await send({ op: 'x', parts: [] })).body.reason).toBe('bad-parts')
     const part = { pointer: 'main', base: 1, changes: { 'a.txt': await repo.put('b\n') } }

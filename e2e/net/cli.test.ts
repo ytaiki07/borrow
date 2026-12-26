@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { afterEach, describe, expect, inject, test } from 'vitest'
@@ -189,6 +189,20 @@ describe('pushing', () => {
     await repo.task('a2', 't3')
     expect((await repo.borrow('a2', 't3', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
     expect(await repo.version()).toBe(1)
+  })
+
+  test('pull refuses to write a new file through a symbolic link to a directory outside', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const wc = await cloned(repo)
+    const outside = await dir()
+    await symlink(outside, join(wc, 'd'))
+    await repo.task('a2', 't2')
+    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'd/new.txt' }])
+    await repo.integrate('a2', 't2', 1, { 'd/new.txt': 'theirs\n' })
+    const r = await cli(wc, ['pull'], as('a1'))
+    expect(r.code).toBe(1)
+    expect(r.output).toContain('symbolic link')
+    expect(await readdir(outside)).toEqual([])
   })
 
   test('Ctrl-C while push waits for a check withdraws the integration and gives the borrows back', async () => {
