@@ -155,22 +155,54 @@ pub fn refusal(what: str, r: Reply) -> Fail {
     oops("$what refused: $reason$detail")
 }
 
+// Watches Ctrl-C (SIGINT) and SIGTERM while a command waits, so it can give back what it holds
+// before it stops. Without a way to watch signals the command waits as before.
+pub fn watch_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?) } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn unwatch_signals(move watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move watch {
+        .Some(w) => {
+            let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+        },
+        .None => (),
+    }
+}
+
+// Whether Ctrl-C or SIGTERM arrived since the last look.
+pub fn stopped(watch: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    match watch {
+        .Some(w) => try { std.sys.Signals.try_recv(w)? is .Some(_) } catch { std.sys.IoError { .. } => false },
+        .None => false,
+    }
+}
+
+// The exit status of a command that Ctrl-C stopped, as shells give one (128 + SIGINT).
+pub const STOPPED: u8 = 130
+
 // Waits for a notice that `wanted` accepts, sending a heartbeat for `task` every few seconds so
-// the lease does not run out meanwhile.
-pub fn Session.wait_event(mut s: Session, task: str, wanted: std.json.Value -> bool) -> std.json.Value
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {
+// the lease does not run out meanwhile. Answers none when Ctrl-C or SIGTERM stops the wait.
+pub fn Session.wait_event(mut s: Session, task: str, watch: Option<std.sys.SignalWatcher>, wanted: std.json.Value -> bool) -> Option<std.json.Value>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { Fail } {
+    let quiet: u64 = 0
     loop {
         let i: u64 = 0
         while i < s.events.len() {
-            if wanted(s.events[i]) { return s.events[i].clone() }
+            if wanted(s.events[i]) { return .Some(s.events[i].clone()) }
             i = i + 1
         }
-        if s.read(5_000)? is .Some(m) {
+        if stopped(watch) { return .None }
+        if s.read(1_000)? is .Some(m) {
             if jget(m, "event") is .Some(_) { s.events.push(m) }
         } else {
-            let hb = std.json.object()
-            hb.push("task", jstr(task))
-            let _ = s.send("heartbeat", move hb)?
+            quiet = quiet + 1
+            if quiet >= 5 {
+                quiet = 0
+                let hb = std.json.object()
+                hb.push("task", jstr(task))
+                let _ = s.send("heartbeat", move hb)?
+            }
         }
     }
 }

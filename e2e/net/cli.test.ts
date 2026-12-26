@@ -158,6 +158,39 @@ describe('pushing', () => {
     expect(await repo.file('a.txt')).toBe('mine\n')
   })
 
+  test('Ctrl-C on hold gives the regions back at once, without waiting for the lease', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const wc = await cloned(repo, 'a1')
+    const holder = spawn(cliPath(), ['hold', 'a.txt'], { cwd: wc, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') } })
+    const exit = new Promise<number | null>((ok) => holder.on('exit', ok))
+    let out = ''
+    await new Promise<void>((ok) => holder.stdout.on('data', (d) => ((out += d), out.includes('holding') && ok())))
+    await repo.task('a2', 't2')
+    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(409)
+    holder.kill('SIGINT')
+    expect(await exit).toBe(130)
+    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
+  })
+
+  test('Ctrl-C while push --wait waits withdraws the wait and pushes nothing', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    await repo.task('a2', 't2')
+    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])
+    const wc = await cloned(repo)
+    await writeFile(join(wc, 'a.txt'), 'mine\n')
+    const pusher = spawn(cliPath(), ['push', '--wait'], { cwd: wc, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') } })
+    const exit = new Promise<number | null>((ok) => pusher.on('exit', ok))
+    let err = ''
+    await new Promise<void>((ok) => pusher.stderr.on('data', (d) => ((err += d), err.includes('waiting for') && ok())))
+    pusher.kill('SIGINT')
+    expect(await exit).toBe(130)
+    await repo.send('a2', 'release', { task: 't2' })
+    // Had the wait stayed in line, it would have taken a.txt as soon as it was returned.
+    await repo.task('a2', 't3')
+    expect((await repo.borrow('a2', 't3', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
+    expect(await repo.version()).toBe(1)
+  })
+
   test('restore puts back the version of a changed file and leaves new files alone', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'd/b.txt': 'b\n' })
     const wc = await cloned(repo)
