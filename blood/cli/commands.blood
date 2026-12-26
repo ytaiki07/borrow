@@ -1,20 +1,46 @@
 namespace bcli
 
-pub const USAGE: str = "usage (git-like):
-  borrow init <repo-url> [-p <pointer>]      create a repository from the current directory (as admin)
-  borrow clone <repo-url> [<dir>] [-p <pointer>]
-                                             download a pointer's version into a new working copy
-  borrow status                              show what changed here since the version you have
-  borrow diff [<path>...]                    show the changed lines
-  borrow pull                                bring the working copy up to the pointer's latest version
-  borrow push [-m <message>] [--wait]        borrow exactly what you changed, integrate it, and update
-  borrow hold <region>... [--wait]           borrow regions before editing them and keep them until pushed
-  borrow restore <path>...                   throw away local changes under these paths
-  borrow log [-n <count>]                    show the versions of the pointer
-  borrow pointers                            list the pointers
-  borrow switch <pointer>                    move a clean working copy to another pointer
-  borrow remote [set-url <repo-url>]         show or change the repository URL
-"
+pub const VERSION: str = "0.1.0"
+
+// Each command: its name, how to call it, and what it does.
+pub const COMMANDS: [(str, str, str); 12] = [
+    ("init", "borrow init <repo-url> [-p <pointer>]", "create a repository from the current directory (as admin)"),
+    ("clone", "borrow clone <repo-url> [<dir>] [-p <pointer>]", "download a pointer's version into a new working copy"),
+    ("status", "borrow status", "show what changed here since the version you have"),
+    ("diff", "borrow diff [<path>...]", "show the changed lines"),
+    ("pull", "borrow pull", "bring the working copy up to the pointer's latest version"),
+    ("push", "borrow push [-m <message>] [--wait]", "borrow exactly what you changed, integrate it, and update; with --wait, wait for borrows others hold"),
+    ("hold", "borrow hold <region>... [--wait]", "borrow regions (path or path#L10-20) before editing them and keep them until pushed; Ctrl-C gives them back"),
+    ("restore", "borrow restore <path>...", "throw away local changes under these paths"),
+    ("log", "borrow log [-n <count>]", "show the versions of the pointer"),
+    ("pointers", "borrow pointers", "list the pointers"),
+    ("switch", "borrow switch <pointer>", "move a clean working copy to another pointer"),
+    ("remote", "borrow remote [set-url <repo-url>]", "show or change the repository URL"),
+]
+
+pub const ENVIRONMENT: str = "environment:
+  BORROW_NAME          the name you work under (else the login name, USER)
+  BORROW_EXTRA_HEADER  \"Name: value\" to send with every request, for a proxy in front of the server
+  SSL_CERT_FILE        a PEM file of trust roots to use instead of the system's"
+
+pub fn usage_text() -> str {
+    let out = "usage (git-like):\n"
+    for c in COMMANDS {
+        out.push("  ${c.1}\n      ${c.2}\n")
+    }
+    out.push("  borrow help [<command>]\n  borrow --version\n\n")
+    out.push(ENVIRONMENT)
+    out
+}
+
+// The usage of one command, or none when there is no such command.
+pub fn command_usage(name: str) -> Option<str> {
+    for c in COMMANDS {
+        if c.0 == name { return .Some("usage: ${c.1}\n  ${c.2}") }
+    }
+    .None
+}
+
 
 pub fn say(line: str) needs { std.sys.Stdio } {
     let l = line.clone()

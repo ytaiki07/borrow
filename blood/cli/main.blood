@@ -3,9 +3,31 @@ namespace bcli
 priv fn run(argv: [str]) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Signals }
     fails { Fail } {
-    if argv.len() == 0 { fail usage(USAGE) }
+    if argv.len() == 0 { fail usage(usage_text()) }
     let cmd = argv[0].clone()
     let rest = argv[1..argv.len()]
+    if cmd == "--version" || cmd == "version" {
+        say("borrow $VERSION")
+        return 0
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        if rest.len() > 0 {
+            let .Some(u) = command_usage(rest[0]) else { fail usage("no command named ${rest[0]}\n\n${usage_text()}") }
+            say(u)
+        } else {
+            say(usage_text())
+        }
+        return 0
+    }
+    // `borrow <command> --help` shows that command's usage and runs nothing.
+    for a in rest {
+        if a == "--help" || a == "-h" {
+            if command_usage(cmd) is .Some(u) {
+                say(u)
+                return 0
+            }
+        }
+    }
     if cmd == "clone" { return cmd_clone(rest)? }
     if cmd == "init" { return cmd_init(rest)? }
     if cmd == "status" { return cmd_status(rest)? }
@@ -18,11 +40,7 @@ priv fn run(argv: [str]) -> u8
     if cmd == "pointers" { return cmd_pointers(rest)? }
     if cmd == "switch" { return cmd_switch(rest)? }
     if cmd == "remote" { return cmd_remote(rest)? }
-    if cmd == "help" || cmd == "--help" || cmd == "-h" {
-        say(USAGE)
-        return 0
-    }
-    fail usage(USAGE)
+    fail usage("unknown command $cmd\n\n${usage_text()}")
 }
 
 priv fn report(move r: Result<u8, Fail>) -> u8 needs { std.sys.Stdio } {
