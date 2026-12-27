@@ -54,9 +54,21 @@ describe('leases', () => {
     const events = await repo.connection('a1')
     await repo.task('a1', 't1')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    await keepAlive(repo, 1400)
-    expect(await events.next((e) => e.event === 'revoked')).toMatchObject({ why: 'stalled' })
-    expect((await repo.send('a1', 'task', { task: 't1' })).body.borrows).toEqual([])
+    // Heartbeats go on until the revocation arrives: on a slow machine it can come later than
+    // the 400 ms lease, and the task must still be alive to be asked about.
+    let revoked = false
+    const beating = (async () => {
+      while (!revoked) {
+        await repo.send('a1', 'heartbeat', { task: 't1' })
+        await sleep(150)
+      }
+    })()
+    const event = await events.next((e) => e.event === 'revoked')
+    const after = await repo.send('a1', 'task', { task: 't1' })
+    revoked = true
+    await beating
+    expect(event).toMatchObject({ why: 'stalled' })
+    expect(after.body.borrows).toEqual([])
   })
 })
 
