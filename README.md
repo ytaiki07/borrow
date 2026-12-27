@@ -1,222 +1,226 @@
 # borrow
 
-多数のエージェントが同じリポジトリを並列に変更するための、借用ベースの VCS。競合をマージのときに解くのではなく、Rust の借用のように編集の前に防ぐ。
+English | [日本語](README.ja.md)
 
-サーバーは `dist/borrow.wasm`（WebAssembly のモジュール 1 つ）で、全部 [Blood](https://github.com/anomalyco/blood) で書いてある。デプロイの設定は持たないので、使う人が自分の環境に置く。
+A borrow-based version control system for many agents changing the same repository in parallel. Instead of resolving conflicts at merge time, it prevents them before editing, the way Rust's borrows do.
 
-## 考え方
+The server is `dist/borrow.wasm` (a single WebAssembly module), written entirely in [Blood](https://github.com/anomalyco/blood). It carries no deployment setup: whoever uses it runs it in their own environment.
 
-仕組みは 3 つだけで、運用はその組み合わせで作る。
+## Ideas
 
-1. **版**：木（パスから中身のハッシュへの表）のハッシュと、親の版を持つ。番号はリポジトリの中で増えていく
-2. **ポインター**：名前から版への対応。`main` も `release/1` もただの名前。動かすのは統合か、compare-and-swap の移動だけ
-3. **借用**：ポインターごとの領域（`src/a.ts`、`src/a.ts#L10-20`、ディレクトリ）への `&mut`（排他）と `&`（読んだことの記録）
+There are only three mechanisms, and everything else is built from them.
 
-ポインターにはタグを付けられ、条件（「この検査が通った木にしか進めない」）はポインターかタグに結び付ける。凍結（code freeze）だけは組み込みで、予約したタグ `sys:freeze` で表す。
+1. **Versions**: the hash of a tree (a map from path to content hash) and a parent version. Numbers increase within a repository
+2. **Pointers**: a name mapped to a version. `main` and `release/1` are just names. A pointer moves only by an integration or a compare-and-swap move
+3. **Borrows**: per-pointer `&mut` (exclusive) and `&` (a record of what was read) on regions (`src/a.ts`, `src/a.ts#L10-20`, a directory)
 
-中身はリポジトリごとに `<リポジトリ>/<SHA-256>` で置き、gzip で縮むときだけ縮める。4 MiB を超えるファイルは、restic や borg と同じく内容で区切ったチャンク（1〜4 MiB）に分け、チャンクの一覧（マニフェスト）をそのファイルの中身として版に残す。少し変えた大きいファイルは、変わったチャンクとマニフェストだけを新しく置く。サーバーが一度に持つのは 1 つの中身（既定で 8 MiB まで）だけなので、使うメモリはファイルの大きさによらない。
+Pointers can carry tags, and conditions ("only advance to a tree that passed this check") attach to a pointer or a tag. Code freeze is the one built-in, expressed by the reserved tag `sys:freeze`.
 
-## サーバーを置く
+Contents are stored per repository under `<repository>/<SHA-256>`, gzip-compressed when that makes them smaller. Files over 4 MiB are cut into content-defined chunks (1–4 MiB), as restic and borg do, and the list of chunks (the manifest) is kept in the version as the file's content. A large file changed a little stores only its changed chunks and a new manifest. The server holds one object at a time (8 MiB by default), so its memory use does not depend on file size.
 
-`bun run build:wasm` で `dist/borrow.wasm` ができる。モジュールは実行環境に次のものを求める（import はすべて `env` の `bh_*`、詳しくは `blood/host/host.blood`）。
+## Running the server
 
-- **時計**（`bh_now`）と、**リポジトリごとの SQLite**（`bh_sql`・`bh_take`）。1 つのリポジトリの操作は 1 つずつ順に流す
-- **中身の置き場**（`bh_io`・`bh_put`）：キーの頭で一覧できるもの（R2・S3・ディスクなど）。置くときのエンコーディング（`gzip`・`manifest`・なし）を一緒に覚え、一覧で返す。WebAssembly からは待てないので、1 回の呼び出しは「試み」になる。まだ持っていない中身を求められたら（`-1`）、その試みの SQLite への書き込みを巻き戻し、求められたものを取ってきて同じ呼び出しをやり直す。置いてと頼まれた中身は、コミットの前に置く
-- **終わったあとにすること**（`bh_effect`）：応答・リポジトリへの転送・接続への送信・切断・次の alarm の時刻・中身の削除。コミットしてから、この順に行う
+`bun run build:wasm` builds `dist/borrow.wasm`. The module asks its host for the following (all imports are `bh_*` in `env`; see `blood/host/host.blood`).
 
-呼ぶのは `bw_fetch`（HTTP の要求）、`bw_admit`（WebSocket を受け入れてよいか）、`bw_message`（届いたメッセージ）、`bw_alarm`（決めた時刻が来た）、`bw_init`（リポジトリを開いたとき）。
+- **A clock** (`bh_now`) and **one SQLite database per repository** (`bh_sql`, `bh_take`). Operations on one repository run one at a time, in order
+- **A bucket for contents** (`bh_io`, `bh_put`): something that lists by key prefix (R2, S3, a disk). It stores an encoding with each object (`gzip`, `manifest` or none) and returns it in listings. WebAssembly cannot wait, so each call is an *attempt*: when the module asks for content the host does not have yet (`-1`), the host rolls back that attempt's SQLite writes, fetches what was asked for and runs the same call again. Objects the module asks to store are stored before the commit
+- **What to do afterwards** (`bh_effect`): replies, forwarding to a repository, sending to connections, closing, the next alarm time and deleting objects. These happen after the commit, in this order
 
-`bw_init` は 1 つのトランザクションの中で呼ぶ。SQLite の表の形には版（`meta` の `schema`）があり、開くたびに足りない移行を順に当てる。途中で止まっても半端な形が残らないように、全部当てるか何も当てないかにする。このモジュールより新しい版で書かれたリポジトリは、知らない表を推し量らずに開くのを断る（新しい `borrow.wasm` に替える）。
+The host calls `bw_fetch` (an HTTP request), `bw_admit` (whether to accept a WebSocket), `bw_message` (an incoming message), `bw_alarm` (a scheduled time has come) and `bw_init` (a repository was opened).
 
-テストが使う `test/host/`（約 400 行、配るものではない）が、これを workerd の Durable Object と R2 で満たした例になる。自分の環境に置くときは、ここを写して置き換えるとよい。
+Call `bw_init` inside one transaction. The SQLite schema has a version (`schema` in `meta`), and each open applies the migrations a database lacks, in order, all or none, so a stop halfway leaves no half-migrated tables. A repository written with a newer schema than the module knows is refused rather than guessed at (replace `borrow.wasm` with a newer one).
 
-- `main.ts`：HTTP の要求を `bw_fetch` に渡し、WebSocket の要求をリポジトリに転送する
-- `durable.ts`：1 つのリポジトリ。SQLite・接続・alarm を持ち、`bw_init`・`bw_admit`・`bw_message`・`bw_alarm` を呼ぶ
-- `host.ts`：試みのやり直し（`drive`）、求められた中身を取ってくるところ（`fulfil`）、終わったあとにすること
+`test/host/` (about 400 lines, used by the tests and not shipped) is an example host on workerd's Durable Objects and R2. To run borrow elsewhere, copy it and replace the parts.
 
-要求の本体は `MAX_OBJECT_BYTES` を 1 バイト超えたところで読むのをやめて渡すこと（`main.ts` の `bodyUpTo`）。`Content-Length` のない本体をまるごと読むと、そこでメモリを使い切りうる。
+- `main.ts`: passes HTTP requests to `bw_fetch` and forwards WebSocket requests to the repository
+- `durable.ts`: one repository. It holds the SQLite database, the connections and the alarm, and calls `bw_init`, `bw_admit`, `bw_message` and `bw_alarm`
+- `host.ts`: rerunning attempts (`drive`), fetching what was asked for (`fulfil`), and what to do afterwards
 
-ビルドしたものは [Releases](https://github.com/ytaiki07/borrow/releases) にも置く。`borrow.wasm` と、Linux（x86_64・arm64）と macOS（arm64）のコマンド、`SHA256SUMS`。タグは手で打たない。main で検査が通るたびに `.github/workflows/release.yml` が semantic-release でコミットの書き方から次の版を決め、タグとリリースを作る（「開発」のコミットの書き方を参照）。
+Stop reading a request body one byte past `MAX_OBJECT_BYTES` and pass that on (`bodyUpTo` in `main.ts`). Reading a body without `Content-Length` whole can use up memory.
 
-### 誰がつないでいるか
+Builds are also on [Releases](https://github.com/ytaiki07/borrow/releases): `borrow.wasm`, the command for Linux (x86_64, arm64) and macOS (arm64), and `SHA256SUMS`. Tags are not pushed by hand. Each time the checks pass on main, `.github/workflows/release.yml` runs semantic-release, which picks the next version from the commit messages and makes the tag and the release (see "Commit messages" under Development).
 
-git のサーバーと同じく、サーバーは誰も認証しない。つなぐ人は WebSocket の要求で名乗るだけで、その名前が版に記録される。
+### Who is connecting
 
-- `borrow-name`：名前（必須。ないと `400` の `name-required`）
-- `borrow-role`：`agent`・`checker`・`admin` のどれか（省くと `agent`、ほかは `400` の `bad-role`）
+Like a git server, the server authenticates no one. Clients name themselves on the WebSocket request, and that name is recorded in versions.
 
-役割も名乗るだけなので、サーバーに届く人は誰でも `admin` として振る舞える。取り返しのつかない `destroy` だけは、設定の `ALLOW_DESTROY` を `true` にしない限り断る。**誰が届くかは、置く人が前段（リバースプロキシ・VPN・ネットワークの制限など）で決める。** TLS もサーバーは持たないので、同じところで付ける。
+- `borrow-name`: the name (required; without it, `400` `name-required`)
+- `borrow-role`: one of `agent`, `checker`, `admin` (`agent` if omitted; anything else is `400` `bad-role`)
 
-前段が人を確かめて、誰かをヘッダーで渡す（`X-Forwarded-User` など）なら、設定の `NAME_HEADER` にそのヘッダーの名前を入れる。サーバーは名前をそのヘッダーからだけ取り、`borrow-name` は見なくなるので、版に残る名前を偽れない。役割も前段が決めるなら `ROLE_HEADER` も入れる（入れなければ役割は `borrow-role` で名乗るまま）。どちらも、前段が受け取った要求にある同じヘッダーを消してから付ける前提。
+Roles are also self-declared, so anyone who can reach the server can act as `admin`. Only the irreversible `destroy` is refused unless the `ALLOW_DESTROY` setting is `true`. **Whoever runs the server decides who can reach it, in front of it (a reverse proxy, a VPN, network rules).** The server has no TLS either; add it in the same place.
 
-### 設定
+If the front end checks people and passes who they are in a header (such as `X-Forwarded-User`), set `NAME_HEADER` to that header's name. The server then takes the name only from that header and ignores `borrow-name`, so the name recorded in versions cannot be faked. If the front end decides roles too, set `ROLE_HEADER` as well (otherwise the role is still self-declared with `borrow-role`). Both assume the front end removes the same header from incoming requests before adding its own.
 
-実行環境が `bw_fetch` などに渡す。空なら既定で、おかしな値のときは `/healthz` を含むすべての要求に `500` の `misconfigured` を返す。
+### Settings
 
-| 変数               | 既定        | 意味                                       |
-| ------------------ | ----------- | ------------------------------------------ |
-| `LEASE_MS`         | `30000`     | リースの長さ                               |
-| `MAX_BORROW_MS`    | `3600000`   | 借用を持っていられる長さ                   |
-| `GC_GRACE_MS`      | `86400000`  | `gc` が置いたばかりの中身を消さない猶予    |
-| `MAX_OBJECT_BYTES` | `8388608`   | 1 つの中身（チャンク・マニフェスト・4 MiB までのファイル）の大きさの上限（超えると `413`） |
-| `GC_INTERVAL_MS`   | `86400000`  | リポジトリが自分で `gc` を流す間隔（`0` で止める） |
-| `ALLOW_DESTROY`    | `false`     | `true` のときだけ `destroy` を受け付ける（ほかのときは `403` の `destroy-disabled`） |
-| `NAME_HEADER`      | `borrow-name` | 名前を取るヘッダー（前段が付けるもの）     |
-| `ROLE_HEADER`      | `borrow-role` | 役割を取るヘッダー（前段が付けるもの）     |
+The host passes these to `bw_fetch` and the rest. Empty means the default; an invalid value makes every request, `/healthz` included, answer `500` `misconfigured`.
 
-## コマンドで使う（git のように）
+| Variable           | Default       | Meaning                                    |
+| ------------------ | ------------- | ------------------------------------------ |
+| `LEASE_MS`         | `30000`       | Length of a lease                          |
+| `MAX_BORROW_MS`    | `3600000`     | How long a borrow may be held              |
+| `GC_GRACE_MS`      | `86400000`    | How long `gc` leaves newly stored objects alone |
+| `MAX_OBJECT_BYTES` | `8388608`     | Largest object (a chunk, a manifest, a file up to 4 MiB); larger is `413` |
+| `GC_INTERVAL_MS`   | `86400000`    | How often a repository runs `gc` by itself (`0` turns it off) |
+| `ALLOW_DESTROY`    | `false`       | Accept `destroy` only when `true` (otherwise `403` `destroy-disabled`) |
+| `NAME_HEADER`      | `borrow-name` | Header to take the name from (set by the front end) |
+| `ROLE_HEADER`      | `borrow-role` | Header to take the role from (set by the front end) |
 
-手元用のコマンド `borrow`（`blood/cli`、ネイティブの実行ファイル）で、手元のディレクトリを作業コピーにする。Releases から取るか、`bun run build:cli` で `dist/client/borrow` に作る。
+## Using the command (like git)
 
-名前は `BORROW_NAME`、なければログイン名（`USER`）で名乗る。`init` と `verify` は `admin`、ほかは `agent` として送る。前段が自分の資格情報を求めるときは、git の `http.extraHeader` と同じく `BORROW_EXTRA_HEADER`（`Name: value`）に入れると、すべての要求に付けて送る。https と wss には Blood の TLS 1.3 を使うが、**Blood の TLS と暗号はまだ監査されていない**。社内の CA で署名したサーバーには、`SSL_CERT_FILE` にその PEM を渡す。
+The local command `borrow` (`blood/cli`, a native executable) turns a local directory into a working copy. Get it from Releases, or build it into `dist/client/borrow` with `bun run build:cli`.
 
-git と違って、`push` のときに自分が変えた行だけを借りてから統合する。同じ行をほかの人が変えていればその場で断られ、違う行なら古い版から変えたものでもサーバーが今の版に差し込む。
+It names you by `BORROW_NAME`, or else your login name (`USER`). `init` and `verify` are sent as `admin`, everything else as `agent`. If a front end wants credentials of its own, put them in `BORROW_EXTRA_HEADER` (`Name: value`), as with git's `http.extraHeader`, and every request carries it. https and wss use Blood's TLS 1.3, but **Blood's TLS and cryptography have not been audited yet**. For a server signed by an in-house CA, give its PEM in `SSL_CERT_FILE`.
+
+Unlike git, `push` borrows exactly the lines you changed before integrating. If someone else changed the same lines, it is refused on the spot; if they changed other lines, the server splices your change into the current version even when you started from an older one.
 
 ```sh
-borrow clone https://borrow.example.com/repos/app   # main の今の版を ./app に取ってくる
+borrow clone https://borrow.example.com/repos/app   # fetch main's current version into ./app
 cd app
 vim src/a.ts
 borrow status
 borrow diff
-borrow push -m "a を直す"                            # 変えた行を借りて統合し、手元を新しい版にそろえる
+borrow push -m "fix a"                              # borrow the changed lines, integrate, and move up to the new version
 borrow pull
 ```
 
-| コマンド | 中身 |
+| Command | What it does |
 | --- | --- |
-| `borrow init <リポジトリの URL> [-p <ポインター>]` | 今のディレクトリの中身で新しいリポジトリを作り、作業コピーにする |
-| `borrow clone <リポジトリの URL> [<ディレクトリ>] [-p <ポインター>]` | ポインターの今の版を新しいディレクトリに取ってくる |
-| `borrow status` | 手元の版からの変更（M・A・D）と、ポインターが進んでいるか |
-| `borrow diff [<パス>...]` | 変更した行 |
-| `borrow pull` | ポインターの最新の版に手元をそろえる。手元でもサーバーでも変わったファイルがあれば、何も書き換えずに断る |
-| `borrow push [-m <メッセージ>] [--wait]` | テキストは変えた行だけを、新しいファイル・消したファイル・バイナリはファイルごとに `&mut` で借り、統合して返す。ほかのタスクが持っていれば断る（`--wait` なら待つ） |
-| `borrow hold <領域>... [--wait]` | 編集の前に領域を借りて持ち続ける。同じ作業コピーの `push` が統合すると終わり、Ctrl-C で止めるとすぐ返す |
-| `borrow restore <パス>...` | 手元の変更を捨てる（新しく作ったファイルは触らない） |
-| `borrow log [-n <数>]` | ポインターの版を新しい順に（`*` が手元の版） |
-| `borrow pointers` | ポインターの一覧 |
-| `borrow switch <ポインター>` | 変更のない作業コピーを別のポインターの版にする |
-| `borrow remote [set-url <URL>]` | リポジトリの URL を見る・変える |
-| `borrow verify [--repair]` | サーバーの版が挙げる中身とチャンクが、置き場に揃っているかを確かめる（`admin` として送る）。`--repair` なら、欠けたものを手元の中身の写しか作業コピーのファイルから送り直す |
-| `borrow help [<コマンド>]`・`borrow <コマンド> --help` | 使い方（全体か、そのコマンドだけ）。`borrow --version` で版 |
+| `borrow init <repo-url> [-p <pointer>]` | Create a new repository from the current directory and make it a working copy |
+| `borrow clone <repo-url> [<dir>] [-p <pointer>]` | Fetch a pointer's current version into a new directory |
+| `borrow status` | Changes since your version (M, A, D), and whether the pointer has moved on |
+| `borrow diff [<path>...]` | The changed lines |
+| `borrow pull` | Bring the working copy to the pointer's latest version. If a file changed both here and on the server, it refuses and writes nothing |
+| `borrow push [-m <message>] [--wait]` | Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files; integrate; give the borrows back. Refused if another task holds them (with `--wait`, wait) |
+| `borrow hold <region>... [--wait]` | Borrow regions before editing and keep them. A `push` from the same working copy ends the hold; Ctrl-C gives them back at once |
+| `borrow restore <path>...` | Throw away local changes (new files are left alone) |
+| `borrow log [-n <count>]` | The pointer's versions, newest first (`*` marks yours) |
+| `borrow pointers` | List the pointers |
+| `borrow switch <pointer>` | Move a working copy with no changes to another pointer's version |
+| `borrow remote [set-url <url>]` | Show or change the repository URL |
+| `borrow verify [--repair]` | Check that the bucket still has every object and chunk the server's versions name (sent as `admin`). With `--repair`, send the missing ones again from the local copies of objects or the working copy's files |
+| `borrow help [<command>]`, `borrow <command> --help` | Usage (all, or one command). `borrow --version` prints the version |
 
-- 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。どこかの段が `.git` か `.borrow`（大文字小文字を問わない）のパスや NUL を含むパスは、サーバーが `bad-path` で断り、コマンドも書かない。シンボリックリンクになったディレクトリを通して書くことも断る（作業コピーの外に書かないため）。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から、`!` で前の行が外したものを戻す）が使える。`.gitignore` と同じく最後に当てはまった行が決め、外したディレクトリの中は戻せない
-- 同じ行を変えていて `push` が断られたら、変更を控えて `borrow restore <パス>`、`borrow pull` して変え直す。マージの印は入れない
+- A working copy keeps its state in `.borrow/`. `.git` and `.borrow` are not tracked. Paths with a `.git` or `.borrow` segment (any case) or a NUL are refused by the server with `bad-path` and never written by the command. Writing through a directory that is a symbolic link is refused too, so nothing is written outside the working copy. `.borrowignore` takes a simple form of `.gitignore` syntax (`*`, `**`, `?`, a trailing `/`, patterns with `/` anchored at the root, and `!` to take back what an earlier line left out). As in `.gitignore`, the last matching line decides, and nothing inside an ignored directory can be taken back
+- `.borrow/index.json` remembers each file's size, times, inode and hash, as git's index does, so `status`, `diff` and `push` read only the files that changed
+- If `push` is refused because the same lines changed, keep a copy of your edit, run `borrow restore <path>` and `borrow pull`, and edit again. No merge markers are written
 
 ## API
 
-HTTP で受けるのはファイルの中身だけで、それ以外はすべてリポジトリへの WebSocket の上のメッセージで行う。名乗るのはつなぐときに 1 回だけで、中身の読み書きには名乗らなくてよい。
+HTTP carries only file contents; everything else is messages on a WebSocket to the repository. You name yourself once when connecting; reading and writing contents needs no name.
 
-| HTTP | 中身 |
+| HTTP | What it does |
 | --- | --- |
-| `GET /healthz` | `{ ok: true }` を返す |
-| `PUT /repos/<名前>/objects/<sha256>` | 中身を置く。ハッシュが合わなければ断る。マニフェストは、名前を挙げたチャンクがすべて置かれていないと `409` の `missing-chunk` |
-| `HEAD /repos/<名前>/objects/<sha256>` | 置かれていれば `200`、なければ `404`（コマンドはこれで、もうあるチャンクを送らない） |
-| `GET /repos/<名前>/objects/<sha256>` | 中身を取る。読むたびにハッシュを確かめる。マニフェストはそのまま返すので、チャンクを順に取ってつなぐ |
-| `GET /repos/<名前>` | WebSocket につなぐ（`borrow-name` が要る。`Upgrade: websocket` がないと `426`）。名前は英数字と `._-` の 1〜128 文字で、`.` では始まらない |
+| `GET /healthz` | Answers `{ ok: true }` |
+| `PUT /repos/<name>/objects/<sha256>` | Store an object. Refused if the hash does not match. A manifest is refused with `409` `missing-chunk` until every chunk it names is stored |
+| `HEAD /repos/<name>/objects/<sha256>` | `200` if stored, `404` if not (the command uses this to skip chunks the server has) |
+| `GET /repos/<name>/objects/<sha256>` | Fetch an object, checked against its hash on every read. A manifest comes back as it is; fetch its chunks in order and join them |
+| `GET /repos/<name>` | Connect a WebSocket (needs `borrow-name`; without `Upgrade: websocket`, `426`). Names are 1–128 letters, digits and `._-`, not starting with `.` |
 
-リポジトリは最初の `init` で作られる。接続の上では JSON を送り、`{ type: 'reply', req, status, body }` が返る。`status` は HTTP と同じ番号（`200` 成功、`202` 待ち、`400` 形の誤り、`403` 役割が足りない、`404` ない、`409` 断られた）。
+A repository is created by its first `init`. On the connection you send JSON and get `{ type: 'reply', req, status, body }` back. `status` uses HTTP numbers (`200` done, `202` waiting, `400` malformed, `403` role not enough, `404` not found, `409` refused).
 
-| `type`          | 役割    | 中身                                                                                                                                       |
+| `type`          | Role    | Contents                                                                                                                                   |
 | --------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `init`          | admin   | `{ pointer, files: { path: hash } }` で最初の版とポインターを作る                                                                           |
-| `pointers`      | 誰でも  | `{ tag? }`。ポインターの一覧（版・タグ・凍結）                                                                                             |
-| `pointer`       | 誰でも  | `{ pointer }`                                                                                                                              |
-| `createPointer` | admin   | `{ name, from }`。`from` はポインター名か版の番号                                                                                          |
-| `move`          | admin   | `{ pointer, expect, to, approved? }`。条件が通った版にだけ動かせる。凍結中は `approved: true` が要る                                       |
-| `tag`・`untag`  | admin   | `{ pointer, tag }`。`sys:` で始まるものは付けられない                                                                                      |
-| `freeze`        | admin   | `{ pointer, paths?, borrow?: 'allow' \| 'reject', until? }`。`until` は ISO 8601 の時刻で、過ぎると alarm で自動で外れる                    |
-| `unfreeze`      | admin   | `{ pointer }`。凍結を外し、待っている統合を順に流す                                                                                         |
+| `init`          | admin   | `{ pointer, files: { path: hash } }` creates the first version and the pointer                                                             |
+| `pointers`      | anyone  | `{ tag? }`. The pointers (version, tags, freeze)                                                                                           |
+| `pointer`       | anyone  | `{ pointer }`                                                                                                                              |
+| `createPointer` | admin   | `{ name, from }`. `from` is a pointer name or a version number                                                                             |
+| `move`          | admin   | `{ pointer, expect, to, approved? }`. Only to a version whose conditions passed. During a freeze, needs `approved: true`                   |
+| `tag`, `untag`  | admin   | `{ pointer, tag }`. Tags starting with `sys:` cannot be set                                                                                |
+| `freeze`        | admin   | `{ pointer, paths?, borrow?: 'allow' \| 'reject', until? }`. `until` is an ISO 8601 time, after which an alarm lifts the freeze             |
+| `unfreeze`      | admin   | `{ pointer }`. Lift the freeze and run the waiting integrations in order                                                                   |
 | `condition`     | admin   | `{ pointer \| tag, check, remove? }`                                                                                                       |
-| `version`       | 誰でも  | `{ version }`。版とその木。統合のときに `message` を付けていれば、それも返す                                                               |
-| `tree`          | 誰でも  | `{ hash }`                                                                                                                                 |
-| `log`           | 誰でも  | `{ after?, limit? }`。1 回に最大 1000 件で、続きは最後の `seq` を `after` に渡して読む。状態を変えた出来事の記録（TLA+ の仕様とのトレースの突き合わせに使う）                                                         |
-| `open`          | agent   | `{ task }` でタスクを開く（リースを取る）                                                                                                  |
-| `task`          | agent   | `{ task }`。持っている借用・待っている借用・待っている統合                                                                                 |
-| `heartbeat`     | agent   | `{ task }`。リースを延ばす。借用・統合・返却でも延びる                                                                                     |
-| `borrow`        | agent   | `{ task, targets: [{ pointer \| tag, region, base? }], kind?: 'mut' \| 'shared', wait? }`。全部取るか何も取らない。`wait: true` なら空くまで待つ（`202`） |
-| `cancel`        | agent   | `{ task, wait }`。待っている借用を取り下げる                                                                                               |
-| `release`       | agent   | `{ task, pointer? }` の借用を返す                                                                                                          |
-| `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` か `{ task, op, parts: [...], message? }`（複数のポインターに 1 度に入れる）。`message` は 4096 文字までの説明で、新しい版に残る |
-| `withdraw`      | agent   | `{ task, op }`。自分のタスクの待っている統合を取り下げる（`rejected` の `withdrawn` で決まり、借用はそのまま残る） |
-| `pending`       | checker | 待っている統合と、それぞれに足りない検査                                                                                                   |
-| `check`         | checker | `{ tree, name, passed }`。待っている統合を流し直す                                                                                         |
-| `approve`       | admin   | `{ pending }`。凍結中の統合を承認して通す                                                                                                  |
-| `verify`        | admin   | 版・木・待っている統合が挙げる中身と、残るマニフェストのチャンクのうち、置き場にないもの。`{ objects, chunks, missing: [{ hash, file }] }`。`file` はその中身を含むファイル（チャンクなら大きいファイルのマニフェスト）で、持っている人が送り直せばよい |
-| `gc`            | admin   | `{ graceMs? }`。どこからも辿れない中身と木を消す（下の「掃除」）                                                                             |
-| `destroy`       | admin   | `{ confirm: 'destroy' }`。`ALLOW_DESTROY` が `true` のときだけ。リポジトリの状態（版・ポインター・借用・記録）と中身をすべて消し、つないでいる全員に `destroyed` を送り、送ってきた接続のほかはすべて切る |
+| `version`       | anyone  | `{ version }`. The version and its tree, and the `message` if the integration gave one                                                     |
+| `tree`          | anyone  | `{ hash }`                                                                                                                                 |
+| `log`           | anyone  | `{ after?, limit? }`. Up to 1000 entries at a time; pass the last `seq` as `after` for more. The record of what changed state (used to check traces against the TLA+ spec) |
+| `open`          | agent   | `{ task }` opens a task (takes a lease)                                                                                                    |
+| `task`          | agent   | `{ task }`. Borrows held, borrows waiting, integrations waiting                                                                            |
+| `heartbeat`     | agent   | `{ task }`. Extends the lease. Borrowing, integrating and releasing extend it too                                                          |
+| `borrow`        | agent   | `{ task, targets: [{ pointer \| tag, region, base? }], kind?: 'mut' \| 'shared', wait? }`. All or nothing. With `wait: true`, wait until free (`202`) |
+| `cancel`        | agent   | `{ task, wait }`. Withdraw a waiting borrow                                                                                                |
+| `release`       | agent   | `{ task, pointer? }`. Give the borrows back                                                                                                |
+| `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` or `{ task, op, parts: [...], message? }` (into several pointers at once). `message` is a description of up to 4096 characters, kept in the new version |
+| `withdraw`      | agent   | `{ task, op }`. Withdraw your own task's waiting integration (settled as `rejected` `withdrawn`; the borrows stay) |
+| `pending`       | checker | The waiting integrations and the checks each still lacks                                                                                   |
+| `check`         | checker | `{ tree, name, passed }`. Runs the waiting integrations again                                                                              |
+| `approve`       | admin   | `{ pending }`. Approve an integration waiting on a freeze                                                                                  |
+| `verify`        | admin   | The objects that versions, trees and waiting integrations name, and the chunks of the manifests among them, that the bucket lacks: `{ objects, chunks, missing: [{ hash, file }] }`. `file` is the file the object belongs to (for a chunk, the large file's manifest), for whoever has it to send again |
+| `gc`            | admin   | `{ graceMs? }`. Delete objects and trees nothing reaches (see "Cleaning up")                                                               |
+| `destroy`       | admin   | `{ confirm: 'destroy' }`. Only when `ALLOW_DESTROY` is `true`. Deletes all of the repository's state (versions, pointers, borrows, log) and contents, sends `destroyed` to everyone connected, and closes every connection but the sender's |
 
-### 借用
+### Borrowing
 
-- `&mut` はポインターごとに排他で、パスの親子も重なりとみなす。行の範囲（`#L10-20`、1 から数えて両端を含む。`#L5-4` は 5 行目の前に挿す位置）は、同じ行を含むときだけ重なる。重なりの判定は Lean で証明したモデルと、全組み合わせで突き合わせてある
-- 行の範囲は、借りたときの版（`base`）の行番号と、ポインターの今の版の行番号の 2 つを持つ。ポインターが進むたびに今の版の行番号を差分で動かし、範囲の内側が書き換えられたら取り消して `revoked`（`overwritten`）を送る。古い `base` から借りるときは、その範囲が今の版までに書き換えられていなければ写して借りる（書き換えられていれば `stale-base`）
-- `&` は読んだ版のファイルのハッシュを記録し、ほかのタスクがそこを変えると `changed` を送る。そのまま統合しようとすると `dependency-changed` で断る
-- バイナリ（先頭 8000 バイトに NUL を含む）、1 MiB を超えるもの、UTF-8 でないものは行で借りられず、ファイルごとに借りる
-- タグで借りる（`{ tag: 'supported', region }`）と、そのタグが付いたすべてのポインターの同じ領域を、全部取るか何も取らないかで取る
+- `&mut` is exclusive per pointer, and a path overlaps its parents and children. Line ranges (`#L10-20`, counted from 1, both ends included; `#L5-4` is the position before line 5) overlap only when they share a line. The overlap rules are checked against a model proven in Lean, over every combination
+- A line range keeps two sets of line numbers: those of the version it was borrowed at (`base`) and those of the pointer's current version. Each time the pointer moves, the current numbers follow the diff; if lines inside the range are rewritten, the borrow is revoked with `revoked` (`overwritten`). Borrowing from an older `base` maps the range forward when its lines have not been rewritten since (otherwise `stale-base`)
+- `&` records the hash of the file as read; when another task changes it, you get `changed`, and integrating anyway is refused with `dependency-changed`
+- Binary files (a NUL in the first 8000 bytes), files over 1 MiB and files that are not UTF-8 cannot be borrowed by lines, only whole
+- Borrowing by tag (`{ tag: 'supported', region }`) takes the same region on every pointer with that tag, all or nothing
 
-### 接続
+### Connections
 
-エージェントはタスクを開いたらそのまま接続を保ち、この上でハートビートを送り、借用を出し、統合し、通知を受ける。中身だけは `/objects` で並列に置いてから、ハッシュを `integrate` に渡す。接続はタスクごとでなくエージェントごとに 1 本でよく、通知はそのエージェントのすべての接続に届く。
+An agent keeps its connection open once its task is open, and sends heartbeats, borrows, integrates and receives notices on it. Only contents go through `/objects`, in parallel, before their hashes go to `integrate`. One connection per agent is enough (not per task); notices reach all of the agent's connections.
 
-届く通知（`type` の代わりに `event` を持つ）：
+Notices (with `event` instead of `type`):
 
-- `granted`：待っていた借用が取れた（`borrows` に今持っている借用）
-- `refused`：待っている間に、借りようとした行が書き換えられた（`stale-base`）などで、取れなくなった
-- `changed`：`&` で読んだものが変わった
-- `revoked`：借用が取り消された（`why` は `expired`・`stalled`・`overwritten`）
-- `settled`：待っていた統合の結果
-- `frozen`・`unfrozen`：借用を持っているポインターが凍結された、または凍結が外れた
+- `granted`: a waiting borrow was granted (`borrows` lists what is now held)
+- `refused`: a waiting borrow can no longer be granted, for instance because the lines it asked for were rewritten (`stale-base`)
+- `changed`: something read with `&` changed
+- `revoked`: a borrow was revoked (`why` is `expired`, `stalled` or `overwritten`)
+- `settled`: the outcome of a waiting integration
+- `frozen`, `unfrozen`: a pointer you hold borrows on was frozen or unfrozen
 
-待ちの決まり：
+Rules for waiting:
 
-- 待っている間は何も持たず、全部が空いた時点で全部を取る。持ったまま待つことはない
-- 先着順。待っている借用と重なる領域は、あとから来た借用（待つものも待たないものも）に渡さない。持ち主が返すかリースが切れれば、待っているものはいつか取れる
-- 待つと、待ちの輪（タスクが互いに相手の持つものか、先に並んでいるものを待つ）ができるときは、`deadlock` で断る。借用はそのまま残る
-- 1 つのタスクが待てるのは 1 つまでで、待っている間はほかの借用を出せない（`waiting`）
-- 行の範囲は、待ち始めたときの版の行番号で受け取り、取れたときの版に写して渡す。その間に範囲の内側が書き換えられたら `refused` になる
-- `req` が同じ再送は、待っている間は `waiting` を、取れたあとは取れた結果を返す。つなぎ直しても同じ `req` で確かめられる。ほかのタスクが待つのに使っている `req` は `req-in-use` で断る
+- A waiting borrow holds nothing and takes everything at once when all of it is free; nothing is held while waiting
+- First come, first served. A region that overlaps a waiting borrow is not given to later borrows (waiting or not). As long as holders give back or their leases run out, waiting borrows are eventually granted
+- If waiting would make a cycle (tasks waiting on what each other holds or is queued for), the borrow is refused with `deadlock`, and existing borrows stay
+- A task can wait for one borrow at a time, and cannot ask for others while it waits (`waiting`)
+- Line ranges are given in the line numbers of the version when waiting began and are mapped to the version when granted. If lines inside are rewritten in between, the borrow is `refused`
+- A resend with the same `req` answers `waiting` while waiting and the grant afterwards, also after reconnecting. A `req` that another task is waiting with is refused with `req-in-use`
 
-### 統合
+### Integrating
 
-- 1 回の統合の中で、すべての変更が `&mut` の範囲にあるか（行の範囲なら、`base` からの差分の hunk がすべて範囲の内側か）、`&` で読んだものが変わっていないか、条件の検査が通っているかを確かめ、ポインターを進めて、そのポインターでの借用を返す
-- 行の範囲で借りた変更は、ポインターの最新の版に、借りた行だけを差し込む（`splice`）。ファイルごとに借りた変更は、`base` のあとにポインターでそのファイルが変わっていたら `stale-path` で断る
-- `parts` に複数のポインターを並べると、すべてに入るかどれにも入らない（hotfix を main と release に同時に入れる）
-- 条件の検査がまだなら `202` で待ちの列に入り、`checker` が結果を返すと流れる。落ちたら `check-failed` で断る
-- 1 つのタスクが待たせておける統合は 1 つまでで、待っている間に別の `op` で統合すると `already-pending` で断る
-- `op` が同じ再送は、最初の答えを返す。`op` はタスクごとに覚えるので、ほかのタスクが使った `op` は `op-in-use` で断る
+- In one integration, the server checks that every change lies inside a `&mut` (for line ranges, that every hunk of the diff from `base` is inside the range), that nothing read with `&` changed, and that the conditions' checks passed; then it advances the pointer and gives back the task's borrows on it
+- A change borrowed by lines is spliced into the pointer's latest version, only the borrowed lines (`splice`). A change borrowed by file is refused with `stale-path` if the pointer changed that file after `base`
+- Several pointers in `parts` all take the change or none do (a hotfix into main and release at once)
+- If checks are still missing, the integration waits in the queue (`202`) and goes through when a `checker` reports. A failed check is refused with `check-failed`
+- Checks are tied to the tree that would become the version. If another integration lands while one waits, the waiting one is planned again on the new version, its tree changes, and the earlier result no longer counts: only a tree that passed its checks is ever integrated
+- A task can have one integration waiting; integrating with another `op` meanwhile is refused with `already-pending`
+- A resend with the same `op` answers the first outcome. `op`s are remembered per task, so one another task used is refused with `op-in-use`
 
-### 凍結
+### Freezes
 
-- `sys:freeze` が付いている間は、凍結した範囲に触れる統合を断らず、順番を保って待たせる。外すと順に流す。凍結中でも、承認（`approve`）した統合と、範囲の外の統合は通る
-- `borrow: 'reject'` にすると、凍結した範囲の新しい `&mut` も断る
-- 凍結の間は、借用を持っていられる長さ（`MAX_BORROW_MS`）を数えない。ハートビートが途絶えたことによる回収は続ける
+- While `sys:freeze` is set, integrations that touch the frozen regions are not refused but wait, in order, and run in order once it is lifted. Approved integrations (`approve`) and those outside the regions still go through during a freeze
+- With `borrow: 'reject'`, new `&mut` borrows of the frozen regions are refused too
+- Time during a freeze does not count toward `MAX_BORROW_MS`. Reclaiming after missed heartbeats goes on
 
-### 掃除
+### Cleaning up
 
-`gc` は、どの版からも、待っている統合からも辿れない木を消し、そのあと残った木と待っている統合の変更のどれからも指されていない中身を置き場から消す。置かれてから `graceMs`（既定は `GC_GRACE_MS`、なければ 24 時間）たっていない中身は消さない。置いたばかりでまだ統合していない中身を守るため。
+`gc` deletes trees that no version and no waiting integration reaches, then deletes from the bucket the objects that no remaining tree and no waiting integration's changes point to. Objects stored less than `graceMs` ago (default `GC_GRACE_MS`, else 24 hours) are kept, to protect contents stored but not yet integrated.
 
-各リポジトリは、最後の `gc` から `GC_INTERVAL_MS`（既定は 1 日）たつと、alarm で自分で `gc` を流す。手で `gc` を送ってもよい。
+Each repository runs `gc` by itself, by alarm, `GC_INTERVAL_MS` (1 day by default) after the last one. You can also send `gc` by hand.
 
-検査に落ちた統合の木と中身は、待ちの列から外れたあとの `gc` で消える。猶予より長く統合せずに置いておいた中身が消えたときは、統合が `missing-object` で断られるので、置き直してから送り直す。
+The tree and contents of an integration that failed its checks go in the next `gc` after it leaves the queue. If contents stored longer than the grace period without being integrated are deleted, the integration is refused with `missing-object`; store them again and resend.
 
-### 回収
+### Reclaiming
 
-- ハートビートが `LEASE_MS` 途絶えたタスクは（接続が切れただけでは取り消さない）、借用をすべて取り消し、待っている統合を `expired` で断る
-- 借用は `MAX_BORROW_MS` を過ぎると `stalled` で取り消す
-- どちらも、次に誰かがリポジトリに触れたときか、alarm で行う
+- A task whose heartbeats stop for `LEASE_MS` (a dropped connection alone does not count) loses all its borrows, and its waiting integration is refused with `expired`
+- A borrow held past `MAX_BORROW_MS` is revoked with `stalled`
+- Both happen the next time anyone touches the repository, or by alarm
 
-## 開発
+## Development
 
-| 場所 | 中身 |
+| Where | What |
 | --- | --- |
-| `blood/server/` | サーバー（HTTP の口と設定・中身のストア・版と木とポインター・借用と待ち・統合・凍結） |
-| `blood/core/` | 領域の判定と行の差分。サーバーとコマンドが同じものを使う |
-| `blood/host/`・`blood/wasm/` | 実行環境に求めるもの（import）と、外に出す口（`bw_*`、テスト用の `bc_*`） |
-| `blood/cli/` | 手元用のコマンド |
-| `proofs/` | Lean 4 の証明 |
-| `spec/` | TLA+ の仕様 |
-| `test/`・`e2e/` | テスト（`test/host/` はテスト用の実行環境で、配るものではない） |
+| `blood/server/` | The server (HTTP and settings, the object store, versions, trees and pointers, borrows and waits, integration, freezes) |
+| `blood/core/` | Region rules and line diffs, shared by the server and the command |
+| `blood/host/`, `blood/wasm/` | What the module asks of its host (imports) and what it offers (`bw_*`, and `bc_*` for tests) |
+| `blood/cli/` | The local command |
+| `proofs/` | Lean 4 proofs |
+| `spec/` | TLA+ specifications |
+| `test/`, `e2e/` | Tests (`test/host/` is the tests' host, not shipped) |
 
-Blood は `~/.blood`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く（PATH になくてよい）。WebAssembly を作るには Clang 16 以上と `wasm-ld` も要る。workerd は `bun install` で入る。
+Blood goes in `~/.blood`, Lean in `~/.elan`, and Java and the TLA+ tools in `~/.local/opt` (they need not be on PATH). Building WebAssembly also needs Clang 16 or later and `wasm-ld`. `bun install` installs workerd.
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23
@@ -228,40 +232,40 @@ bun install
 bun run check
 ```
 
-- `bun run build`：`dist/borrow.wasm` と `dist/client/borrow` を作る
-- `bun run test`：vitest の中の workerd と、ネットワークのサーバーの両方でテストを流す
-- `bun run test:blood`・`bun run test:cli`：Blood のテストと、コマンドのテストだけ（`BORROW_CLI` でほかの実行ファイルにも使える）
-- `bun run check:proofs`：Lean の証明をビルドし、証明済みのモデルの表を作り直して Blood の実装と突き合わせる
-- `bun run check:spec`：TLC で `Borrow.cfg`（安全性）と `Liveness.cfg`（活性）を検査する
-- `bun run check`：型検査・テスト・証明・仕様をまとめて行う。GitHub Actions（`.github/workflows/check.yml`）が push と pull request のたびに流す
+- `bun run build`: builds `dist/borrow.wasm` and `dist/client/borrow`
+- `bun run test`: runs the tests both inside workerd in vitest and against a network server
+- `bun run test:blood`, `bun run test:cli`: only the Blood tests, or only the command's tests (`BORROW_CLI` points them at another executable)
+- `bun run check:proofs`: builds the Lean proofs, regenerates the tables of the proven model and compares them with the Blood implementation
+- `bun run check:spec`: runs TLC on `Borrow.cfg` (safety) and `Liveness.cfg` (liveness)
+- `bun run check`: type checks, tests, proofs and specs together. GitHub Actions (`.github/workflows/check.yml`) runs it on every push and pull request
 
-### コミットの書き方
+### Commit messages
 
-版は [Conventional Commits](https://www.conventionalcommits.org/ja/v1.0.0/) の書き方から決まる。PR のコミットはこの形でないと検査で落ちる。
+Versions follow from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). A pull request whose commits do not follow it fails the checks.
 
-- `fix: …`：直した。次の版は `0.1.1` のように 3 つ目が上がる
-- `feat: …`：足した。`0.2.0` のように 2 つ目が上がる
-- `feat!: …` か、本文に `BREAKING CHANGE: …`：互換が壊れる。`1.0.0` のように 1 つ目が上がる
-- `docs:`・`test:`・`ci:`・`refactor:`・`chore:` など：版は上がらない
+- `fix: …`: a fix. The next version raises the third number, like `0.1.1`
+- `feat: …`: something added. Raises the second number, like `0.2.0`
+- `feat!: …`, or `BREAKING CHANGE: …` in the body: breaks compatibility. Raises the first number, like `1.0.0`
+- `docs:`, `test:`, `ci:`, `refactor:`, `chore:` and the like: no new version
 
-`(cli)` のように範囲を付けてもよい（`fix(cli): …`）。リリースのコマンドは、その版を `borrow --version` で答える。
+A scope is fine too (`fix(cli): …`). The released command answers its version to `borrow --version`.
 
-## 検証
+## Verification
 
-- **Lean**（`proofs/Proofs/Region.lean`）：`covers` が反射的で推移的、`overlaps` が対称、同じパス・同じ 1 行を含む 2 つの領域は必ず重なる（重ならない `&mut` どうしは同じ行を決して持たない）、重なる領域の祖先も重なる、行番号の写しが書き換えられた行の内側を写さない。`test/lean-conformance.test.ts` が、40 通りのパスと 33 通りの行の範囲付きの領域のすべての組み合わせ、2952 通りの行番号の写しで、Blood の実装（WebAssembly）が同じ答えを返すことを確かめる
-- **Lean**（`proofs/Proofs/Chunks.lean`）：チャンクの区切り方が、つなげば元のデータに戻り、どのチャンクも空でなく上限を超えず、最後のほかは下限より短くないこと。`test/lean-conformance.test.ts` が、8 通りの大きさ・0〜1000 バイト・1 バイトの書き換えの前後の 112 通りで、Blood の実装が同じ区切りを返すことを確かめる
-- **TLA+**（`spec/Store.tla`・`Store.cfg`）：チャンク・マニフェストを置く・版が名前を挙げる・外す・猶予が過ぎる・`gc` を状態遷移として書き、版や待っている統合が挙げるマニフェストとそのチャンクが必ず残っていること、置かれたマニフェストのチャンクが欠けないことを検査する
-- **TLA+**（`spec/Borrow.tla`）：開く・借りる・待つ・取れる・取り下げる・返す（ポインターごと・すべて）・持ちすぎによる取り消し（借用ごと）・リース切れ・統合・統合の待ち（タスクごとに 1 つ）・承認・統合の取り下げ・凍結・凍結の解除・ポインターの移動・承認つきの移動（凍結中のポインター）を状態遷移として書く
-  - `Borrow.cfg`（タスク 2 つ・ポインター 2 つ・セル 1 つ）の不変条件：違うタスクが同じポインターの同じセルを同時に `&mut` で持たない／リースの切れたタスクは何も持たず何も待たない／待っている統合のタスクは生きている／タスクごとに待っている統合は 1 つまで／借用の待ちに輪がない。性質：ポインターの中身を変えるのはそのセルを持っていたタスクの統合かポインターの移動だけ／凍結中のポインターが変わるのは承認された統合か承認つきの移動だけ／凍結と解除は借用を変えない。セルを 2 つにすると状態が数百万を超え、手元で回しきれない
-  - `Liveness.cfg`（タスク 2 つ・ポインター 1 つ・セル 2 つ）：凍結がいつかは外れ、持ちすぎた借用がいつかは取り消されるなら、待っている借用はいつか終わる（取れるか、取り下げるか、リースが切れる）。終わるときは、取れるなら頼んだとおりの領域が取れる
-- **記録の検査**（`test/trace.ts`）：workerd で流すテストのたびに、使ったリポジトリの記録（`log`）を頭から再生し、`Borrow.cfg` の安全性の性質（違うタスクが重なる `&mut` を同時に持たない、リースの切れたタスクは何も持たず何も待たない、タスクごとに待つ借用と待つ統合は 1 つまで、ポインターの中身を変えるのは持っていたタスクの統合か移動だけ、凍結中は承認された統合だけ）を確かめる。行番号の写しも記録に残すので、行の範囲の重なりも写したあとの番号で確かめる
+- **Lean** (`proofs/Proofs/Region.lean`): `covers` is reflexive and transitive, `overlaps` is symmetric, two regions that contain the same path and the same line always overlap (non-overlapping `&mut` borrows never share a line), ancestors of overlapping regions overlap, and the line-number mapping never maps the inside of rewritten lines. `test/lean-conformance.test.ts` checks that the Blood implementation (WebAssembly) gives the same answers for every combination of 40 paths and 33 line-range regions, and for 2952 line-number mappings
+- **Lean** (`proofs/Proofs/Chunks.lean`): the chunk cuts join back into the original data, no chunk is empty or over the maximum, and none but the last is shorter than the minimum. `test/lean-conformance.test.ts` checks that the Blood implementation gives the same cuts in 112 cases: 8 size settings, 0–1000 bytes, before and after a one-byte change
+- **TLA+** (`spec/Store.tla`, `Store.cfg`): storing chunks and manifests, versions naming them, dropping them, the grace period passing and `gc`, as state transitions; checks that the manifests that versions and waiting integrations name, and their chunks, always remain, and that a stored manifest never lacks a chunk
+- **TLA+** (`spec/Borrow.tla`): opening, borrowing, waiting, granting, withdrawing, giving back (per pointer and all), revoking for holding too long (per borrow), lease expiry, integrating, waiting integrations (one per task), approval, withdrawing an integration, freezing, unfreezing, moving a pointer and an approved move (of a frozen pointer), as state transitions
+  - `Borrow.cfg` (2 tasks, 2 pointers, 1 cell) invariants: different tasks never hold `&mut` on the same cell of the same pointer at once; a task whose lease ran out holds and waits for nothing; the task of a waiting integration is alive; at most one waiting integration per task; waits for borrows have no cycle. Properties: only an integration by the task that held a cell, or a pointer move, changes a pointer's contents; a frozen pointer changes only by an approved integration or an approved move; freezing and unfreezing do not change borrows. With 2 cells the states run into the millions, too many to check locally
+  - `Liveness.cfg` (2 tasks, 1 pointer, 2 cells): if freezes are eventually lifted and borrows held too long are eventually revoked, every waiting borrow eventually ends (granted, withdrawn or by lease expiry), and when granted, it grants exactly the region asked for
+- **Trace check** (`test/trace.ts`): after every test run in workerd, replays the log of each repository used and checks the safety properties of `Borrow.cfg` (no two tasks hold overlapping `&mut` at once; a task whose lease ran out holds and waits for nothing; at most one waiting borrow and one waiting integration per task; only an integration by the holder or a move changes a pointer's contents; during a freeze, only approved integrations). The log records line-number mappings too, so line-range overlaps are checked with the mapped numbers
 
-## 現時点の制限
+## Current limits
 
-- 統合の前にテストを流すのは外の `checker` の役目で、サーバーは結果を記録するだけ。まとめてテストして落ちたら半分に分ける処理や、先行してテストを始める処理はまだない
-- 追記するファイル（CHANGELOG）や再生成するファイルの特別な扱い、`lend`（借用の一部を貸す）、断片で取る `&` はまだない
-- TLA+ の仕様は行番号の写しを持たず、行を「セル」として扱う。実装の記録は TLC ではなく、`test/trace.ts` が仕様の安全性の性質で確かめる（下の「検証」）
-- 行の差分は `blood/core/lines.blood` の Myers 差分（共通の先頭と末尾を除いてから取る）で、git の差分とは hunk の切り方が違うことがある。サーバーとコマンドが同じ実装を使うので、両者の間ではずれない
-- Blood はまだ pre-alpha で、1.0 までは書き方が変わる。`blood/workspace.blood` で版を 0.0.23 に固定している
-- 4 MiB までのファイルは版ごとにファイル全体を置く（gzip で縮めるだけ）。Git の packfile のように、小さいファイルを差分で詰めることはまだしない。版の木（パスからハッシュへの表）も版ごとに全体を持つので、ファイルの数がとても多いリポジトリでどれだけの速さが出るかは測っていない
-- コマンドの `push` は、同じ行を変えた相手とのマージを手伝わない（断って、どの行かを示すだけ）。シンボリックリンクと、サーバーが受け付けないパス（`#` を含むものなど）は追わない
+- Running tests before integration is the job of an outside `checker`; the server only records results. Testing in batches and splitting a failing batch in half, or starting tests ahead of time, are not there yet
+- No special handling yet for appended files (CHANGELOG) or generated files, no `lend` (lending part of a borrow), and no `&` taken in fragments
+- The TLA+ spec has no line-number mapping and treats lines as "cells". The implementation's log is checked not by TLC but by `test/trace.ts`, against the spec's safety properties (see "Verification")
+- Line diffs are Myers diffs in `blood/core/lines.blood` (after removing the common head and tail), and may cut hunks differently from git. The server and the command share the implementation, so they never disagree with each other
+- Blood is still pre-alpha and its syntax will change before 1.0. `blood/workspace.blood` pins version 0.0.23
+- Files up to 4 MiB are stored whole for each version (only gzip-compressed). Small files are not packed as deltas like git's packfiles yet. Each version also keeps its whole tree (path to hash); with 8,000 files, reading a version takes 17 ms and a borrow 10 ms (measured on the tests' host)
+- The command's `push` does not help merge with someone who changed the same lines (it refuses and shows which lines). It does not track symbolic links or paths the server does not accept (such as ones containing `#`)
