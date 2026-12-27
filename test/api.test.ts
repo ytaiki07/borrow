@@ -130,6 +130,22 @@ describe('borrowing', () => {
     expect(self.body.reason).toBe('overlapping-targets')
   })
 
+  test('a borrow of 3,000 files finds an overlap among them, and conflicts with another task, without checking every pair', async () => {
+    const files = Object.fromEntries(Array.from({ length: 3000 }, (_, i) => [`d${i % 30}/f${i}.txt`, `${i}\n`]))
+    const repo = await Repo.create(files)
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    const targets = Object.keys(files).map((region) => ({ pointer: 'main', region }))
+    // A directory at the end that covers a file near the start.
+    expect((await repo.borrow('a1', 't1', [...targets, { pointer: 'main', region: 'd0' }])).body.reason).toBe('overlapping-targets')
+    const start = performance.now()
+    expect((await repo.borrow('a1', 't1', targets)).status).toBe(200)
+    expect(performance.now() - start).toBeLessThan(5000)
+    const busy = await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'd29' }])
+    expect(busy.body.reason).toBe('busy')
+    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'd30' }])).status).toBe(200)
+  }, 60_000)
+
   test('lines past the end of the file, lines of a binary file and malformed regions are refused', async () => {
     const repo = await Repo.create({ 'a.txt': lines(3), 'b.bin': new Uint8Array([1, 0, 2]) })
     await repo.task('a1', 't1')

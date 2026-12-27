@@ -383,14 +383,19 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
     for b in mine {
         if b.kind == "mut" { muts.push(b.clone()) }
     }
+    // The borrows by lines of each path, and an index of the whole ones, so that each change is
+    // checked against the borrows that can cover it, not against every borrow.
+    let by_path = std.Map.new<str, Vec<u64>>()
+    let whole_regions: Vec<str> = []
+    for k in 0..muts.len() {
+        if muts[k].start.is_some() { by_path.push_entry(muts[k].path.clone(), k) } else { whole_regions.push(muts[k].path.clone()) }
+    }
+    let whole_ix = bcore.RegionIndex.of(whole_regions.view_of())
     // The texts of every file changed by lines, fetched at once.
     let wanted: Vec<Option<str>> = []
     for i in 0..part.changes.len() {
         let path = part.changes.keys[i].clone()
-        let by_lines = false
-        for b in muts {
-            if b.start.is_some() && b.path == path { by_lines = true }
-        }
+        let by_lines = by_path.contains(path)
         if by_lines {
             wanted.push(base_files.get(path))
             wanted.push(as_str(.Some(part.changes.values[i].clone())))
@@ -407,8 +412,8 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
         let cur = cur_files.get(path)
         if next == base { continue }
         let whole = false
-        for b in muts {
-            if b.start.is_none() && bcore.covers(b.path, path) { whole = true }
+        for k in whole_ix.near(path) {
+            if bcore.covers(whole_regions[k], path) { whole = true }
         }
         let result: Option<str> = .None
         if whole {
@@ -417,11 +422,10 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
         } else {
             let ranges: Vec<bcore.Lines> = []
             let any_stale = false
-            for b in muts {
-                if b.start.is_some() && b.path == path {
-                    ranges.push(bcore.Lines { start: (b.bstart ?? 0).to_u64(), end: (b.bend ?? 0).to_u64() })
-                    if b.base != part.base { any_stale = true }
-                }
+            for k in by_path.get_cloned(path) ?? [] {
+                let b = muts[k]
+                ranges.push(bcore.Lines { start: (b.bstart ?? 0).to_u64(), end: (b.bend ?? 0).to_u64() })
+                if b.base != part.base { any_stale = true }
             }
             if ranges.len() == 0 || base.is_none() || next.is_none() {
                 return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) }
