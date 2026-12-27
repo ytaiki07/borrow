@@ -146,7 +146,10 @@ pub fn integrate(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> Out
     touch(c, caller, task)?
     let parts = parse_message_parts(body)?
     let outcome = attempt(op, task, caller.name, parts.view_of(), false)?
-    if outcome.status == "queued" { return outcome }
+    if outcome.status == "queued" {
+        look_ahead()?
+        return outcome
+    }
     remember_outcome(task, op, outcome)?
     outcome
 }
@@ -263,9 +266,7 @@ priv fn buf_of_values(v: [std.json.Value]) -> buf<std.json.Value> {
 priv fn enqueue(op: str, task: str, agent: str, parts: [Part], reason: str, trees: str) -> Outcome needs { bhost.Host } fails { Broken } {
     if one("SELECT * FROM pending WHERE op = ?", [atext(op)])? is .Some(row) {
         let id = row.int("id")
-        let before = row.text("trees")
         exec("UPDATE pending SET reason = ?, trees = ? WHERE id = ?", [atext(reason), atext(trees), aint(id)])?
-        if reason == "checks" && before != trees { announce(id, task, trees)? }
         return Outcome.queued(reason, id, trees)
     }
     exec(
@@ -274,34 +275,104 @@ priv fn enqueue(op: str, task: str, agent: str, parts: [Part], reason: str, tree
     )?
     let id = last_id()?
     log("queue", jo([("op", jq(op)), ("task", jq(task)), ("reason", jq(reason)), ("pending", ji(id))]))?
-    if reason == "checks" { announce(id, task, trees)? }
     Outcome.queued(reason, id, trees)
 }
 
-// Tells every checker connection which trees a waiting integration now needs checked: when it
-// starts waiting, and again whenever an integration that landed first changes its trees. A
-// checker can start its jobs from this instead of polling `pending`.
-priv fn announce(id: i64, task: str, trees: str) needs { bhost.Host } fails { Broken } {
+// The missing checks of each pointer's tree in `trees` (a JSON object of pointer -> tree).
+priv fn needs_of(trees: str) -> str needs { bhost.Host } fails { Broken } {
     let d = Dict.from_value(parse_json(std.bytes.of_str(trees).view_of()) ?? .Null)
     let needs: Vec<(str, str)> = []
     for i in 0..d.len() {
         let tree = as_str(.Some(d.values[i].clone())) ?? ""
         needs.push((d.keys[i].clone(), jstrings(check_state(d.keys[i], tree)?.missing.view_of())))
     }
+    jo(needs.view_of())
+}
+
+// Tells every checker connection which trees a waiting integration needs checked: the trees it
+// has now, and the trees it will have once the integrations waiting before it go in (`ahead`), so
+// that a checker can test them all at once instead of one after another.
+priv fn announce(p: Pending, ahead: str) needs { bhost.Host } fails { Broken } {
     notify_role("checker", jo([
         ("event", jq("checks-needed")),
-        ("pending", ji(id)),
-        ("task", jq(task)),
-        ("trees", trees.clone()),
-        ("needs", jo(needs.view_of())),
+        ("pending", ji(p.id)),
+        ("task", jq(p.task)),
+        ("trees", p.trees.clone()),
+        ("needs", needs_of(p.trees)?),
+        ("ahead", ahead.clone()),
+        ("needsAhead", needs_of(ahead)?),
     ]))
+}
+
+// Works out, for each integration waiting for checks in order, the trees it will have if every
+// one before it goes in, keeps them, and tells checkers whenever what they should test changed.
+// When the integration ahead passes and goes in, the next one is planned again on top of it, its
+// tree is the one worked out here, and a check that already passed lets it in at once.
+pub fn look_ahead() needs { bhost.Host } fails { Need, Broken } {
+    let names: Vec<str> = []
+    let froms: Vec<i64> = []
+    let states: Vec<Files> = []
+    for p in pendings_of("SELECT * FROM pending ORDER BY id", [])? {
+        let ahead = Dict.new()
+        if p.reason == "checks" {
+            let plans: Vec<Plan> = []
+            let slots: Vec<u64> = []
+            let usable = true
+            for part in parse_parts(p.parts) {
+                let at: u64 = 0
+                while at < names.len() && names[at] != part.pointer { at += 1 }
+                if at == names.len() {
+                    let found: Option<(i64, Files)> = try {
+                        let from = pointer_version(part.pointer)?
+                        .Some((from, files_of(from)?))
+                    } catch { Refusal { .. } => .None, _ => ? }
+                    let .Some((from, files)) = found else {
+                        usable = false
+                        break
+                    }
+                    names.push(part.pointer.clone())
+                    froms.push(from)
+                    states.push(files)
+                }
+                let planned: Option<Planned> = try { .Some(plan_on(p.task, part, froms[at], states[at])?) } catch { Refusal { .. } => .None, _ => ? }
+                match planned {
+                    .Some(.Ready(pl)) => {
+                        plans.push(pl)
+                        slots.push(at)
+                    },
+                    _ => {
+                        usable = false
+                        break
+                    },
+                }
+            }
+            if usable {
+                for i in 0..plans.len() {
+                    let pl = plans[i].clone_plan()
+                    ahead.set(pl.pointer, .Str { value: pl.tree.clone() })
+                    states[slots[i]] = pl.files
+                }
+            }
+        }
+        let ahead_json = jv(.Object { keys: buf_of(ahead.keys.view_of()), values: buf_of_values(ahead.values.view_of()) })
+        let note = jo([("trees", p.trees.clone()), ("ahead", ahead_json.clone())])
+        if note != p.announced {
+            exec("UPDATE pending SET ahead = ?, announced = ? WHERE id = ?", [atext(ahead_json), atext(note), aint(p.id)])?
+            if p.reason == "checks" { announce(p, ahead_json)? }
+        }
+    }
 }
 
 // What integrating `part` would make of its pointer: the new files and tree, and what changed.
 priv fn plan(task: str, part: Part) -> Planned needs { bhost.Host } fails { Refusal, Need, Broken } {
     let from = pointer_version(part.pointer)?
+    plan_on(task, part, from, files_of(from)?)?
+}
+
+// What integrating `part` would make of its pointer if the pointer had `cur_files` (its version,
+// or what it would hold once integrations ahead of this one went in).
+priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned needs { bhost.Host } fails { Refusal, Need, Broken } {
     let base_files = files_of(part.base)?
-    let cur_files = files_of(from)?
     let mine = borrows_of("SELECT * FROM borrows WHERE task = ? AND pointer = ?", [atext(task), atext(part.pointer)])?
     let stale: Vec<str> = []
     for b in mine {
@@ -513,6 +584,8 @@ pub fn list_pending() -> str needs { bhost.Host } fails { Broken } {
             ("reason", jq(p.reason)),
             ("trees", jv(parse_json(std.bytes.of_str(p.trees).view_of()) ?? .Null)),
             ("needs", jo(needs.view_of())),
+            ("ahead", jv(parse_json(std.bytes.of_str(p.ahead).view_of()) ?? .Null)),
+            ("needsAhead", needs_of(p.ahead)?),
         ]))
     }
     ja(items.view_of())
@@ -536,7 +609,7 @@ pub fn outcome_of(caller: Caller, task: str, op: str) -> str needs { bhost.Host 
 
 // Takes back a waiting integration of the caller's own task. It is settled as rejected
 // (withdrawn), so a resend with the same op answers that, and the borrows stay with the task.
-pub fn withdraw(caller: Caller, task: str, op: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
+pub fn withdraw(caller: Caller, task: str, op: str) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
     let _ = own_task(caller.name, task)?
     let .Some(row) = one("SELECT * FROM pending WHERE task = ? AND op = ?", [atext(task), atext(op)])? else { fail refuse(404, "no-such-pending") }
     let p = Pending.from_row(row)
@@ -544,6 +617,8 @@ pub fn withdraw(caller: Caller, task: str, op: str) -> str needs { bhost.Host } 
     let outcome = Outcome.rejected("withdrawn", .None)
     remember_outcome(task, op, outcome)?
     log("settle", jo([("op", jq(op)), ("task", jq(task)), ("outcome", jq(outcome.status))]))?
+    // Those waiting after it no longer have it ahead of them.
+    look_ahead()?
     outcome.json
 }
 
@@ -552,7 +627,9 @@ pub fn approve(id: i64) -> Outcome needs { bhost.Host } fails { Refusal, Need, B
     let p = Pending.from_row(row)
     exec("UPDATE pending SET approved = 1 WHERE id = ?", [aint(id)])?
     log("approve", jo([("pending", ji(id)), ("op", jq(p.op))]))?
-    retry(Pending { approved: 1, ..p })?
+    let outcome = retry(Pending { approved: 1, ..p })?
+    look_ahead()?
+    outcome
 }
 
 priv fn retry(p: Pending) -> Outcome needs { bhost.Host } fails { Need, Broken } {
@@ -576,6 +653,7 @@ pub fn drain() needs { bhost.Host } fails { Need, Broken } {
             let _ = retry(Pending.from_row(fresh))?
         }
     }
+    look_ahead()?
 }
 
 pub fn post_check(body: std.json.Value) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {

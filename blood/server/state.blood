@@ -369,9 +369,11 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
     for r in sql("SELECT tree FROM versions", [])? { let _ = keep.insert(r.text("tree")) }
     let referenced: Set<str> = Set.new()
     for p in pendings_of("SELECT * FROM pending", [])? {
-        let trees = Dict.from_value(parse_json(std.bytes.of_str(p.trees).view_of()) ?? .Null)
-        for i in 0..trees.len() {
-            if as_str(.Some(trees.values[i].clone())) is .Some(tree) { let _ = keep.insert(tree) }
+        for kept in [p.trees.clone(), p.ahead.clone()] {
+            let trees = Dict.from_value(parse_json(std.bytes.of_str(kept).view_of()) ?? .Null)
+            for i in 0..trees.len() {
+                if as_str(.Some(trees.values[i].clone())) is .Some(tree) { let _ = keep.insert(tree) }
+            }
         }
         for part in parse_parts(p.parts) {
             for i in 0..part.changes.len() {

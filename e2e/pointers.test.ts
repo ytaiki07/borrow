@@ -60,7 +60,8 @@ describe('checks', () => {
     expect(q.status).toBe(202)
     expect(q.body).toMatchObject({ status: 'queued', reason: 'checks' })
     const pending = (await repo.send('ci', 'pending')).body
-    expect(pending).toEqual([{ id: q.body.pending, task: 't1', agent: 'agent-1', reason: 'checks', trees: q.body.trees, needs: { main: ['ci'] } }])
+    // With nothing waiting ahead of it, the tree it will have is the tree it has.
+    expect(pending).toEqual([{ id: q.body.pending, task: 't1', agent: 'agent-1', reason: 'checks', trees: q.body.trees, needs: { main: ['ci'] }, ahead: q.body.trees, needsAhead: { main: ['ci'] } }])
     const tree = (await repo.send('ci', 'tree', { hash: q.body.trees.main })).body.files
     expect(Object.keys(tree)).toEqual(['a.txt'])
     await repo.send('ci', 'check', { tree: q.body.trees.main, name: 'ci', passed: true })
@@ -249,5 +250,53 @@ describe('asking what became of an integration', () => {
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'b.txt' }])
     expect((await repo.integrate('a1', 't1', 2, { 'b.txt': 'B\n' }, 'main', 'op-wait')).status).toBe(202)
     expect((await repo.send('a1', 'outcome', { task: 't1', op: 'op-wait' })).body).toMatchObject({ status: 'queued', reason: 'checks' })
+  })
+})
+
+describe('testing ahead', () => {
+  test('a waiting integration also names the tree it will have once those before it go in, and a pass for it lets it in at once', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n', 'c.txt': 'c\n' })
+    await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
+    const ci = await repo.connection('ci')
+    for (const [who, task, file] of [['a1', 't1', 'a.txt'], ['a2', 't2', 'b.txt'], ['a1', 't3', 'c.txt']] as const) {
+      await repo.task(who, task)
+      await repo.borrow(who, task, [{ pointer: 'main', region: file }])
+    }
+    const one = await repo.integrate('a1', 't1', 1, { 'a.txt': 'A\n' }, 'main', 'op-1')
+    const two = await repo.integrate('a2', 't2', 1, { 'b.txt': 'B\n' }, 'main', 'op-2')
+    const three = await repo.integrate('a1', 't3', 1, { 'c.txt': 'C\n' }, 'main', 'op-3')
+    const pending = (await repo.send('ci', 'pending')).body as { ahead: { main: string }; trees: { main: string }; needsAhead: { main: string[] } }[]
+    expect(pending.map((p) => p.trees.main)).toEqual([one.body.trees.main, two.body.trees.main, three.body.trees.main])
+    // The first has nothing ahead of it; the others are worked out on top of those before them.
+    expect(pending[0]!.ahead.main).toBe(one.body.trees.main)
+    expect(pending[1]!.ahead.main).not.toBe(two.body.trees.main)
+    expect(pending[2]!.needsAhead).toEqual({ main: ['ci'] })
+    const heard = await ci.next((e) => e.event === 'checks-needed' && e.task === 't3' && e.ahead.main === pending[2]!.ahead.main)
+    expect(heard.needsAhead).toEqual({ main: ['ci'] })
+
+    // The checker tests all three trees at once; the later ones go in as soon as the first does.
+    await repo.send('ci', 'check', { tree: pending[2]!.ahead.main, name: 'ci', passed: true })
+    await repo.send('ci', 'check', { tree: pending[1]!.ahead.main, name: 'ci', passed: true })
+    expect(await repo.version()).toBe(1)
+    await repo.send('ci', 'check', { tree: pending[0]!.ahead.main, name: 'ci', passed: true })
+    expect(await repo.version()).toBe(4)
+    for (const [file, text] of [['a.txt', 'A\n'], ['b.txt', 'B\n'], ['c.txt', 'C\n']]) expect(await repo.file(file!)).toBe(text)
+    expect((await repo.send('ci', 'pending')).body).toEqual([])
+  })
+
+  test('when one ahead is withdrawn, those after it are worked out again without it', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
+    await repo.integrate('a1', 't1', 1, { 'a.txt': 'A\n' }, 'main', 'op-1')
+    const two = await repo.integrate('a2', 't2', 1, { 'b.txt': 'B\n' }, 'main', 'op-2')
+    const before = ((await repo.send('ci', 'pending')).body as { ahead: { main: string } }[])[1]!.ahead.main
+    expect(before).not.toBe(two.body.trees.main)
+    await repo.send('a1', 'withdraw', { task: 't1', op: 'op-1' })
+    const after = ((await repo.send('ci', 'pending')).body as { ahead: { main: string } }[])[0]!.ahead.main
+    expect(after).toBe(two.body.trees.main)
   })
 })
