@@ -85,6 +85,15 @@ borrow push -m "fix a"                              # borrow the changed lines, 
 borrow pull
 ```
 
+To be protected before editing rather than at `push`, hold the lines first. `--background` returns at once, so an agent can hold, edit and push in one script; `--read` borrows what the change depends on, so the push is refused if someone changes it first:
+
+```sh
+borrow hold --background src/a.ts#L40-80            # nobody else can change these lines until you push
+borrow hold --background --read src/api.ts          # a push is refused if someone changes api.ts first
+vim src/a.ts
+borrow push -m "use the new api"                    # ends both holds
+```
+
 | Command | What it does |
 | --- | --- |
 | `borrow init <repo-url> [-p <pointer>]` | Create a new repository from the current directory and make it a working copy |
@@ -93,7 +102,8 @@ borrow pull
 | `borrow diff [<path>...]` | The changed lines |
 | `borrow pull` | Bring the working copy to the pointer's latest version. If a file changed both here and on the server, it refuses and writes nothing |
 | `borrow push [-m <message>] [--wait]` | Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files; integrate; give the borrows back. Refused if another task holds them (with `--wait`, wait) |
-| `borrow hold <region>... [--wait]` | Borrow regions before editing and keep them. A `push` from the same working copy ends the hold; Ctrl-C gives them back at once |
+| `borrow hold <region>... [--read] [--wait] [--background]` | Borrow regions before editing and keep them. `--read` borrows `&` (others may still write; your `push` is refused with `dependency-changed` if they do). `--background` keeps them from a process in the background and returns once they are held, writing what it reports to `.borrow/hold.log` (Unix only). A `push` from the same working copy ends the hold; Ctrl-C gives them back at once |
+| `borrow release` | Give back everything this working copy holds, and stop a hold in the background |
 | `borrow restore <path>...` | Throw away local changes (new files are left alone) |
 | `borrow log [-n <count>]` | The pointer's versions, newest first (`*` marks yours) |
 | `borrow pointers` | List the pointers |

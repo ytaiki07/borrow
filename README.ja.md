@@ -85,6 +85,15 @@ borrow push -m "a を直す"                            # 変えた行を借り�
 borrow pull
 ```
 
+`push` のときではなく編集の前から守るには、先に行を借りる。`--background` はすぐ戻るので、エージェントは借りる・編集する・push するを 1 本のスクリプトで行える。`--read` は変更が頼るものを読み取りで借り、先にだれかが変えれば push が断られる：
+
+```sh
+borrow hold --background src/a.ts#L40-80            # push するまで、ほかの人はこの行を変えられない
+borrow hold --background --read src/api.ts          # 先に api.ts が変われば push は断られる
+vim src/a.ts
+borrow push -m "新しい API を使う"                   # どちらの借用も終わる
+```
+
 | コマンド | 中身 |
 | --- | --- |
 | `borrow init <リポジトリの URL> [-p <ポインター>]` | 今のディレクトリの中身で新しいリポジトリを作り、作業コピーにする |
@@ -93,7 +102,8 @@ borrow pull
 | `borrow diff [<パス>...]` | 変更した行 |
 | `borrow pull` | ポインターの最新の版に手元をそろえる。手元でもサーバーでも変わったファイルがあれば、何も書き換えずに断る |
 | `borrow push [-m <メッセージ>] [--wait]` | テキストは変えた行だけを、新しいファイル・消したファイル・バイナリはファイルごとに `&mut` で借り、統合して返す。ほかのタスクが持っていれば断る（`--wait` なら待つ） |
-| `borrow hold <領域>... [--wait]` | 編集の前に領域を借りて持ち続ける。同じ作業コピーの `push` が統合すると終わり、Ctrl-C で止めるとすぐ返す |
+| `borrow hold <領域>... [--read] [--wait] [--background]` | 編集の前に領域を借りて持ち続ける。`--read` は `&` で借りる（ほかの人も書けるが、書かれると自分の `push` は `dependency-changed` で断られる）。`--background` は裏のプロセスで持ち続け、借りられた時点で戻る。そのプロセスの出力は `.borrow/hold.log` に書く（Unix のみ）。同じ作業コピーの `push` が統合すると終わり、Ctrl-C で止めるとすぐ返す |
+| `borrow release` | この作業コピーが持っているものをすべて返し、裏で持ち続けているプロセスも止める |
 | `borrow restore <パス>...` | 手元の変更を捨てる（新しく作ったファイルは触らない） |
 | `borrow log [-n <数>]` | ポインターの版を新しい順に（`*` が手元の版） |
 | `borrow pointers` | ポインターの一覧 |
