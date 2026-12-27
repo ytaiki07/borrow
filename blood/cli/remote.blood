@@ -99,14 +99,14 @@ pub fn Remote.put(r: Remote, data: [u8]) -> str needs { http.Client } fails { Fa
         r.upload(data, hash)?
         return hash
     }
+    let chunks = bcore.chunks_of(data)
     let start: u64 = 0
-    for end in bcore.chunk_ends(data, bcore.CHUNKS) {
-        let part = data[start..end]
-        let h = sha256_hex(part)
-        if !r.has(h)? { r.upload(part, h)? }
-        start = end
+    for c in chunks {
+        let part = data[start..start + c.size]
+        if !r.has(c.hash)? { r.upload(part, c.hash)? }
+        start += c.size
     }
-    let manifest = bcore.manifest_for(data)
+    let manifest = bcore.manifest_of(chunks.view_of())
     let hash = sha256_hex(manifest.view_of())
     r.upload(manifest.view_of(), hash)?
     hash
