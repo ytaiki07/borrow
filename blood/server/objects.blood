@@ -133,8 +133,8 @@ pub fn Store.get(s: Store, hash: str) -> Option<Vec<u8>> needs { bhost.Host } fa
     } else {
         body.to_vec()
     }
-    // A version 2 manifest is kept under the name of the file it joins into, not its own.
-    if sha256_hex(data.view_of()) != hash && !bcore.is_named_manifest(data.view_of()) { fail Broken { message: "object $hash does not match its hash" } }
+    // A manifest is kept under the name of the file it joins into, not its own.
+    if sha256_hex(data.view_of()) != hash && !bcore.is_manifest(data.view_of()) { fail Broken { message: "object $hash does not match its hash" } }
     .Some(data)
 }
 

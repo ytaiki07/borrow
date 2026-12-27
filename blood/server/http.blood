@@ -166,12 +166,11 @@ priv fn objects(method: str, content_length: str, store: Store, hash: str, max_b
         let data = io(jo([("op", jq("body"))]))? ?? []
         if data.len().to_i64() > max_bytes { return respond_json(413, reason("too-large")) }
         let own = sha256_hex(data.view_of()) == hash
-        // A large file sent as chunks: its manifest goes under the file's own name (version 2), or,
-        // as before 1.0, under the manifest's (version 1). The server holds one object at a time,
-        // so it cannot join the chunks to check a version 2 name; whoever reads the file checks it.
-        if !own && !bcore.is_named_manifest(data.view_of()) { return respond_json(400, reason("hash-mismatch")) }
+        // A large file sent as chunks: its manifest goes under the file's name, never its own. The
+        // server holds one object at a time, so it cannot join the chunks to check that name;
+        // whoever reads the file checks it, and the first object stored under a name keeps it.
+        if own == bcore.is_manifest(data.view_of()) { return respond_json(400, reason("hash-mismatch")) }
         if bcore.is_manifest(data.view_of()) {
-            if own == bcore.is_named_manifest(data.view_of()) { return respond_json(400, reason("hash-mismatch")) }
             // Every chunk must be here already, and none too large.
             let .Some(chunks) = bcore.parse_manifest(data.view_of()) else { return respond_json(400, reason("bad-manifest")) }
             let names: Vec<str> = []

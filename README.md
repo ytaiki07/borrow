@@ -16,7 +16,7 @@ There are only three mechanisms, and everything else is built from them.
 
 Pointers can carry tags, and conditions ("only advance to a tree that passed this check") attach to a pointer or a tag. Code freeze is the one built-in, expressed by the reserved tag `sys:freeze`.
 
-Contents are stored per repository under `<repository>/<SHA-256>`, gzip-compressed when that makes them smaller. Files over 1 MiB are cut into content-defined chunks (16–256 KiB), as restic and borg do. A version names every file by the SHA-256 of its bytes, and a large file's list of chunks (its manifest) is kept under that name, so a large file changed a little stores only its changed chunks and a new manifest, and changing how files are cut renames nothing. Versions made before 1.0, whose large files are named by their manifest, still read back, and an unchanged file keeps its old name; a command older than 1.0 cannot read large files pushed by 1.0 and says so. The server holds one object at a time (8 MiB by default), so its memory use does not depend on file size.
+Contents are stored per repository under `<repository>/<SHA-256>`, gzip-compressed when that makes them smaller. Files over 1 MiB are cut into content-defined chunks (16–256 KiB), as restic and borg do. A version names every file by the SHA-256 of its bytes, and a large file's list of chunks (its manifest) is kept under that name, so a large file changed a little stores only its changed chunks and a new manifest, and changing how files are cut renames nothing. The server holds one object at a time (8 MiB by default), so its memory use does not depend on file size.
 
 ## Running the server
 
