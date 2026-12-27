@@ -19,7 +19,7 @@ pub fn schema() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS checks (tree TEXT NOT NULL, name TEXT NOT NULL, passed INTEGER NOT NULL, PRIMARY KEY (tree, name))",
         "CREATE TABLE IF NOT EXISTS tasks (task TEXT PRIMARY KEY, agent TEXT NOT NULL, lease_until INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS borrows (id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, start INTEGER, \"end\" INTEGER, base INTEGER NOT NULL, bstart INTEGER, bend INTEGER, blob TEXT, since INTEGER NOT NULL, frozen_ms INTEGER NOT NULL DEFAULT 0, stale INTEGER NOT NULL DEFAULT 0)",
-        "CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL UNIQUE, task TEXT NOT NULL, agent TEXT NOT NULL, parts TEXT NOT NULL, reason TEXT NOT NULL, trees TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL UNIQUE, task TEXT NOT NULL, agent TEXT NOT NULL, parts TEXT NOT NULL, reason TEXT NOT NULL, trees TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0, ahead TEXT NOT NULL DEFAULT '{}', announced TEXT NOT NULL DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS ops (op TEXT PRIMARY KEY, outcome TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY AUTOINCREMENT, req TEXT UNIQUE, task TEXT NOT NULL UNIQUE, agent TEXT NOT NULL, targets TEXT NOT NULL, at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -36,7 +36,7 @@ priv fn tables() -> Vec<str> {
 // run, in order, in the same attempt (so it happens whole or not at all). A database whose
 // version is newer than SCHEMA was written by a newer borrow; this one refuses it rather than
 // guess at tables it does not know.
-pub const SCHEMA: i64 = 1
+pub const SCHEMA: i64 = 2
 
 priv fn column_exists(table: str, column: str) -> bool needs { bhost.Host } fails { Broken } {
     exists("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [atext(table), atext(column)])?
@@ -46,6 +46,13 @@ priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
     if version == 1 {
         // Versions gained a message.
         if !column_exists("versions", "message")? { exec("ALTER TABLE versions ADD COLUMN message TEXT", [])? }
+        return
+    }
+    if version == 2 {
+        // Waiting integrations gained the trees they will have once those before them go in, and
+        // what checkers were last told about them.
+        if !column_exists("pending", "ahead")? { exec("ALTER TABLE pending ADD COLUMN ahead TEXT NOT NULL DEFAULT '{}'", [])? }
+        if !column_exists("pending", "announced")? { exec("ALTER TABLE pending ADD COLUMN announced TEXT NOT NULL DEFAULT ''", [])? }
         return
     }
     fail Broken { message: "no migration to schema $version" }
@@ -179,6 +186,8 @@ pub struct Pending {
     reason: str,
     trees: str,
     approved: i64,
+    ahead: str,
+    announced: str,
 }
 
 pub fn Pending.from_row(r: Row) -> Pending {
@@ -191,6 +200,8 @@ pub fn Pending.from_row(r: Row) -> Pending {
         reason: r.text("reason"),
         trees: r.text("trees"),
         approved: r.int("approved"),
+        ahead: r.text("ahead"),
+        announced: r.text("announced"),
     }
 }
 

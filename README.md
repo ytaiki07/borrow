@@ -143,7 +143,7 @@ A repository is created by its first `init`. On the connection you send JSON and
 | `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` or `{ task, op, parts: [...], message? }` (into several pointers at once). `message` is a description of up to 4096 characters, kept in the new version |
 | `withdraw`      | agent   | `{ task, op }`. Withdraw your own task's waiting integration (settled as `rejected` `withdrawn`; the borrows stay) |
 | `outcome`       | agent   | `{ task, op }`. What became of your integration `op`: its settled outcome, `queued` while it waits, or `404` `no-such-op` if the server never took it. The command asks this when a push's answer was lost |
-| `pending`       | checker | The waiting integrations and the checks each still lacks                                                                                   |
+| `pending`       | checker | The waiting integrations, in order, and the checks each still lacks: for its trees now (`trees`, `needs`) and for the trees it will have once those before it go in (`ahead`, `needsAhead`) |
 | `check`         | checker | `{ tree, name, passed }`. Runs the waiting integrations again                                                                              |
 | `approve`       | admin   | `{ pending }`. Approve an integration waiting on a freeze                                                                                  |
 | `verify`        | admin   | The objects that versions, trees and waiting integrations name, and the chunks of the manifests among them, that the bucket lacks: `{ objects, chunks, missing: [{ hash, file }] }`. `file` is the file the object belongs to (for a chunk, the large file's manifest), for whoever has it to send again |
@@ -170,7 +170,7 @@ Notices (with `event` instead of `type`):
 - `revoked`: a borrow was revoked (`why` is `expired`, `stalled` or `overwritten`)
 - `settled`: the outcome of a waiting integration
 - `frozen`, `unfrozen`: a pointer you hold borrows on was frozen or unfrozen
-- `checks-needed` (to every `checker` connection): an integration started waiting for checks, or its trees changed because another integration landed first. `{ pending, task, trees, needs }`, where `needs` lists the missing checks per pointer. A checker can start its jobs from this instead of polling `pending`
+- `checks-needed` (to every `checker` connection): an integration started waiting for checks, or its trees changed because another integration landed first. `{ pending, task, trees, needs, ahead, needsAhead }`, where `needs` lists the missing checks per pointer and `ahead` the trees it will have once the integrations waiting before it go in. A checker can start its jobs from this instead of polling `pending`
 
 Rules for waiting:
 
@@ -188,6 +188,7 @@ Rules for waiting:
 - Several pointers in `parts` all take the change or none do (a hotfix into main and release at once)
 - If checks are still missing, the integration waits in the queue (`202`) and goes through when a `checker` reports. A failed check is refused with `check-failed`
 - Checks are tied to the tree that would become the version. If another integration lands while one waits, the waiting one is planned again on the new version, its tree changes, and the earlier result no longer counts: only a tree that passed its checks is ever integrated
+- To spare that wait, the server works out ahead of time, in queue order, the tree each waiting integration will have once those before it go in (`ahead`: A, A+B, A+B+C) and tells checkers. A checker can test them all at once; when the first passes and goes in, the next one's tree is the one worked out ahead, its pass is already there, and it goes in at once. If one ahead is refused or withdrawn, those after it are worked out again
 - A task can have one integration waiting; integrating with another `op` meanwhile is refused with `already-pending`
 - A resend with the same `op` answers the first outcome. `op`s are remembered per task, so one another task used is refused with `op-in-use`
 
@@ -265,7 +266,7 @@ A scope is fine too (`fix(cli): …`). The released command answers its version 
 
 ## Current limits
 
-- Running tests before integration is the job of an outside `checker`; the server only records results. Testing in batches and splitting a failing batch in half, or starting tests ahead of time, are not there yet
+- Running tests before integration is the job of an outside `checker`; the server only records results. Testing in batches and splitting a failing batch in half is not there yet (the trees worked out ahead let a checker test the queue at once, one tree per integration)
 - No special handling yet for appended files (CHANGELOG) or generated files, no `lend` (lending part of a borrow), and no `&` taken in fragments
 - The TLA+ spec has no line-number mapping and treats lines as "cells". The implementation's log is checked not by TLC but by `test/trace.ts`, against the spec's safety properties (see "Verification")
 - Line diffs are Myers diffs in `blood/core/lines.blood` (after removing the common head and tail), and may cut hunks differently from git. The server and the command share the implementation, so they never disagree with each other
