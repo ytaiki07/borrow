@@ -15,11 +15,21 @@ pub struct ChunkSizes {
     max: u64,
 }
 
-// The sizes the command and the server use: chunks of 1 MiB to 4 MiB, 2 MiB on average.
-pub const CHUNKS: ChunkSizes = ChunkSizes { min: 1048576, mask: 1048575, max: 4194304 }
+// The sizes the command cuts with: chunks of 16 KiB to 256 KiB, about 80 KiB on average, so a
+// small edit to a large file stores little that is new.
+pub const CHUNKS: ChunkSizes = ChunkSizes { min: 16384, mask: 65535, max: 262144 }
 
-// Files up to this size are one object; larger ones are a manifest of chunks.
-pub const WHOLE_LIMIT: u64 = 4194304
+// Files up to this size are one object; larger ones go as a manifest of chunks. It is the largest
+// file that can be borrowed by lines, so text the server splices is always one object.
+pub const WHOLE_LIMIT: u64 = 1048576
+
+// Before 1.0, chunks were 1 MiB to 4 MiB, files over 4 MiB were cut, and a version named such a
+// file by the SHA-256 of its manifest. Those versions still name them so.
+pub const LEGACY_CHUNKS: ChunkSizes = ChunkSizes { min: 1048576, mask: 1048575, max: 4194304 }
+pub const LEGACY_WHOLE_LIMIT: u64 = 4194304
+
+// The largest chunk a manifest may name (legacy chunks included).
+pub const MAX_CHUNK: u64 = 4194304
 
 // SplitMix64, which fills the gear table without a table of 256 constants in the source.
 pub fn splitmix(x: u64) -> u64 {
@@ -69,11 +79,15 @@ pub fn chunk_ends(data: [u8], s: ChunkSizes) -> Vec<u64> {
     ends
 }
 
-// The manifest of a large file and its chunks, each named by its SHA-256.
+// The chunks of a large file, each named by its SHA-256.
 pub fn chunks_of(data: [u8]) -> Vec<Chunk> {
+    chunks_with(data, CHUNKS)
+}
+
+priv fn chunks_with(data: [u8], sizes: ChunkSizes) -> Vec<Chunk> {
     let chunks: Vec<Chunk> = []
     let start: u64 = 0
-    for end in chunk_ends(data, CHUNKS) {
+    for end in chunk_ends(data, sizes) {
         chunks.push(Chunk { hash: sha256_hex(data[start..end]), size: end - start })
         start = end
     }
@@ -89,16 +103,26 @@ pub fn manifest_for(data: [u8]) -> Vec<u8> {
     manifest_of(chunks_of(data).view_of())
 }
 
-// What a version's tree calls a file: the SHA-256 of its bytes, or for a file larger than
-// WHOLE_LIMIT, the SHA-256 of its manifest.
+// What a version's tree calls a file: the SHA-256 of its bytes, however it is stored. A large
+// file's manifest is kept under that name too, so cutting files differently later renames
+// nothing.
 pub fn file_id(data: [u8]) -> str {
-    if data.len() <= WHOLE_LIMIT { sha256_hex(data) } else { sha256_hex(manifest_for(data).view_of()) }
+    sha256_hex(data)
+}
+
+// What a version made before 1.0 called a file over LEGACY_WHOLE_LIMIT: the SHA-256 of its
+// manifest, cut with LEGACY_CHUNKS. The command uses it to tell such a file unchanged.
+pub fn legacy_file_id(data: [u8]) -> Option<str> {
+    if data.len() <= LEGACY_WHOLE_LIMIT { return .None }
+    .Some(sha256_hex(legacy_manifest_of(chunks_with(data, LEGACY_CHUNKS).view_of()).view_of()))
 }
 
 // A manifest names the chunks of a large file in order: a first line that no text file has (it
 // starts with NUL, so the file reads as binary and is borrowed whole), then "<sha256> <size>" for
-// each chunk.
-pub const MANIFEST_MAGIC: str = "\u{0}borrow-chunks 1\n"
+// each chunk. Version 2 is kept under the SHA-256 of the file it joins into, version 1 (before
+// 1.0) under its own.
+pub const MANIFEST_MAGIC: str = "\u{0}borrow-chunks 2\n"
+pub const LEGACY_MANIFEST_MAGIC: str = "\u{0}borrow-chunks 1\n"
 
 @derive(Eq, Show)
 pub struct Chunk {
@@ -106,13 +130,23 @@ pub struct Chunk {
     size: u64,
 }
 
-pub fn is_manifest(data: [u8]) -> bool {
-    let m = std.bytes.of_str(MANIFEST_MAGIC)
+priv fn starts_with_bytes(data: [u8], magic: str) -> bool {
+    let m = std.bytes.of_str(magic)
     data.len() >= m.len() && std.bytes.eq(data[0..m.len()], m.view_of())
 }
 
-pub fn manifest_of(chunks: [Chunk]) -> Vec<u8> {
-    let s = MANIFEST_MAGIC.clone()
+// Whether `data` is a manifest of either version.
+pub fn is_manifest(data: [u8]) -> bool {
+    starts_with_bytes(data, MANIFEST_MAGIC) || starts_with_bytes(data, LEGACY_MANIFEST_MAGIC)
+}
+
+// Whether `data` is a version 2 manifest, the kind kept under the name of the file it joins into.
+pub fn is_named_manifest(data: [u8]) -> bool {
+    starts_with_bytes(data, MANIFEST_MAGIC)
+}
+
+priv fn manifest_with(magic: str, chunks: [Chunk]) -> Vec<u8> {
+    let s = magic.clone()
     for c in chunks {
         s.push(c.hash)
         s.push(" ")
@@ -120,6 +154,14 @@ pub fn manifest_of(chunks: [Chunk]) -> Vec<u8> {
         s.push("\n")
     }
     std.bytes.of_str(s)
+}
+
+pub fn manifest_of(chunks: [Chunk]) -> Vec<u8> {
+    manifest_with(MANIFEST_MAGIC, chunks)
+}
+
+pub fn legacy_manifest_of(chunks: [Chunk]) -> Vec<u8> {
+    manifest_with(LEGACY_MANIFEST_MAGIC, chunks)
 }
 
 priv fn hex_hash(s: str) -> bool {
@@ -134,6 +176,7 @@ priv fn hex_hash(s: str) -> bool {
 // The chunks a manifest names, or none when it is not one or is malformed.
 pub fn parse_manifest(data: [u8]) -> Option<Vec<Chunk>> {
     if !is_manifest(data) { return .None }
+    // Both versions' first lines are the same length.
     let m = std.bytes.of_str(MANIFEST_MAGIC).len()
     let rest = data[m..data.len()]
     if !std.bytes.is_valid_utf8(rest) { return .None }
@@ -224,4 +267,31 @@ test "skipping the bytes before a chunk's minimum gives the same cuts as hashing
             assert(chunk_ends(part, s) == chunk_ends_every_byte(part, s))
         }
     }
+}
+
+test "a file is named by its bytes, and a manifest joins back into it" {
+    let data: Vec<u8> = []
+    let x: u64 = 7
+    for _ in 0u64..5000000u64 {
+        x = splitmix(x)
+        data.push((x & 255).to_u8())
+    }
+    let whole = data.view_of()
+    assert(file_id(whole) == sha256_hex(whole))
+    let chunks = chunks_of(whole)
+    let total: u64 = 0
+    for c in chunks {
+        assert(c.size <= CHUNKS.max)
+        total += c.size
+    }
+    assert(total == whole.len())
+    assert(chunks.len() > 10)
+    let m = manifest_for(whole)
+    assert(is_manifest(m.view_of()) && is_named_manifest(m.view_of()))
+    assert(parse_manifest(m.view_of()) == .Some(chunks))
+    // A version from before 1.0 named this file by its manifest of 1 MiB to 4 MiB chunks.
+    let old = legacy_manifest_of(chunks_with(whole, LEGACY_CHUNKS).view_of())
+    assert(is_manifest(old.view_of()) && !is_named_manifest(old.view_of()))
+    assert(legacy_file_id(whole) == .Some(sha256_hex(old.view_of())))
+    assert(legacy_file_id(whole[0..4194304]) == .None)
 }

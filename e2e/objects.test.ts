@@ -83,8 +83,22 @@ describe('collecting garbage', () => {
   })
 })
 
+// Manifests made before 1.0 (version 1, kept under their own hash) and since (version 2, kept
+// under the hash of the file they join into).
 const MAGIC = '\u0000borrow-chunks 1\n'
-const manifest = async (...chunks: Uint8Array[]) => MAGIC + (await Promise.all(chunks.map(async (c) => `${await hashOf(c)} ${c.length}\n`))).join('')
+const MAGIC2 = '\u0000borrow-chunks 2\n'
+const listing = async (chunks: Uint8Array[]) => (await Promise.all(chunks.map(async (c) => `${await hashOf(c)} ${c.length}\n`))).join('')
+const manifest = async (...chunks: Uint8Array[]) => MAGIC + (await listing(chunks))
+const manifest2 = async (...chunks: Uint8Array[]) => MAGIC2 + (await listing(chunks))
+const joined = (...chunks: Uint8Array[]) => {
+  const all = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0))
+  let at = 0
+  for (const c of chunks) {
+    all.set(c, at)
+    at += c.length
+  }
+  return all
+}
 const bytes = (n: number, seed: number) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + seed * 7 + (i >> 3)) & 255)
 
 describe('large files as chunks', () => {
@@ -101,6 +115,29 @@ describe('large files as chunks', () => {
     expect((await objects(repo.path, 'PUT', mh, m)).status).toBe(200)
     expect((await stored(repo, mh))!.encoding).toBe('manifest')
     expect(await (await objects(repo.path, 'GET', mh)).text()).toBe(m)
+  })
+
+  test('a version 2 manifest is kept under the hash of the whole file, and only there', async () => {
+    const repo = new Repo()
+    const [a, b] = [bytes(3000, 7), bytes(5000, 8)]
+    for (const c of [a, b]) await objects(repo.path, 'PUT', await hashOf(c), c)
+    const m = await manifest2(a, b)
+    const file = await hashOf(joined(a, b))
+    // Not under its own hash, and never over an object already stored under another name: the
+    // server cannot join the chunks to check the name, so the first object stored keeps it.
+    const own = await objects(repo.path, 'PUT', await hashOf(m), m)
+    expect([own.status, ((await own.json()) as { reason: string }).reason]).toEqual([400, 'hash-mismatch'])
+    expect((await objects(repo.path, 'PUT', await hashOf(a), m)).status).toBe(200)
+    expect(new Uint8Array(await (await objects(repo.path, 'GET', await hashOf(a))).arrayBuffer())).toEqual(a)
+    // A version 1 manifest still goes only under its own hash.
+    const old = await manifest(a, b)
+    const r = await objects(repo.path, 'PUT', file, old)
+    expect([r.status, ((await r.json()) as { reason: string }).reason]).toEqual([400, 'hash-mismatch'])
+    expect((await objects(repo.path, 'PUT', file, m)).status).toBe(200)
+    expect((await stored(repo, file))!.encoding).toBe('manifest')
+    expect(await (await objects(repo.path, 'GET', file)).text()).toBe(m)
+    expect((await repo.send('admin', 'init', { pointer: 'main', files: { 'big.bin': file } })).status).toBe(200)
+    expect((await repo.send('admin', 'gc', { graceMs: 0 })).body).toMatchObject({ deleted: 0, kept: 3 })
   })
 
   test('a manifest that does not list chunks properly, or lists one larger than 4 MiB, is refused', async () => {

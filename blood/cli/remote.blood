@@ -80,7 +80,8 @@ priv fn Remote.fetch_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.
                 .Err(e) => fail fetch_fail("could not download ${hash[0..12]}", e),
             }
             if resp.status != 200 { fail oops("could not download ${hash[0..12]}: HTTP ${resp.status}") }
-            if sha256_hex(resp.body.view_of()) != hash { fail oops("the server sent content that does not match $hash") }
+            // A version 2 manifest is named by the file it joins into; get_all checks that file.
+            if sha256_hex(resp.body.view_of()) != hash && !bcore.is_named_manifest(resp.body.view_of()) { fail oops("the server sent content that does not match $hash") }
             out.push(resp.body)
         }
         at = upto
@@ -115,6 +116,9 @@ pub fn Remote.get_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.Cli
                     if parts[next].len() != c.size { fail oops("chunk ${c.hash[0..12]} of ${hashes[i][0..12]} has the wrong size") }
                     whole.push_bytes(parts[next].view_of())
                     next += 1
+                }
+                if bcore.is_named_manifest(tops[i].view_of()) && sha256_hex(whole.view_of()) != hashes[i] {
+                    fail oops("the chunks of ${hashes[i][0..12]} do not join into it")
                 }
                 out.push(whole)
             },
@@ -188,16 +192,16 @@ pub fn Remote.put_all(r: Remote, files: [Vec<u8>]) -> Vec<str> needs { http.Clie
     let ids: Vec<str> = []
     let pieces: Vec<Piece> = []
     let manifests: Vec<Vec<u8>> = []
+    let named: Vec<str> = []
     let seen = std.OrderedMap.new<str, bool>()
     for f in 0..files.len() {
         let data = files[f].view_of()
+        let id = bcore.file_id(data)
+        ids.push(id.clone())
+        if seen.contains(id) { continue }
+        seen.insert(id.clone(), true)
         if data.len() <= bcore.WHOLE_LIMIT {
-            let h = sha256_hex(data)
-            if !seen.contains(h) {
-                seen.insert(h.clone(), true)
-                pieces.push(Piece { hash: h.clone(), file: f, start: 0, end: data.len() })
-            }
-            ids.push(h)
+            pieces.push(Piece { hash: id, file: f, start: 0, end: data.len() })
             continue
         }
         let chunks = bcore.chunks_of(data)
@@ -209,21 +213,31 @@ pub fn Remote.put_all(r: Remote, files: [Vec<u8>]) -> Vec<str> needs { http.Clie
             }
             start += c.size
         }
-        let manifest = bcore.manifest_of(chunks.view_of())
-        ids.push(sha256_hex(manifest.view_of()))
-        manifests.push(manifest)
+        manifests.push(bcore.manifest_of(chunks.view_of()))
+        named.push(id)
     }
+    // A large file the server already has needs none of its chunks sent again.
+    let known = r.have_all(named.view_of())?
     let hashes: Vec<str> = []
     for p in pieces { hashes.push(p.hash.clone()) }
     let have = r.have_all(hashes.view_of())?
     let send: Vec<Piece> = []
-    for i in 0..pieces.len() { if !have[i] { send.push(pieces[i].clone()) } }
+    for i in 0..pieces.len() {
+        if have[i] { continue }
+        let p = pieces[i]
+        let whole_file_known = false
+        for m in 0..named.len() { if known[m] && named[m] == ids[p.file] { whole_file_known = true } }
+        if !whole_file_known { send.push(p.clone()) }
+    }
     r.upload_all(files, send.view_of())?
     let last: Vec<Piece> = []
+    let bodies: Vec<Vec<u8>> = []
     for m in 0..manifests.len() {
-        last.push(Piece { hash: sha256_hex(manifests[m].view_of()), file: m, start: 0, end: manifests[m].len() })
+        if known[m] { continue }
+        last.push(Piece { hash: named[m].clone(), file: bodies.len(), start: 0, end: manifests[m].len() })
+        bodies.push(manifests[m].clone())
     }
-    r.upload_all(manifests.view_of(), last.view_of())?
+    r.upload_all(bodies.view_of(), last.view_of())?
     ids
 }
 

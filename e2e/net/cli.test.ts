@@ -1,8 +1,10 @@
 import { mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
 import { execFileSync, spawn } from 'node:child_process'
 import { connect } from 'node:net'
 import { createServer } from 'node:tls'
+import { createHash } from 'node:crypto'
 import { afterEach, describe, expect, inject, test } from 'vitest'
 
 import { lines, Repo } from '../../test/client.ts'
@@ -37,6 +39,24 @@ async function cloned(repo: Repo, who: Token = 'a1') {
 }
 
 const read = (wc: string, path: string) => readFile(join(wc, path), 'utf8')
+
+// The core's chunk cutter, called through its bc_chunk_ends export, to cut files as before 1.0.
+const core = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(join(import.meta.dirname, '../../dist/borrow.wasm'))), {
+  env: Object.fromEntries(['bh_now', 'bh_sql', 'bh_take', 'bh_io', 'bh_put', 'bh_effect'].map((n) => [n, () => { throw new Error(`no host for ${n}`) }])),
+}).exports as unknown as { memory: WebAssembly.Memory; __wasm_call_ctors?: () => void; blood_alloc(s: number, a: number): number; blood_free(p: number, s: number): void; bc_chunk_ends(d: number, dn: number, min: number, mask: number, max: number, out: number, outN: number): number }
+core.__wasm_call_ctors?.()
+function legacyEnds(data: Uint8Array): number[] {
+  const d = core.blood_alloc(data.length, 16) >>> 0
+  const outN = 64
+  const out = core.blood_alloc(outN * 4, 16) >>> 0
+  new Uint8Array(core.memory.buffer, d, data.length).set(data)
+  const n = core.bc_chunk_ends(d, data.length, 1048576, 1048575, 4194304, out, outN)
+  const ends = [...new Uint32Array(core.memory.buffer, out, Math.max(n, 0))]
+  core.blood_free(d, data.length)
+  core.blood_free(out, outN * 4)
+  if (n < 0) throw new Error('the core could not cut chunks')
+  return ends
+}
 
 describe('cloning and pulling', () => {
   test('a clone holds the files of the pointer, and status shows nothing changed', async () => {
@@ -269,7 +289,7 @@ describe('pushing', () => {
     expect(await repo.version()).toBe(1)
   })
 
-  test('a file over 4 MiB goes as chunks and comes back whole, and an edit sends only the chunks it changed', async () => {
+  test('a file over 1 MiB goes as chunks and comes back whole, and an edit sends only the chunks it changed', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     // The objects the repository has on the server's disk (workerd keeps one JSON file per object).
     const count = async () => {
@@ -283,8 +303,15 @@ describe('pushing', () => {
     const wc = await cloned(repo)
     await writeFile(join(wc, 'big.bin'), big)
     await ok(wc, ['push'])
+    // The version names the file by its bytes; the manifest is kept under that name.
     const hash = (await repo.send('admin', 'version', { version: 2 })).body.files['big.bin']
-    expect((await repo.text(hash)).startsWith('\u0000borrow-chunks 1\n')).toBe(true)
+    expect(hash).toBe(createHash('sha256').update(big).digest('hex'))
+    const manifest = await repo.text(hash)
+    expect(manifest.startsWith('\u0000borrow-chunks 2\n')).toBe(true)
+    const sizes = manifest.split('\n').slice(1, -1).map((l) => Number(l.split(' ')[1]))
+    expect(sizes.reduce((a, b) => a + b, 0)).toBe(big.length)
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(256 * 1024)
+    expect(sizes.length).toBeGreaterThan(40)
     expect(await ok(wc, ['status'])).toContain('nothing changed')
     const other = await cloned(repo, 'a2')
     expect(new Uint8Array(await readFile(join(other, 'big.bin')))).toEqual(big)
@@ -296,6 +323,32 @@ describe('pushing', () => {
     expect((await count()) - before).toBeLessThanOrEqual(3)
     await ok(other, ['pull'], 'a2')
     expect(new Uint8Array(await readFile(join(other, 'big.bin')))).toEqual(big)
+  })
+
+  test('a large file that a version from before 1.0 names by its old manifest reads back, and stays unchanged until edited', async () => {
+    const big = new Uint8Array(6 * 1024 * 1024)
+    for (let i = 0; i < big.length; i += 65536) big.set(crypto.getRandomValues(new Uint8Array(65536)), i)
+    // Cut as before 1.0, with the core's own cutter: chunks of 1 MiB to 4 MiB.
+    const ends = legacyEnds(big)
+    const repo = new Repo()
+    let start = 0
+    let list = '\u0000borrow-chunks 1\n'
+    for (const end of ends) {
+      list += `${await repo.put(big.subarray(start, end))} ${end - start}\n`
+      start = end
+    }
+    const old = await repo.put(list)
+    expect((await repo.send('admin', 'init', { pointer: 'main', files: { 'a.txt': await repo.put('a\n'), 'big.bin': old } })).status).toBe(200)
+    const wc = await cloned(repo)
+    expect(new Uint8Array(await readFile(join(wc, 'big.bin')))).toEqual(big)
+    // A fresh scan reads the file again and still finds it unchanged.
+    await rm(join(wc, '.borrow', 'index.json'))
+    expect(await ok(wc, ['status'])).toContain('nothing changed')
+    big[1] = big[1]! ^ 1
+    await writeFile(join(wc, 'big.bin'), big)
+    await ok(wc, ['push'])
+    const now = (await repo.send('admin', 'version', { version: 2 })).body.files['big.bin']
+    expect(now).toBe(createHash('sha256').update(big).digest('hex'))
   })
 
   test('restore puts back the version of a changed file and leaves new files alone', async () => {
