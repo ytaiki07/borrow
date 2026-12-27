@@ -287,6 +287,8 @@ pub fn cmd_push(argv: [str]) -> u8
         }
     }
     let edits = std.json.object()
+    let sent: Vec<str> = []
+    let datas: Vec<Vec<u8>> = []
     for c in ch {
         if c.kind == Kind.Deleted {
             edits.push(c.path, std.json.Value.Null)
@@ -294,10 +296,14 @@ pub fn cmd_push(argv: [str]) -> u8
             continue
         }
         let .Some(data) = w.read(c.path)? else { fail oops("${c.path} disappeared while pushing") }
-        let h = r.put(data.view_of())?
-        w.cache(h, data.view_of())?
-        edits.push(c.path, jstr(h))
-        pushed.insert(c.path.clone(), h)
+        sent.push(c.path.clone())
+        datas.push(data)
+    }
+    let ids = r.put_all(datas.view_of())?
+    for i in 0..sent.len() {
+        w.cache(ids[i], datas[i].view_of())?
+        edits.push(sent[i], jstr(ids[i]))
+        pushed.insert(sent[i].clone(), ids[i].clone())
     }
     let op_bytes = try { std.sys.Random.bytes(16)? } catch { _ => fail oops("could not get random bytes") }
     let op = std.enc.hex_str(op_bytes.view_of())

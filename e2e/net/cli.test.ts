@@ -1,6 +1,8 @@
 import { mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { connect } from 'node:net'
+import { createServer } from 'node:tls'
 import { afterEach, describe, expect, inject, test } from 'vitest'
 
 import { lines, Repo } from '../../test/client.ts'
@@ -316,5 +318,55 @@ describe('creating a repository from a directory', () => {
     await writeFile(join(home, 'wc', 'a.txt'), 'b\n')
     expect((await cli(join(home, 'wc'), ['push'], { USER: 'someone' })).code).toBe(0)
     expect((await repo.send('admin', 'version', { version: 2 })).body.agent).toBe('someone')
+  })
+})
+
+describe('transport', () => {
+  test('a push of many files and a clone of them go through, all in one go', async () => {
+    const files: Record<string, string> = {}
+    for (let i = 0; i < 150; i++) files[`f/${i}.txt`] = `file ${i}\n`
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const wc = await cloned(repo)
+    await mkdir(join(wc, 'f'))
+    for (const [p, text] of Object.entries(files)) await writeFile(join(wc, p), text)
+    expect(await ok(wc, ['push', '-m', 'many'])).toContain('v1 -> v2')
+    const other = await cloned(repo, 'a2')
+    for (const [p, text] of Object.entries(files)) expect(await read(other, p)).toBe(text)
+  })
+
+  test('over HTTPS, the command trusts SSL_CERT_FILE and refuses a certificate it does not trust', async () => {
+    const d = await dir()
+    // A certificate authority of the test's own, and a certificate for localhost that it signed.
+    const ca = join(d, 'ca.pem')
+    const key = join(d, 'key.pem')
+    const cert = join(d, 'cert.pem')
+    const run = (args: string[]) => execFileSync('openssl', args, { cwd: d, stdio: 'ignore' })
+    run(['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', ca, '-days', '1', '-subj', '/CN=borrow test CA', '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign'])
+    run(['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', 'leaf.csr', '-subj', '/CN=localhost'])
+    await writeFile(join(d, 'leaf.ext'), 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n')
+    run(['x509', '-req', '-in', 'leaf.csr', '-CA', ca, '-CAkey', 'ca.key', '-CAcreateserial', '-out', cert, '-days', '1', '-extfile', 'leaf.ext'])
+    // Ends TLS and passes the bytes on to the plain server, WebSocket upgrades included.
+    const backend = new URL(inject('borrowUrl'))
+    const tls = createServer({ key: await readFile(key), cert: await readFile(cert) }, (socket) => {
+      const up = connect(Number(backend.port), backend.hostname)
+      socket.pipe(up).pipe(socket)
+      socket.on('error', () => up.destroy())
+      up.on('error', () => socket.destroy())
+    })
+    await new Promise<void>((ok) => tls.listen(0, '127.0.0.1', ok))
+    cleanup.push(() => new Promise((ok) => tls.close(ok)))
+    const port = (tls.address() as { port: number }).port
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const secure = `https://localhost:${port}${repo.path}`
+    const env = { ...as('a1'), SSL_CERT_FILE: ca }
+    const cl = await cli(d, ['clone', secure, 'wc'], env)
+    expect(cl.code, cl.output).toBe(0)
+    await writeFile(join(d, 'wc', 'a.txt'), 'b\n')
+    const pushed = await cli(join(d, 'wc'), ['push'], env)
+    expect(pushed.output).toContain('v1 -> v2')
+    const refused = await cli(d, ['clone', secure, 'wc2'], { ...as('a1'), SSL_CERT_FILE: join(d, 'missing.pem') })
+    expect(refused.code).not.toBe(0)
+    const untrusted = await cli(d, ['clone', secure, 'wc3'], as('a1'))
+    expect(untrusted.code).not.toBe(0)
   })
 })

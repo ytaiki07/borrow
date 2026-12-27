@@ -53,63 +53,184 @@ priv fn fetch_fail(what: str, e: http.ClientError) -> Fail {
     oops("$what: $e")
 }
 
-priv fn Remote.fetch(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails { Fail } {
-    let url = "${r.address.url}/objects/$hash"
-    let req = with_extra(http.ClientRequest.get(url).with_max_response_bytes(200_000_000), r)?
-    let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not download ${hash[0..12]}", e) }
-    if resp.status != 200 { fail oops("could not download ${hash[0..12]}: HTTP ${resp.status}") }
-    if sha256_hex(resp.body.view_of()) != hash { fail oops("the server sent content that does not match $hash") }
-    resp.body
+// Requests go out in groups, a few at a time on kept-alive connections; the client resends one
+// that failed in transit (see main.blood). A group stays small so that the bodies it holds do too.
+priv const GROUP: u64 = 32
+priv const IN_FLIGHT: u64 = 8
+
+priv fn Remote.object_url(r: Remote, hash: str) -> str {
+    "${r.address.url}/objects/$hash"
 }
 
-// The content of a file: one object, or for a large file the chunks its manifest names.
-pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails { Fail } {
-    let top = r.fetch(hash)?
-    if !bcore.is_manifest(top.view_of()) { return top }
-    let .Some(chunks) = bcore.parse_manifest(top.view_of()) else { fail oops("the server sent a malformed manifest for ${hash[0..12]}") }
-    let out: Vec<u8> = []
-    for c in chunks {
-        let part = r.fetch(c.hash)?
-        if part.len() != c.size { fail oops("chunk ${c.hash[0..12]} of ${hash[0..12]} has the wrong size") }
-        out.append_move(move part)
+// Downloads objects, checked against their hashes, in the order asked.
+priv fn Remote.fetch_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.Client } fails { Fail } {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < hashes.len() {
+        let upto = std.num.min<u64>(at + GROUP, hashes.len())
+        let reqs: Vec<http.ClientRequest> = []
+        for i in at..upto {
+            reqs.push(with_extra(http.ClientRequest.get(r.object_url(hashes[i])).with_max_response_bytes(200_000_000), r)?)
+        }
+        let results = http.Client.execute_all(reqs.view_of(), IN_FLIGHT)
+        for k in 0..results.len() {
+            let hash = hashes[at + k].clone()
+            let resp = match results[k].clone() {
+                .Ok(x) => x,
+                .Err(e) => fail fetch_fail("could not download ${hash[0..12]}", e),
+            }
+            if resp.status != 200 { fail oops("could not download ${hash[0..12]}: HTTP ${resp.status}") }
+            if sha256_hex(resp.body.view_of()) != hash { fail oops("the server sent content that does not match $hash") }
+            out.push(resp.body)
+        }
+        at = upto
     }
     out
 }
 
-priv fn Remote.has(r: Remote, hash: str) -> bool needs { http.Client } fails { Fail } {
-    let url = "${r.address.url}/objects/$hash"
-    let req = with_extra(http.ClientRequest.head(url), r)?
-    let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not ask for ${hash[0..12]}", e) }
-    resp.status == 200
+// The contents of files, in the order asked: each one object, or for a large file the chunks its
+// manifest names. All the chunks of all the files are fetched together.
+pub fn Remote.get_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.Client } fails { Fail } {
+    let tops = r.fetch_all(hashes)?
+    let wanted: Vec<str> = []
+    let lists: Vec<Option<Vec<bcore.Chunk>>> = []
+    for i in 0..tops.len() {
+        if !bcore.is_manifest(tops[i].view_of()) {
+            lists.push(.None)
+            continue
+        }
+        let .Some(chunks) = bcore.parse_manifest(tops[i].view_of()) else { fail oops("the server sent a malformed manifest for ${hashes[i][0..12]}") }
+        for c in chunks { wanted.push(c.hash.clone()) }
+        lists.push(.Some(chunks))
+    }
+    let parts = r.fetch_all(wanted.view_of())?
+    let out: Vec<Vec<u8>> = []
+    let next: u64 = 0
+    for i in 0..tops.len() {
+        match lists[i].clone() {
+            .None => out.push(tops[i].clone()),
+            .Some(chunks) => {
+                let whole: Vec<u8> = []
+                for c in chunks {
+                    if parts[next].len() != c.size { fail oops("chunk ${c.hash[0..12]} of ${hashes[i][0..12]} has the wrong size") }
+                    whole.push_bytes(parts[next].view_of())
+                    next += 1
+                }
+                out.push(whole)
+            },
+        }
+    }
+    out
 }
 
-priv fn Remote.upload(r: Remote, data: [u8], hash: str) needs { http.Client } fails { Fail } {
-    let url = "${r.address.url}/objects/$hash"
-    let req = with_extra(http.ClientRequest.put(url).with_bytes_body(data.to_vec()), r)?
-    let resp = try { http.Client.execute(req)? } catch { e => fail fetch_fail("could not upload ${hash[0..12]}", e) }
-    if resp.status == 413 { fail oops("a file is larger than the server accepts (${data.len()} bytes)") }
-    if resp.status != 200 { fail oops("could not upload ${hash[0..12]}: HTTP ${resp.status}") }
+pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails { Fail } {
+    let one: Vec<str> = [hash.clone()]
+    let all = r.get_all(one.view_of())?
+    all[0].clone()
 }
 
-// Sends a file and answers what the tree calls it. A file larger than bcore.WHOLE_LIMIT goes as
-// chunks, each sent only if the server does not have it yet, and then its manifest.
+// Which of `hashes` the server already has.
+priv fn Remote.have_all(r: Remote, hashes: [str]) -> Vec<bool> needs { http.Client } fails { Fail } {
+    let out: Vec<bool> = []
+    let at: u64 = 0
+    while at < hashes.len() {
+        let upto = std.num.min<u64>(at + GROUP, hashes.len())
+        let reqs: Vec<http.ClientRequest> = []
+        for i in at..upto { reqs.push(with_extra(http.ClientRequest.head(r.object_url(hashes[i])), r)?) }
+        let results = http.Client.execute_all(reqs.view_of(), IN_FLIGHT)
+        for k in 0..results.len() {
+            match results[k].clone() {
+                .Ok(resp) => out.push(resp.status == 200),
+                .Err(e) => fail fetch_fail("could not ask for ${hashes[at + k][0..12]}", e),
+            }
+        }
+        at = upto
+    }
+    out
+}
+
+// One object to send: its hash and where its bytes are among the files being sent.
+priv struct Piece {
+    hash: str,
+    file: u64,
+    start: u64,
+    end: u64,
+}
+
+priv fn Remote.upload_all(r: Remote, files: [Vec<u8>], pieces: [Piece]) needs { http.Client } fails { Fail } {
+    let at: u64 = 0
+    while at < pieces.len() {
+        let upto = std.num.min<u64>(at + GROUP, pieces.len())
+        let reqs: Vec<http.ClientRequest> = []
+        for i in at..upto {
+            let p = pieces[i]
+            let body = files[p.file].view_of()[p.start..p.end].to_vec()
+            reqs.push(with_extra(http.ClientRequest.put(r.object_url(p.hash)).with_bytes_body(body), r)?)
+        }
+        let results = http.Client.execute_all(reqs.view_of(), IN_FLIGHT)
+        for k in 0..results.len() {
+            let p = pieces[at + k]
+            let resp = match results[k].clone() {
+                .Ok(x) => x,
+                .Err(e) => fail fetch_fail("could not upload ${p.hash[0..12]}", e),
+            }
+            if resp.status == 413 { fail oops("a file is larger than the server accepts (${p.end - p.start} bytes)") }
+            if resp.status != 200 { fail oops("could not upload ${p.hash[0..12]}: HTTP ${resp.status}") }
+        }
+        at = upto
+    }
+}
+
+// Sends files and answers what the tree calls each. Whole files and chunks the server does not
+// have yet go first, all together; then the manifests of large files, which the server only takes
+// once their chunks are there.
+pub fn Remote.put_all(r: Remote, files: [Vec<u8>]) -> Vec<str> needs { http.Client } fails { Fail } {
+    let ids: Vec<str> = []
+    let pieces: Vec<Piece> = []
+    let manifests: Vec<Vec<u8>> = []
+    let seen = std.OrderedMap.new<str, bool>()
+    for f in 0..files.len() {
+        let data = files[f].view_of()
+        if data.len() <= bcore.WHOLE_LIMIT {
+            let h = sha256_hex(data)
+            if !seen.contains(h) {
+                seen.insert(h.clone(), true)
+                pieces.push(Piece { hash: h.clone(), file: f, start: 0, end: data.len() })
+            }
+            ids.push(h)
+            continue
+        }
+        let chunks = bcore.chunks_of(data)
+        let start: u64 = 0
+        for c in chunks {
+            if !seen.contains(c.hash) {
+                seen.insert(c.hash.clone(), true)
+                pieces.push(Piece { hash: c.hash.clone(), file: f, start, end: start + c.size })
+            }
+            start += c.size
+        }
+        let manifest = bcore.manifest_of(chunks.view_of())
+        ids.push(sha256_hex(manifest.view_of()))
+        manifests.push(manifest)
+    }
+    let hashes: Vec<str> = []
+    for p in pieces { hashes.push(p.hash.clone()) }
+    let have = r.have_all(hashes.view_of())?
+    let send: Vec<Piece> = []
+    for i in 0..pieces.len() { if !have[i] { send.push(pieces[i].clone()) } }
+    r.upload_all(files, send.view_of())?
+    let last: Vec<Piece> = []
+    for m in 0..manifests.len() {
+        last.push(Piece { hash: sha256_hex(manifests[m].view_of()), file: m, start: 0, end: manifests[m].len() })
+    }
+    r.upload_all(manifests.view_of(), last.view_of())?
+    ids
+}
+
 pub fn Remote.put(r: Remote, data: [u8]) -> str needs { http.Client } fails { Fail } {
-    if data.len() <= bcore.WHOLE_LIMIT {
-        let hash = sha256_hex(data)
-        r.upload(data, hash)?
-        return hash
-    }
-    let chunks = bcore.chunks_of(data)
-    let start: u64 = 0
-    for c in chunks {
-        let part = data[start..start + c.size]
-        if !r.has(c.hash)? { r.upload(part, c.hash)? }
-        start += c.size
-    }
-    let manifest = bcore.manifest_of(chunks.view_of())
-    let hash = sha256_hex(manifest.view_of())
-    r.upload(manifest.view_of(), hash)?
-    hash
+    let one: Vec<Vec<u8>> = [data.to_vec()]
+    let ids = r.put_all(one.view_of())?
+    ids[0].clone()
 }
 
 pub struct Reply {

@@ -56,7 +56,10 @@ priv fn report(move r: Result<u8, Fail>) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let argv = std.os.args()
-        let fetch = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        // Kept-alive connections, several requests at once, and a request that failed in transit
+        // sent again (every object request is safe to repeat: it names content by its hash).
+        let reactor = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        let retry = http.RetryConfig.backoff(http.BackoffOptions { attempts: 4, base_ms: 200, max_delay_ms: 5000 })
         // SSL_CERT_FILE replaces the system's trust roots, as it does for OpenSSL.
         if std.sys.Env.var("SSL_CERT_FILE") is .Some(file) {
             let pem = std.bytes.Bytes.new()
@@ -65,11 +68,11 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("borrow: cannot read SSL_CERT_FILE $file")
                 return 1
             }
-            provide { bcli.PemRoots(move pem), http.DnsLookup, http.ClientFetch(fetch) } {
+            provide { bcli.PemRoots(move pem), http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(reactor), http.Client.Retry(move retry) } {
                 report(try { run(argv.view_of())? })
             }
         } else {
-            provide { http.DnsLookup, http.ClientFetch(fetch) } {
+            provide { http.DnsLookup, std.tasks.PoolTasks, http.Client.Reactor(reactor), http.Client.Retry(move retry) } {
                 report(try { run(argv.view_of())? })
             }
         }

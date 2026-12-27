@@ -171,13 +171,14 @@ pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, referen
         m.push("\nif the same lines changed, keep a copy of your edit, run `borrow restore <path>`, then `borrow pull` and edit again.")
         fail oops(m)
     }
-    let contents: Vec<Vec<u8>> = []
-    for p in write { contents.push(w.object(target.get_cloned(p) ?? "", r)?) }
+    let wanted: Vec<str> = []
+    for p in write { wanted.push(target.get_cloned(p) ?? "") }
+    let contents = w.objects(wanted.view_of(), r)?
     for i in 0..write.len() { w.write(write[i], contents[i].view_of())? }
     for p in remove { w.remove(p)? }
     let missing: Vec<str> = []
-    target.for_each { _k, v => if w.cached(v).is_none() { missing.push(v.clone()) } }
-    for h in missing { let _ = w.object(h, r)? }
+    target.for_each { _k, v => if w.cached(v).is_none() && !missing.contains(v) { missing.push(v.clone()) } }
+    let _ = w.objects(missing.view_of(), r)?
     Moved { written: write.len(), removed: remove.len() }
 }
 
