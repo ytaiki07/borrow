@@ -235,8 +235,55 @@ pub fn ignored(rules: [Rule], path: str, is_dir: bool) -> bool {
 }
 
 // Every trackable file under the root, with its hash. Symbolic links are left out.
+// What a file looked like the last time its hash was taken, as `.borrow/index.json` keeps it (path
+// -> "<size> <modified ns> <changed ns> <inode> <hash>"), so that a scan only reads the files
+// that changed, as git's index does. A file modified in the same clock tick as the index was
+// written, or later, is read again, since its time cannot tell an edit made just after the write.
+priv fn index_path(root: str) -> str {
+    "$root/$META/index.json"
+}
+
+priv fn stamp(st: std.sys.Stat) -> str {
+    "${st.len} ${st.modified.ns} ${st.changed.ns} ${st.inode}"
+}
+
+priv fn Workdir.load_index(w: Workdir) -> (std.OrderedMap<str, str>, i64) needs { std.sys.Fs } {
+    let none = std.OrderedMap.new<str, str>()
+    let p = index_path(w.root)
+    let written: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(p)?) } catch { _ => .None }
+    let .Some(at) = written else { return (none, 0) }
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+    let .Some(t) = text else { return (none, 0) }
+    let .Some(v) = jparse(t) else { return (none, 0) }
+    (jfiles(v), at.modified.ns)
+}
+
+// The hash the index remembers for `path`, if the file still looks the same and was not changed
+// in or after the tick the index was written.
+priv fn remembered(index: std.OrderedMap<str, str>, written: i64, path: str, st: std.sys.Stat) -> Option<str> {
+    let .Some(entry) = index.get_cloned(path) else { return .None }
+    if st.modified.ns >= written { return .None }
+    let want = stamp(st)
+    if entry.len() != want.len() + 65 || !entry.starts_with(want) || entry.byte(want.len()) != ' ' { return .None }
+    let hash = entry[want.len() + 1..entry.len()].clone()
+    if hash.len() != 64 { return .None }
+    .Some(hash)
+}
+
+// Best effort: a working copy whose index cannot be written still works, only more slowly.
+priv fn Workdir.save_index(w: Workdir, index: std.OrderedMap<str, str>) needs { std.sys.Fs } {
+    let p = index_path(w.root)
+    let text = jtext_of(jobject_of_files(index))
+    try {
+        std.sys.Fs.write("$p.tmp", std.bytes.of_str(text))?
+        std.sys.Fs.rename("$p.tmp", p)?
+    } catch { _ => {} }
+}
+
 pub fn Workdir.scan(w: Workdir) -> Scan needs { std.sys.Fs } fails { Fail } {
     let rules = w.rules()
+    let (index, written) = w.load_index()
+    let seen = std.OrderedMap.new<str, str>()
     let found: Vec<(str, str)> = []
     let skipped: Vec<str> = []
     let todo: Vec<str> = [""]
@@ -256,14 +303,21 @@ pub fn Workdir.scan(w: Workdir) -> Scan needs { std.sys.Fs } fails { Fail } {
                 if !is_trackable(path) {
                     skipped.push(path)
                 } else {
-                    let data = try { std.sys.Fs.read("${w.root}/$path")? } catch { err => fail io_fail(err) }
-                    found.push((path, bcore.file_id(data.view_of())))
+                    let full = "${w.root}/$path"
+                    let st = try { std.sys.Fs.stat(full)? } catch { err => fail io_fail(err) }
+                    let hash = if remembered(index, written, path, st) is .Some(h) { h } else {
+                        let data = try { std.sys.Fs.read(full)? } catch { err => fail io_fail(err) }
+                        bcore.file_id(data.view_of())
+                    }
+                    seen.insert(path.clone(), "${stamp(st)} $hash")
+                    found.push((path, hash))
                 }
             } else {
                 skipped.push(path)
             }
         }
     }
+    w.save_index(seen)
     found.sort_by { a, b => a.0.cmp(b.0) }
     let files = std.OrderedMap.new<str, str>()
     for f in move found { files.insert(f.0, f.1) }
