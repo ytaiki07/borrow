@@ -261,6 +261,33 @@ pub fn cmd_push(argv: [str]) -> u8
     let open = std.json.object()
     open.push("task", jstr(task))
     let info = s.must("open", move open)?
+    // A push whose answer never came: ask what became of it before borrowing anything, so that it
+    // neither integrates twice nor borrows lines its own integration already rewrote.
+    if w.unsettled_push() is .Some((op0, base0)) {
+        let earlier: Option<std.json.Value> = if base0 != base { .None } else {
+            let q = std.json.object()
+            q.push("task", jstr(task))
+            q.push("op", jstr(op0))
+            let back = s.send("outcome", move q)?
+            if back.status != 200 { .None } else if jtext(back.body, "status") == .Some("queued") {
+                warn("an earlier push is still waiting (pending ${jint(back.body, "pending") ?? 0})...")
+                let found = s.wait_event(task, watch) { m => jtext(m, "event") == .Some("settled") && jtext(m, "op") == .Some(op0.clone()) }?
+                let .Some(e) = found else {
+                    warn("stopped; the earlier push is still waiting, and running push again picks it up")
+                    return STOPPED
+                }
+                jget(e, "outcome")
+            } else {
+                .Some(back.body)
+            }
+        }
+        w.clear_push()
+        if earlier is .Some(done) {
+            if jtext(done, "status") == .Some("integrated") {
+                return finish_push(mut w, r, mut s, pointer, base, done, local, ch.len(), "the earlier push went through")?
+            }
+        }
+    }
     let current = pointer_version(mut s, pointer)?
     // Regions already held (by `borrow hold`) are not borrowed again.
     let held: Vec<str> = []
@@ -314,6 +341,7 @@ pub fn cmd_push(argv: [str]) -> u8
     o.push("base", jnum(base))
     o.push("changes", edits.finish())
     if message is .Some(m) { o.push("message", jstr(m)) }
+    w.save_push(op, base)?
     let reply = s.send("integrate", move o)?
     let outcome = reply.body.clone()
     if reply.status == 202 {
@@ -327,17 +355,20 @@ pub fn cmd_push(argv: [str]) -> u8
             let back = s.send("withdraw", move wd)?
             if back.status == 200 && borrowed { give_back(mut s, task)? }
             if back.status == 200 {
+                w.clear_push()
                 warn("stopped; the waiting push was withdrawn and nothing was integrated")
             } else {
-                warn("stopped; the push had already been settled, so check `borrow log`")
+                warn("stopped; the push had already been settled, and running push again picks up its outcome")
             }
             return STOPPED
         }
         outcome = jget(e, "outcome") ?? std.json.Value.Null
     } else if reply.status != 200 && reply.status != 409 {
+        w.clear_push()
         fail refusal("integrate", reply)
     }
     if jtext(outcome, "status") != .Some("integrated") {
+        w.clear_push()
         if borrowed {
             let rel = std.json.object()
             rel.push("task", jstr(task))
@@ -348,6 +379,14 @@ pub fn cmd_push(argv: [str]) -> u8
         let detail = if jget(outcome, "detail") is .Some(d) { " ${jtext_of(d)}" } else { "" }
         fail oops("the push was refused: ${reason_text(reason)}$detail")
     }
+    w.clear_push()
+    finish_push(mut w, r, mut s, pointer, base, outcome, pushed, ch.len(), "")?
+}
+
+// Moves the working copy to the version an integration made.
+priv fn finish_push(mut w: Workdir, r: Remote, mut s: Session, pointer: str, base: u64, outcome: std.json.Value, pushed: std.OrderedMap<str, str>, count: u64, note: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
     let versions = jget(outcome, "versions") ?? std.json.Value.Null
     let version = jint(versions, pointer) ?? 0
     let files = version_files(mut s, version)?
@@ -355,7 +394,8 @@ pub fn cmd_push(argv: [str]) -> u8
     w.state.version = version
     w.state.files = files
     w.save()?
-    say("pushed ${ch.len()} file(s) to $pointer: v$base -> v$version")
+    if note != "" { say(note) }
+    say("pushed $count file(s) to $pointer: v$base -> v$version")
     if moved.written + moved.removed > 0 { say("also brought in ${moved.written + moved.removed} file(s) that others had changed") }
     0
 }

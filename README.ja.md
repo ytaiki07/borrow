@@ -103,6 +103,7 @@ borrow pull
 
 - 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。どこかの段が `.git` か `.borrow`（大文字小文字を問わない）のパスや NUL を含むパスは、サーバーが `bad-path` で断り、コマンドも書かない。シンボリックリンクになったディレクトリを通して書くことも断る（作業コピーの外に書かないため）。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から、`!` で前の行が外したものを戻す）が使える。`.gitignore` と同じく最後に当てはまった行が決め、外したディレクトリの中は戻せない
 - `.borrow/index.json` に、git の index と同じく各ファイルの大きさ・時刻・inode・ハッシュを覚えておき、`status`・`diff`・`push` は変わったファイルだけを読む
+- `push` は送った `op` を、結果がわかるまで `.borrow/push.json` に残す。答えが届かなかったとき（接続が切れた、コマンドを止めた）は、次の `push` がまずその結果をサーバーに確かめるので、二重に統合しない
 - 同じ行を変えていて `push` が断られたら、変更を控えて `borrow restore <パス>`、`borrow pull` して変え直す。マージの印は入れない
 
 ## API
@@ -141,6 +142,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `release`       | agent   | `{ task, pointer? }` の借用を返す                                                                                                          |
 | `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` か `{ task, op, parts: [...], message? }`（複数のポインターに 1 度に入れる）。`message` は 4096 文字までの説明で、新しい版に残る |
 | `withdraw`      | agent   | `{ task, op }`。自分のタスクの待っている統合を取り下げる（`rejected` の `withdrawn` で決まり、借用はそのまま残る） |
+| `outcome`       | agent   | `{ task, op }`。自分の統合 `op` がどうなったか。決まった結果、待っている間は `queued`、サーバーが受け取っていなければ `404` の `no-such-op`。コマンドは、`push` の答えが届かなかったときにこれで確かめる |
 | `pending`       | checker | 待っている統合と、それぞれに足りない検査                                                                                                   |
 | `check`         | checker | `{ tree, name, passed }`。待っている統合を流し直す                                                                                         |
 | `approve`       | admin   | `{ pending }`。凍結中の統合を承認して通す                                                                                                  |

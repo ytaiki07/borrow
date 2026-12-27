@@ -233,3 +233,21 @@ describe('telling checkers what to check', () => {
     expect(await repo.file('b.txt')).toBe('B\n')
   })
 })
+
+describe('asking what became of an integration', () => {
+  test('outcome answers the settled outcome, queued while it waits, and 404 for an op the server never took', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    await repo.integrate('a1', 't1', 1, { 'a.txt': 'A\n' }, 'main', 'op-done')
+    expect((await repo.send('a1', 'outcome', { task: 't1', op: 'op-done' })).body).toEqual({ status: 'integrated', versions: { main: 2 } })
+    expect((await repo.send('a1', 'outcome', { task: 't1', op: 'op-never' })).body.reason).toBe('no-such-op')
+    await repo.task('a2', 't2')
+    expect((await repo.send('a2', 'outcome', { task: 't1', op: 'op-done' })).status).toBe(403)
+
+    await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'b.txt' }])
+    expect((await repo.integrate('a1', 't1', 2, { 'b.txt': 'B\n' }, 'main', 'op-wait')).status).toBe(202)
+    expect((await repo.send('a1', 'outcome', { task: 't1', op: 'op-wait' })).body).toMatchObject({ status: 'queued', reason: 'checks' })
+  })
+})
