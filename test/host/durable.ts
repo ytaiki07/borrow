@@ -4,6 +4,9 @@ import { DurableObject } from 'cloudflare:workers'
 
 import { deleteObjects, drive, envBytes, once, respond, utf8, type Effect, type Env, type Io } from './host.ts'
 
+// A tag no agent name can be, since names come from a header and NUL cannot be in one.
+const roleTag = (role: string) => `\u0000role:${role}`
+
 export class Repo extends DurableObject<Env> {
   private chain: Promise<unknown> = Promise.resolve()
   private readonly io: Io
@@ -26,7 +29,7 @@ export class Repo extends DurableObject<Env> {
     for (const { what } of effects) {
       if (what.t === 'send') {
         const data = String(what.data)
-        const to = what.to === 'self' ? (from ? [from] : []) : this.ctx.getWebSockets(String(what.agent))
+        const to = what.to === 'self' ? (from ? [from] : []) : what.to === 'role' ? this.ctx.getWebSockets(roleTag(String(what.role))) : this.ctx.getWebSockets(String(what.agent))
         for (const ws of to) {
           try {
             ws.send(data)
@@ -55,9 +58,10 @@ export class Repo extends DurableObject<Env> {
     const effects = await this.serial(() => drive(this.io, [caller, name], (e, [c, n]) => e.bw_admit(c!.ptr, c!.len, n!.ptr, n!.len)))
     const accepted = effects.find((x) => x.what.t === 'accept')
     if (!accepted) return respond(effects.find((x) => x.what.t === 'respond')!)
-    const who = accepted.what.caller as { name: string }
+    const who = accepted.what.caller as { name: string; role: string }
     const pair = new WebSocketPair()
-    this.ctx.acceptWebSocket(pair[1], [who.name])
+    // Kept by agent, and by role for notices to every checker.
+    this.ctx.acceptWebSocket(pair[1], [who.name, roleTag(who.role)])
     pair[1].serializeAttachment(who)
     return new Response(null, { status: 101, webSocket: pair[0] })
   }
