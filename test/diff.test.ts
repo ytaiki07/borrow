@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 
-import { lineHunks } from './core.ts'
+import { lineHunks, splice } from './core.ts'
 
 // The line diff the server merges with (blood/core/lines.blood), held against a plain
 // longest-common-subsequence table on small texts and timed on large, awkward ones.
@@ -77,5 +77,20 @@ describe('the line diff', () => {
     // A block moved from the middle to the end is a deletion and an insertion, not a rewrite.
     const [a, b] = cases[3]!
     expect(changed(hunks(a, b))).toBe(30000)
+  })
+})
+
+describe('splicing', () => {
+  test('refuses ranges outside the base text instead of failing, on 5,000 random inputs', () => {
+    let seed = 11
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+    const text = () => Array.from({ length: Math.floor(rnd() * 5) }, () => ['1', '2', 'x'][Math.floor(rnd() * 3)]).join('\n') + (rnd() < 0.5 ? '\n' : '')
+    for (let t = 0; t < 5000; t++) {
+      const [base, ours, theirs] = [text(), text(), text()]
+      const start = Math.floor(rnd() * 6)
+      const end = Math.floor(rnd() * 6)
+      const got = splice(base, ours, theirs, [start, end])
+      if (end < start || end > split(base).length) expect(got).toBeUndefined()
+    }
   })
 })
