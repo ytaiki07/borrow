@@ -38,23 +38,56 @@ priv fn same_line(a: [u8], x: Span, b: [u8], y: Span) -> bool {
     x.end - x.start == y.end - y.start && std.bytes.eq(a[x.start..x.end], b[y.start..y.end])
 }
 
-priv const EQUAL: u8 = 0
-priv const DELETE: u8 = 1
-priv const INSERT: u8 = 2
+// Gives each distinct line a small number, so the diff compares numbers instead of bytes, as
+// git's xdiff does. Lines with the same xxh64 are chained and compared byte by byte.
+priv struct Interner {
+    heads: std.Map<u64, u64>,
+    next: Vec<u64>,
+    reps: Vec<(u8, Span)>,
+}
 
-// Myers' O(ND) shortest edit script over the lines that remain after the common prefix and
-// suffix are taken off. The script is returned last edit first.
-priv fn edit_script(a: [u8], la: [Span], b: [u8], lb: [Span]) -> Vec<u8> {
-    let n = la.len().to_i64()
-    let m = lb.len().to_i64()
+priv const NO_LINE: u64 = 0xffffffffffffffffu64
+
+priv fn intern(mut t: Interner, a: [u8], b: [u8], from: u8, s: Span) -> u64 {
+    let text: [u8] = if from == 0 { a } else { b }
+    let h = std.hash.xxh64(text[s.start..s.end], 0)
+    let head = t.heads.get_cloned(h) ?? NO_LINE
+    let id = head
+    while id != NO_LINE {
+        let rep = t.reps[id]
+        let other: [u8] = if rep.0 == 0 { a } else { b }
+        if same_line(text, s, other, rep.1) { return id }
+        id = t.next[id]
+    }
+    let fresh = t.reps.len()
+    t.reps.push((from, s))
+    t.next.push(head)
+    let _ = t.heads.replace(h, fresh)
+    fresh
+}
+
+// Myers' O(ND) diff ("An O(ND) Difference Algorithm and Its Variations", 1986) over line
+// numbers: the pairs (i, j) of lines it keeps, in order. It keeps only the diagonals each step
+// reached, so memory grows with D², not D·(N+M), and it gives up (none) once D passes `limit`.
+priv fn myers(a: [u64], b: [u64], limit: i64) -> Option<Vec<(u64, u64)>> {
+    let n = a.len().to_i64()
+    let m = b.len().to_i64()
     let max = n + m
-    let off = max + 1
-    let v: Vec<i64> = Vec.filled<i64>((2 * max + 3).to_u64(), 0)
+    let cap = if max < limit { max } else { limit }
+    let off = cap + 1
+    let v: Vec<i64> = Vec.filled<i64>((2 * cap + 3).to_u64(), 0)
     let trace: Vec<Vec<i64>> = []
     let found: i64 = -1
     let d: i64 = 0
-    while d <= max && found < 0 {
-        trace.push(v.clone())
+    while d <= cap && found < 0 {
+        // The diagonals step d reads from: k = -(d-1), -(d-3), ..., d-1.
+        let band: Vec<i64> = []
+        let k0: i64 = 1 - d
+        while k0 < d {
+            band.push(v[(k0 + off).to_u64()])
+            k0 = k0 + 2
+        }
+        trace.push(band)
         let k: i64 = 0 - d
         while k <= d {
             let x: i64 = 0
@@ -64,7 +97,7 @@ priv fn edit_script(a: [u8], la: [Span], b: [u8], lb: [Span]) -> Vec<u8> {
                 x = v[(k - 1 + off).to_u64()] + 1
             }
             let y = x - k
-            while x < n && y < m && same_line(a, la[x.to_u64()], b, lb[y.to_u64()]) {
+            while x < n && y < m && a[x.to_u64()] == b[y.to_u64()] {
                 x = x + 1
                 y = y + 1
             }
@@ -74,40 +107,120 @@ priv fn edit_script(a: [u8], la: [Span], b: [u8], lb: [Span]) -> Vec<u8> {
         }
         d = d + 1
     }
-    let ops: Vec<u8> = []
+    if found < 0 { return .None }
+    // trace[s] holds how far each diagonal k = -(s-1), ..., s-1 reached before step s.
+    let pairs: Vec<(u64, u64)> = []
     let x = n
     let y = m
     let step = found
-    while step >= 0 {
-        let w = trace[step.to_u64()]
+    while step > 0 {
+        let w = trace[step.to_u64()].view_of()
         let k = x - y
-        if step == 0 {
-            while x > 0 && y > 0 {
-                ops.push(EQUAL)
-                x = x - 1
-                y = y - 1
-            }
-            break
-        }
-        let pk: i64 = 0
-        if k == 0 - step || (k != step && w[(k - 1 + off).to_u64()] < w[(k + 1 + off).to_u64()]) {
-            pk = k + 1
-        } else {
-            pk = k - 1
-        }
-        let px = w[(pk + off).to_u64()]
-        let py = px - pk
-        while x > px && y > py {
-            ops.push(EQUAL)
+        let down = k == 0 - step || (k != step && band_at(w, k - 1, step) < band_at(w, k + 1, step))
+        let pk = if down { k + 1 } else { k - 1 }
+        // Where the move into diagonal k ended, before its run of kept lines.
+        let xs = if down { band_at(w, k + 1, step) } else { band_at(w, k - 1, step) + 1 }
+        let ys = xs - k
+        while x > xs && y > ys {
             x = x - 1
             y = y - 1
+            pairs.push((x.to_u64(), y.to_u64()))
         }
-        if pk == k + 1 { ops.push(INSERT) } else { ops.push(DELETE) }
-        x = px
-        y = py
+        x = band_at(w, pk, step)
+        y = x - pk
         step = step - 1
     }
-    ops
+    while x > 0 && y > 0 {
+        x = x - 1
+        y = y - 1
+        pairs.push((x.to_u64(), y.to_u64()))
+    }
+    pairs.reverse()
+    .Some(pairs)
+}
+
+priv fn band_at(w: [i64], k: i64, step: i64) -> i64 {
+    w[((k + step - 1) / 2).to_u64()]
+}
+
+// How far Myers runs before the diff falls back to unique lines. Past this, two texts have more
+// than this many differing lines that also appear on the other side somewhere.
+priv const MYERS_LIMIT: i64 = 1024
+
+// The lines that appear exactly once in each of `a` and `b`, matched up and kept in order: the
+// longest increasing run of their positions, as patience diff (Bram Cohen) anchors a diff.
+priv fn unique_anchors(a: [u64], b: [u64], ids: u64) -> Vec<(u64, u64)> {
+    let in_a: Vec<u64> = Vec.filled<u64>(ids, 0)
+    let in_b: Vec<u64> = Vec.filled<u64>(ids, 0)
+    let pos_b: Vec<u64> = Vec.filled<u64>(ids, 0)
+    for x in a { in_a[x] = in_a[x] + 1 }
+    for j in 0..b.len() {
+        in_b[b[j]] = in_b[b[j]] + 1
+        pos_b[b[j]] = j
+    }
+    let cands: Vec<(u64, u64)> = []
+    for i in 0..a.len() {
+        if in_a[a[i]] == 1 && in_b[a[i]] == 1 { cands.push((i, pos_b[a[i]])) }
+    }
+    // Longest increasing subsequence of the b positions, by patience sorting.
+    let tails: Vec<u64> = []
+    let back: Vec<u64> = Vec.filled<u64>(cands.len(), NO_LINE)
+    for c in 0..cands.len() {
+        let lo: u64 = 0
+        let hi = tails.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cands[tails[mid]].1 < cands[c].1 { lo = mid + 1 } else { hi = mid }
+        }
+        if lo > 0 { back[c] = tails[lo - 1] }
+        if lo == tails.len() { tails.push(c) } else { tails[lo] = c }
+    }
+    let out: Vec<(u64, u64)> = []
+    let at = if tails.len() == 0 { NO_LINE } else { tails[tails.len() - 1] }
+    while at != NO_LINE {
+        out.push(cands[at])
+        at = back[at]
+    }
+    out.reverse()
+    out
+}
+
+// The lines kept between `a` and `b`. Lines that never appear on the other side cannot be kept,
+// so they are set aside first (as git's xdl_cleanup_records does), which makes texts that share
+// nothing cost nothing. Myers runs on the rest; if that takes too long, the lines unique to both
+// sides anchor the diff and Myers runs between them, and a gap still too costly is replaced whole.
+priv fn kept_pairs(a: [u64], b: [u64], ids: u64) -> Vec<(u64, u64)> {
+    let in_a: Vec<bool> = Vec.filled<bool>(ids, false)
+    let in_b: Vec<bool> = Vec.filled<bool>(ids, false)
+    for x in a { in_a[x] = true }
+    for x in b { in_b[x] = true }
+    let ia: Vec<u64> = []
+    let ib: Vec<u64> = []
+    let ra: Vec<u64> = []
+    let rb: Vec<u64> = []
+    for i in 0..a.len() { if in_b[a[i]] { ia.push(i); ra.push(a[i]) } }
+    for j in 0..b.len() { if in_a[b[j]] { ib.push(j); rb.push(b[j]) } }
+    let local: Vec<(u64, u64)> = if myers(ra.view_of(), rb.view_of(), MYERS_LIMIT) is .Some(p) { p } else {
+        let joined: Vec<(u64, u64)> = []
+        let anchors = unique_anchors(ra.view_of(), rb.view_of(), ids)
+        let pa: u64 = 0
+        let pb: u64 = 0
+        let k: u64 = 0
+        while k <= anchors.len() {
+            let (ea, eb) = if k < anchors.len() { anchors[k] } else { (ra.len(), rb.len()) }
+            if myers(ra.view_of()[pa..ea], rb.view_of()[pb..eb], MYERS_LIMIT) is .Some(gap) {
+                for g in gap { joined.push((g.0 + pa, g.1 + pb)) }
+            }
+            if k < anchors.len() { joined.push((ea, eb)) }
+            pa = ea + 1
+            pb = eb + 1
+            k = k + 1
+        }
+        joined
+    }
+    let out: Vec<(u64, u64)> = []
+    for p in local { out.push((ia[p.0], ib[p.1])) }
+    out
 }
 
 pub fn hunks_of(a: [u8], b: [u8]) -> Vec<Hunk> {
@@ -119,38 +232,24 @@ pub fn hunks_of(a: [u8], b: [u8]) -> Vec<Hunk> {
     while pre < n && pre < m && same_line(a, la[pre], b, lb[pre]) { pre = pre + 1 }
     let suf: u64 = 0
     while suf < n - pre && suf < m - pre && same_line(a, la[n - 1 - suf], b, lb[m - 1 - suf]) { suf = suf + 1 }
-    let ops = edit_script(a, la.view_of()[pre..n - suf], b, lb.view_of()[pre..m - suf])
+    let names = Interner { heads: std.Map.new<u64, u64>(), next: [], reps: [] }
+    let xa: Vec<u64> = []
+    let xb: Vec<u64> = []
+    for i in pre..n - suf { xa.push(intern(mut names, a, b, 0, la[i])) }
+    for j in pre..m - suf { xb.push(intern(mut names, a, b, 1, lb[j])) }
+    let kept = kept_pairs(xa.view_of(), xb.view_of(), names.reps.len())
+    // Every stretch between two kept lines is a hunk.
     let out: Vec<Hunk> = []
-    let i = pre
-    let j = pre
-    let open = false
-    let cur = Hunk { a0: 0, a1: 0, b0: 0, b1: 0 }
-    let at = ops.len()
-    while at > 0 {
-        at = at - 1
-        let op = ops[at]
-        if op == EQUAL {
-            if open {
-                out.push(cur)
-                open = false
-            }
-            i = i + 1
-            j = j + 1
-        } else if op == DELETE {
-            if open { cur.a1 = i + 1 } else {
-                cur = Hunk { a0: i, a1: i + 1, b0: j, b1: j }
-                open = true
-            }
-            i = i + 1
-        } else {
-            if open { cur.b1 = j + 1 } else {
-                cur = Hunk { a0: i, a1: i, b0: j, b1: j + 1 }
-                open = true
-            }
-            j = j + 1
-        }
+    let i: u64 = 0
+    let j: u64 = 0
+    let k: u64 = 0
+    while k <= kept.len() {
+        let (ki, kj) = if k < kept.len() { kept[k] } else { (xa.len(), xb.len()) }
+        if ki > i || kj > j { out.push(Hunk { a0: pre + i, a1: pre + ki, b0: pre + j, b1: pre + kj }) }
+        i = ki + 1
+        j = kj + 1
+        k = k + 1
     }
-    if open { out.push(cur) }
     out
 }
 
