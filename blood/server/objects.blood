@@ -7,6 +7,7 @@ pub const MAX_LINE_BYTES: u64 = 1048576
 priv const BINARY_PROBE: u64 = 8000
 priv const GZIP: str = "gzip"
 pub const MANIFEST: str = "manifest"
+pub const DELTA: str = "delta"
 
 pub fn sha256_hex(data: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(data))
@@ -147,21 +148,71 @@ pub fn Store.get_all(s: Store, hashes: [str]) -> Vec<Option<Vec<u8>>> needs { bh
     out
 }
 
-// The bytes of an object, checked against its hash; .None when there is no such object.
-pub fn Store.get(s: Store, hash: str) -> Option<Vec<u8>> needs { bhost.Host } fails { Need, Broken } {
+// The bytes kept under a name, unpacked but not checked or rebuilt.
+pub fn Store.raw(s: Store, hash: str) -> Option<Vec<u8>> needs { bhost.Host } fails { Need, Broken } {
     // The host answers one byte for the encoding (1 for gzip) and then the stored bytes.
     let .Some(raw) = io(jo([("op", jq("get")), ("key", jq(s.key(hash)))]))? else { return .None }
     if raw.len() == 0 { fail Broken { message: "the host answered an object without its encoding" } }
     let stored: [u8] = raw.view_of()
     let body: [u8] = stored[1..stored.len()]
-    let data: Vec<u8> = if stored[0] == 1 {
-        try { std.compress.gzip.decompress(body, 4294967296)? } catch { _ => fail Broken { message: "object $hash is not valid gzip" } }
-    } else {
-        body.to_vec()
+    if stored[0] == 1 {
+        return .Some(try { std.compress.gzip.decompress(body, 4294967296)? } catch { _ => fail Broken { message: "object $hash is not valid gzip" } })
+    }
+    .Some(body.to_vec())
+}
+
+// The file kept under a name, rebuilt from its base when it is kept as a delta, and checked
+// against its hash; with it, how many deltas deep it is (0 when kept whole).
+pub fn Store.read(s: Store, hash: str) -> Option<(Vec<u8>, u64)> needs { bhost.Host } fails { Need, Broken } {
+    let .Some(data) = s.raw(hash)? else { return .None }
+    if bcore.is_delta(data.view_of()) {
+        let .Some(h) = bcore.delta_header(data.view_of()) else { fail Broken { message: "delta $hash is malformed" } }
+        let .Some((base, _)) = s.read(h.base)? else { fail Broken { message: "the base ${h.base} of delta $hash is missing" } }
+        let .Some(file) = bcore.apply_delta(base.view_of(), data.view_of(), bcore.WHOLE_LIMIT) else { fail Broken { message: "delta $hash does not apply to its base" } }
+        if sha256_hex(file.view_of()) != hash { fail Broken { message: "delta $hash does not rebuild its file" } }
+        return .Some((file, h.depth))
     }
     // A manifest is kept under the name of the file it joins into, not its own.
     if sha256_hex(data.view_of()) != hash && !bcore.is_manifest(data.view_of()) { fail Broken { message: "object $hash does not match its hash" } }
+    .Some((data, 0))
+}
+
+// The bytes of an object, checked against its hash; .None when there is no such object.
+pub fn Store.get(s: Store, hash: str) -> Option<Vec<u8>> needs { bhost.Host } fails { Need, Broken } {
+    let .Some((data, _)) = s.read(hash)? else { return .None }
     .Some(data)
+}
+
+// What becomes of a delta sent to be kept under `hash`.
+pub enum Taken {
+    // Keep these bytes (the delta, with its depth set) as a delta.
+    Delta(Vec<u8>),
+    // The chain would be too deep: keep the rebuilt file whole.
+    Whole(Vec<u8>),
+    Refused { status: u64, reason: str },
+}
+
+// Rebuilds a delta from its base and checks it, as the server takes it.
+pub fn Store.take_delta(s: Store, hash: str, data: [u8]) -> Taken needs { bhost.Host } fails { Need, Broken } {
+    let .Some(h) = bcore.delta_header(data) else { return .Refused { status: 400, reason: "bad-delta" } }
+    let .Some(raw) = s.raw(h.base)? else { return .Refused { status: 409, reason: "missing-base" } }
+    if bcore.is_manifest(raw.view_of()) { return .Refused { status: 400, reason: "bad-delta" } }
+    let .Some((base, depth)) = s.read(h.base)? else { return .Refused { status: 409, reason: "missing-base" } }
+    let .Some(file) = bcore.apply_delta(base.view_of(), data, bcore.WHOLE_LIMIT) else { return .Refused { status: 400, reason: "bad-delta" } }
+    if sha256_hex(file.view_of()) != hash { return .Refused { status: 400, reason: "hash-mismatch" } }
+    if depth + 1 > bcore.MAX_DELTA_DEPTH { return .Whole(file) }
+    let head = bcore.DELTA_MAGIC.clone()
+    head.push(h.base)
+    head.push(" ")
+    std.text.push_u64(mut head, depth + 1)
+    head.push("\n")
+    let out = std.bytes.of_str(head)
+    out.push_bytes(data[h.ops..data.len()])
+    .Delta(out)
+}
+
+pub fn Store.put_delta(s: Store, data: [u8], hash: str) needs { bhost.Host } {
+    put_object(s.key(hash), DELTA, data)
 }
 
 pub fn Store.list(s: Store) -> Vec<Stored> needs { bhost.Host } fails { Need, Broken } {

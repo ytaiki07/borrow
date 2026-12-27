@@ -306,6 +306,20 @@ describe('pushing', () => {
     expect(new Uint8Array(await readFile(join(other, 'big.bin')))).toEqual(big)
   })
 
+  test('a small edit to a file goes as its changes, and every clone reads the whole file', async () => {
+    const original = Array.from({ length: 300 }, (_, i) => `line ${i} of a source file\n`).join('')
+    const repo = await Repo.create({ 'src.txt': original })
+    const wc = await cloned(repo)
+    const edited = original.replace('line 150 of', 'line one hundred fifty of')
+    await writeFile(join(wc, 'src.txt'), edited)
+    await ok(wc, ['push'])
+    const hash = (await repo.send('admin', 'version', { version: 2 })).body.files['src.txt']
+    expect(hash).toBe(createHash('sha256').update(edited).digest('hex'))
+    expect((await repo.target.stored(repo.name, hash))!.encoding).toBe('delta')
+    const other = await cloned(repo, 'a2')
+    expect(await read(other, 'src.txt')).toBe(edited)
+  })
+
   test('restore puts back the version of a changed file and leaves new files alone', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'd/b.txt': 'b\n' })
     const wc = await cloned(repo)

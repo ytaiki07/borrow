@@ -250,11 +250,23 @@ priv fn Remote.upload_all(r: Remote, files: [Vec<u8>], pieces: [Piece]) needs { 
 // have yet go first, all together; then the manifests of large files, which the server only takes
 // once their chunks are there.
 pub fn Remote.put_all(r: Remote, files: [Vec<u8>]) -> Vec<str> needs { http.Client } fails { Fail } {
+    let none: Vec<Option<(str, Vec<u8>)>> = []
+    for _ in files { none.push(.None) }
+    r.put_all_from(files, none.view_of())?
+}
+
+// As put_all, but a small file with a base (the version it was before, with its name) goes as
+// its changes from that base when that is less than half its size and the server has the base.
+pub fn Remote.put_all_from(r: Remote, files: [Vec<u8>], bases: [Option<(str, Vec<u8>)>]) -> Vec<str> needs { http.Client } fails { Fail } {
     let ids: Vec<str> = []
     let pieces: Vec<Piece> = []
     let manifests: Vec<Vec<u8>> = []
     let named: Vec<str> = []
     let seen = std.OrderedMap.new<str, bool>()
+    // Deltas come after the files in `all`, so a piece can point at either.
+    let all: Vec<Vec<u8>> = []
+    for f in files { all.push(f.clone()) }
+    let delta_of_piece = std.Map.new<u64, (u64, str)>()
     for f in 0..files.len() {
         let data = files[f].view_of()
         let id = bcore.file_id(data)
@@ -262,6 +274,15 @@ pub fn Remote.put_all(r: Remote, files: [Vec<u8>]) -> Vec<str> needs { http.Clie
         if seen.contains(id) { continue }
         seen.insert(id.clone(), true)
         if data.len() <= bcore.WHOLE_LIMIT {
+            if bases[f] is .Some((bh, bdata)) {
+                if bh != id && bdata.len() <= bcore.WHOLE_LIMIT && data.len() >= 256 {
+                    let d = bcore.delta_of(bdata.view_of(), bh, 1, data)
+                    if d.len() * 2 < data.len() {
+                        let _ = delta_of_piece.replace(pieces.len(), (all.len(), bh.clone()))
+                        all.push(d)
+                    }
+                }
+            }
             pieces.push(Piece { hash: id, file: f, start: 0, end: data.len() })
             continue
         }
@@ -277,20 +298,33 @@ pub fn Remote.put_all(r: Remote, files: [Vec<u8>]) -> Vec<str> needs { http.Clie
         manifests.push(bcore.manifest_of(chunks.view_of()))
         named.push(id)
     }
-    // A large file the server already has needs none of its chunks sent again.
+    // A large file the server already has needs none of its chunks sent again, and a delta goes
+    // only when the server has its base.
     let known = r.have_all(named.view_of())?
+    let known_files = Set.new<str>()
+    for m in 0..named.len() { if known[m] { let _ = known_files.insert(named[m].clone()) } }
     let hashes: Vec<str> = []
     for p in pieces { hashes.push(p.hash.clone()) }
+    let base_names: Vec<str> = []
+    delta_of_piece.for_each { _, v => base_names.push(v.1.clone()) }
+    let base_have = r.have_all(base_names.view_of())?
+    let bases_there = Set.new<str>()
+    for k in 0..base_names.len() { if base_have[k] { let _ = bases_there.insert(base_names[k].clone()) } }
     let have = r.have_all(hashes.view_of())?
     let send: Vec<Piece> = []
     for i in 0..pieces.len() {
         if have[i] { continue }
         let p = pieces[i]
-        let whole_file_known = false
-        for m in 0..named.len() { if known[m] && named[m] == ids[p.file] { whole_file_known = true } }
-        if !whole_file_known { send.push(p.clone()) }
+        if known_files.contains(ids[p.file]) { continue }
+        if delta_of_piece.get_cloned(i) is .Some((at, bh)) {
+            if bases_there.contains(bh) {
+                send.push(Piece { hash: p.hash.clone(), file: at, start: 0, end: all[at].len() })
+                continue
+            }
+        }
+        send.push(p.clone())
     }
-    r.upload_all(files, send.view_of())?
+    r.upload_all(all.view_of(), send.view_of())?
     let last: Vec<Piece> = []
     let bodies: Vec<Vec<u8>> = []
     for m in 0..manifests.len() {

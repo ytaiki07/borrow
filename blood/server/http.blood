@@ -169,7 +169,17 @@ priv fn objects(method: str, content_length: str, store: Store, hash: str, max_b
         // A large file sent as chunks: its manifest goes under the file's name, never its own. The
         // server holds one object at a time, so it cannot join the chunks to check that name;
         // whoever reads the file checks it, and the first object stored under a name keeps it.
-        if own == bcore.is_manifest(data.view_of()) { return respond_json(400, reason("hash-mismatch")) }
+        // A delta, like a manifest, goes under the name of the file it rebuilds.
+        if own == (bcore.is_manifest(data.view_of()) || bcore.is_delta(data.view_of())) { return respond_json(400, reason("hash-mismatch")) }
+        if bcore.is_delta(data.view_of()) {
+            if store.has(hash)? { return respond_json(200, jo([("hash", jq(hash))])) }
+            match store.take_delta(hash, data.view_of())? {
+                .Delta(d) => store.put_delta(d.view_of(), hash),
+                .Whole(f) => store.put_new(f.view_of(), hash),
+                .Refused { status, reason: why } => return respond_json(status, jo([("reason", jq(why)), ("hash", jq(hash))])),
+            }
+            return respond_json(200, jo([("hash", jq(hash))]))
+        }
         if bcore.is_manifest(data.view_of()) {
             // Every chunk must be here already, and none too large.
             let .Some(chunks) = bcore.parse_manifest(data.view_of()) else { return respond_json(400, reason("bad-manifest")) }
@@ -292,7 +302,7 @@ priv fn batch(op: str, content_length: str, store: Store, max_bytes: i64) needs 
         for (hash, f) in list {
             let body = data.view_of()[f.start..f.end]
             let own = sha256_hex(body) == hash
-            if own == bcore.is_manifest(body) { return respond_json(400, jo([("reason", jq("hash-mismatch")), ("hash", jq(hash))])) }
+            if own == (bcore.is_manifest(body) || bcore.is_delta(body)) { return respond_json(400, jo([("reason", jq("hash-mismatch")), ("hash", jq(hash))])) }
             if bcore.is_manifest(body) {
                 let .Some(chunks) = bcore.parse_manifest(body) else { return respond_json(400, jo([("reason", jq("bad-manifest")), ("hash", jq(hash))])) }
                 for c in chunks {
@@ -308,8 +318,30 @@ priv fn batch(op: str, content_length: str, store: Store, max_bytes: i64) needs 
         for c in chunk_names { if !sent.contains(c) { outside.push(c.clone()) } }
         let gone = store.missing(outside.view_of())?
         if gone.len() > 0 { return respond_json(409, jo([("reason", jq("missing-chunk")), ("hash", jq(gone[0]))])) }
+        // Deltas are rebuilt from their bases, all fetched together, before anything is stored.
+        let need = false
+        let taken: Vec<Option<Taken>> = []
         for (hash, f) in list {
-            if absent.remove(hash) { store.put_new(data.view_of()[f.start..f.end], hash) }
+            let body = data.view_of()[f.start..f.end]
+            if !bcore.is_delta(body) || !absent.contains(hash) {
+                taken.push(.None)
+                continue
+            }
+            let t: Option<Taken> = try { .Some(store.take_delta(hash, body)?) } catch { Need {} => { need = true; .None }, _ => ? }
+            taken.push(t)
+        }
+        if need { fail Need {} }
+        for k in 0..list.len() {
+            if taken[k] is .Some(.Refused { status, reason: why }) { return respond_json(status, jo([("reason", jq(why)), ("hash", jq(list[k].0))])) }
+        }
+        for k in 0..list.len() {
+            let (hash, f) = list[k]
+            if !absent.remove(hash) { continue }
+            match taken[k].clone() {
+                .Some(.Delta(d)) => store.put_delta(d.view_of(), hash),
+                .Some(.Whole(w)) => store.put_new(w.view_of(), hash),
+                _ => store.put_new(data.view_of()[f.start..f.end], hash),
+            }
         }
         return respond_json(200, jo([("stored", ji(names.len().to_i64()))]))
     }
