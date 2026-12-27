@@ -18,9 +18,13 @@ describe('verify', () => {
   test('names a lost file, and a lost chunk with the large file it belongs to', async () => {
     const repo = new Repo()
     const [c1, c2] = [new Uint8Array(3000).fill(1), new Uint8Array(5000).fill(2)]
-    const manifest = '\u0000borrow-chunks 1\n' + `${await hashOf(c1)} 3000\n${await hashOf(c2)} 5000\n`
-    for (const c of [c1, c2, manifest, 'a\n']) expect((await objects(repo.path, 'PUT', await hashOf(c), c)).status).toBe(200)
-    const [a, big, chunk] = [await hashOf('a\n'), await hashOf(manifest), await hashOf(c2)]
+    const manifest = '\u0000borrow-chunks 2\n' + `${await hashOf(c1)} 3000\n${await hashOf(c2)} 5000\n`
+    for (const c of [c1, c2, 'a\n']) expect((await objects(repo.path, 'PUT', await hashOf(c), c)).status).toBe(200)
+    const whole = new Uint8Array(8000)
+    whole.set(c1)
+    whole.set(c2, 3000)
+    const [a, big, chunk] = [await hashOf('a\n'), await hashOf(whole), await hashOf(c2)]
+    expect((await objects(repo.path, 'PUT', big, manifest)).status).toBe(200)
     expect((await repo.send('admin', 'init', { pointer: 'main', files: { 'a.txt': a, 'big.bin': big } })).status).toBe(200)
     await lose(repo, a)
     await lose(repo, chunk)
