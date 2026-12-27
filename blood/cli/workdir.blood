@@ -75,6 +75,36 @@ pub fn Workdir.save(w: Workdir) needs { std.sys.Fs } fails { Fail } {
     } catch { e => fail io_fail(e) }
 }
 
+// An integration sent but not yet known to have settled: its op and the version it was based on,
+// kept in .borrow/push.json so that the next push asks the server what became of it first.
+priv fn push_path(root: str) -> str {
+    "$root/$META/push.json"
+}
+
+pub fn Workdir.save_push(w: Workdir, op: str, base: u64) needs { std.sys.Fs } fails { Fail } {
+    let o = std.json.object()
+    o.push("op", jstr(op))
+    o.push("base", jnum(base))
+    let p = push_path(w.root)
+    try {
+        std.sys.Fs.write("$p.tmp", std.bytes.of_str(jtext_of(o.finish())))?
+        std.sys.Fs.rename("$p.tmp", p)?
+    } catch { e => fail io_fail(e) }
+}
+
+pub fn Workdir.unsettled_push(w: Workdir) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(push_path(w.root))?) } catch { _ => .None }
+    let .Some(t) = text else { return .None }
+    let .Some(v) = jparse(t) else { return .None }
+    let .Some(op) = jtext(v, "op") else { return .None }
+    let .Some(base) = jint(v, "base") else { return .None }
+    .Some((op, base))
+}
+
+pub fn Workdir.clear_push(w: Workdir) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(push_path(w.root))? } catch { _ => {} }
+}
+
 priv fn Workdir.object_path(w: Workdir, hash: str) -> str {
     "${w.root}/$META/objects/${hash[0..2]}/$hash"
 }

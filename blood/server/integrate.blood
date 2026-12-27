@@ -496,6 +496,22 @@ pub fn list_pending() -> str needs { bhost.Host } fails { Broken } {
     ja(items.view_of())
 }
 
+// What became of the caller's integration `op`: the outcome it settled with, `queued` while it
+// waits, or `404` when the server never took it. A client whose connection dropped before the
+// answer came asks this before it does anything else, so it neither integrates twice nor borrows
+// lines its own integration already rewrote.
+pub fn outcome_of(caller: Caller, task: str, op: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    if one("SELECT agent FROM tasks WHERE task = ?", [atext(task)])? is .Some(t) {
+        if t.text("agent") != caller.name { fail refuse(403, "not-your-task") }
+    }
+    if one("SELECT outcome FROM ops WHERE op = ?", [atext(op_key(task, op))])? is .Some(done) { return done.text("outcome") }
+    if one("SELECT * FROM pending WHERE task = ? AND op = ?", [atext(task), atext(op)])? is .Some(row) {
+        let p = Pending.from_row(row)
+        return Outcome.queued(p.reason, p.id, p.trees).json
+    }
+    fail refuse(404, "no-such-op")
+}
+
 // Takes back a waiting integration of the caller's own task. It is settled as rejected
 // (withdrawn), so a resend with the same op answers that, and the borrows stay with the task.
 pub fn withdraw(caller: Caller, task: str, op: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
