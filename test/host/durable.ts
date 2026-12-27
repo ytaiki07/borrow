@@ -71,9 +71,21 @@ export class Repo extends DurableObject<Env> {
     const isText = typeof message === 'string' ? 1 : 0
     const data = typeof message === 'string' ? utf8(message) : new Uint8Array(message)
     await this.serial(async () => {
-      const effects = await drive(this.io, [envBytes(this.env), caller, data], (e, [v, c, m]) =>
-        e.bw_message(v!.ptr, v!.len, c!.ptr, c!.len, m!.ptr, m!.len, isText),
-      )
+      let effects
+      try {
+        effects = await drive(this.io, [envBytes(this.env), caller, data], (e, [v, c, m]) => e.bw_message(v!.ptr, v!.len, c!.ptr, c!.len, m!.ptr, m!.len, isText))
+      } catch (e) {
+        // Nothing committed. Answer the request, so that its sender does not wait for ever.
+        console.error(e)
+        let req: unknown = null
+        try {
+          req = typeof message === 'string' ? (JSON.parse(message) as { req?: unknown }).req ?? null : null
+        } catch {}
+        try {
+          ws.send(JSON.stringify({ type: 'reply', req, status: 500, body: { reason: 'broken', error: String(e instanceof Error ? e.message : e) } }))
+        } catch {}
+        return
+      }
       await this.apply(effects, ws)
     })
   }

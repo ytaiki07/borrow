@@ -422,16 +422,25 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
         } else {
             let ranges: Vec<bcore.Lines> = []
             let any_stale = false
+            let base_text = text_of(base)?
             for k in by_path.get_cloned(path) ?? [] {
                 let b = muts[k]
-                ranges.push(bcore.Lines { start: (b.bstart ?? 0).to_u64(), end: (b.bend ?? 0).to_u64() })
-                if b.base != part.base { any_stale = true }
+                let r = bcore.Lines { start: (b.bstart ?? 0).to_u64(), end: (b.bend ?? 0).to_u64() }
+                if b.base == part.base {
+                    ranges.push(r)
+                    continue
+                }
+                // Borrowed in another version than the change was made on (lines held before the
+                // agent pulled): the range is mapped to the change's base when its lines are the
+                // same in both.
+                let held = text_of(files_of(b.base)?.get(path))?
+                let mapped: Option<(i64, i64)> = if held is .Some(h) { if base_text is .Some(bt) { moved_range(h.view_of(), bt.view_of(), r.start.to_i64(), r.end.to_i64()) } else { .None } } else { .None }
+                if mapped is .Some(m) { ranges.push(bcore.Lines { start: m.0.to_u64(), end: m.1.to_u64() }) } else { any_stale = true }
             }
-            if ranges.len() == 0 || base.is_none() || next.is_none() {
+            if ranges.len() == 0 && !any_stale || base.is_none() || next.is_none() {
                 return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) }
             }
             if any_stale { return .Refused { reason: "stale-base", detail: path_detail(part.pointer, path) } }
-            let base_text = text_of(base)?
             let our_text = text_of(next)?
             let cur_text = text_of(cur)?
             let .Some(bt) = base_text else { return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) } }

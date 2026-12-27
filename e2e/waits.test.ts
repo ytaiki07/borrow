@@ -16,7 +16,7 @@ describe('waiting for borrows on the connection', () => {
     expect(r.body.blockers).toEqual([{ pointer: 'main', region: 'a.txt#L1-2', task: 't1', agent: 'agent-1', waiting: false }])
     await repo.integrate('a1', 't1', 1, { 'a.txt': lines(4).replace('line 1', 'one') })
     const granted = await s.next((e) => e.event === 'granted')
-    expect(granted).toMatchObject({ task: 't2', req: 'w1', borrows: [{ pointer: 'main', kind: 'mut', region: 'a.txt#L2-3', base: 1 }] })
+    expect(granted).toMatchObject({ task: 't2', req: 'w1', borrows: [{ pointer: 'main', kind: 'mut', region: 'a.txt#L2-3', base: 2 }] })
     expect((await repo.send('a2', 'task', { task: 't2' })).body.waits).toEqual([])
   })
 
@@ -106,17 +106,41 @@ describe('waiting for borrows on the connection', () => {
     await s.request(wait('t2', 'w1', [{ pointer: 'main', region: 'a.txt#L2-2' }]))
     await repo.integrate('a1', 't1', 1, { 'a.txt': `new 1\nnew 2\n${lines(3)}` })
     const granted = await s.next((e) => e.event === 'granted')
-    expect(granted.borrows).toEqual([{ pointer: 'main', kind: 'mut', region: 'a.txt#L4-4', base: 1, stale: false }])
+    expect(granted.borrows).toEqual([{ pointer: 'main', kind: 'mut', region: 'a.txt#L4-4', base: 2, stale: false }])
   })
 
-  test('a wait whose lines were rewritten while it waited is refused when they become free', async () => {
+  test('a wait whose lines were rewritten while it waited is granted what replaced them, in the current version', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(5) })
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const s = await repo.connection('a2')
+    await s.request(wait('t2', 'w1', [{ pointer: 'main', region: 'a.txt#L2-3', base: 1 }]))
+    // Line 3 becomes three lines, and lines 3 and 4 become one.
+    await repo.integrate('a1', 't1', 1, { 'a.txt': 'line 1\nline 2\nx\ny\nz\nline 5\n' })
+    const granted = await s.next((e) => e.event === 'granted')
+    expect(granted.borrows).toEqual([{ pointer: 'main', kind: 'mut', region: 'a.txt#L2-5', base: 2, stale: false }])
+  })
+
+  test('a wait for a whole file that changed while it waited is granted the file as it is now', async () => {
     const repo = await Repo.create({ 'a.txt': lines(3) })
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const s = await repo.connection('a2')
-    await s.request(wait('t2', 'w1', [{ pointer: 'main', region: 'a.txt#L2-2', base: 1 }]))
+    await s.request(wait('t2', 'w1', [{ pointer: 'main', region: 'a.txt', base: 1 }]))
     await repo.integrate('a1', 't1', 1, { 'a.txt': lines(3).replace('line 2', 'two') })
+    expect((await s.next((e) => e.event === 'granted')).borrows).toEqual([{ pointer: 'main', kind: 'mut', region: 'a.txt', base: 2, stale: false }])
+  })
+
+  test('a wait for lines of a file that was deleted while it waited is refused', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(3), 'b.txt': 'b\n' })
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const s = await repo.connection('a2')
+    await s.request(wait('t2', 'w1', [{ pointer: 'main', region: 'a.txt#L2-2', base: 1 }]))
+    await repo.integrate('a1', 't1', 1, { 'a.txt': null })
     expect(await s.next((e) => e.event === 'refused')).toMatchObject({ task: 't2', req: 'w1', reason: 'stale-base' })
   })
 })

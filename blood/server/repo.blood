@@ -222,6 +222,9 @@ pub struct Resolved {
     pointer: str,
     reg: str,
     base: Option<i64>,
+    // A waiting borrow follows its region as the pointer moves: lines rewritten while it waited
+    // widen it to what replaced them, and it is granted in the numbers of the current version.
+    follow: bool,
 }
 
 pub fn Resolved.to_json(t: Resolved) -> str {
@@ -242,6 +245,7 @@ pub fn resolved_list(text: str) -> Vec<Resolved> {
                 pointer: as_str(field(o, "pointer")) ?? "",
                 reg: as_str(field(o, "region")) ?? "",
                 base: as_int(field(o, "base")),
+                follow: true,
             })
         }
     }

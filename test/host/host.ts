@@ -179,6 +179,15 @@ export interface Io {
 async function fulfil(io: Io, a: Attempt) {
   const bucket = io.bucket
   if (!bucket && (a.asked.size > 0 || a.puts.size > 0)) throw new Error('the server asked for the bucket where there is none')
+  // Objects go in before anything is read, so that an attempt that stores an object and then
+  // reads it (a spliced file whose lines another borrow follows) finds it.
+  await Promise.all(
+    [...a.puts].map(async ([key, p]) => {
+      await bucket!.put(key, p.data, p.encoding ? { customMetadata: { encoding: p.encoding } } : undefined)
+      a.stored.add(key)
+      a.answered.set(JSON.stringify({ op: 'head', key }), utf8(JSON.stringify({ size: p.data.length, uploaded: Date.now() })))
+    }),
+  )
   await Promise.all(
     [...a.asked].map(async ([req, q]) => {
       let got: Uint8Array | null = null
@@ -207,13 +216,6 @@ async function fulfil(io: Io, a: Attempt) {
         got = await io.body()
       } else throw new Error(`the server asked for an unknown operation: ${q.op}`)
       a.answered.set(req, got)
-    }),
-  )
-  await Promise.all(
-    [...a.puts].map(async ([key, p]) => {
-      await bucket!.put(key, p.data, p.encoding ? { customMetadata: { encoding: p.encoding } } : undefined)
-      a.stored.add(key)
-      a.answered.set(JSON.stringify({ op: 'head', key }), utf8(JSON.stringify({ size: p.data.length, uploaded: Date.now() })))
     }),
   )
 }

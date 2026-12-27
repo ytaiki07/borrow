@@ -12,6 +12,7 @@
     "test": "bun run build && vitest run",
     "test:blood": "cd blood && blood test",
     "test:cli": "bun run build && vitest run --project unit-net --project e2e-net test/net/cli.test.ts e2e/net/cli.test.ts",
+    "sim": "bun run build && BORROW_SIM=1 vitest run --project sim",
     "check:proofs": "scripts/check-proofs.sh",
     "check:spec": "scripts/check-spec.sh",
     "check": "bun run typecheck && bun run test && bun run test:blood && bun run check:proofs && bun run check:spec"

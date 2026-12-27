@@ -208,7 +208,12 @@ priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions
         let _ = s.send("cancel", move c)?
         return false
     }
-    if jtext(e, "event") == .Some("granted") { return true }
+    if jtext(e, "event") == .Some("granted") {
+        // Granted in the version the pointer had by then, which the working copy may not have.
+        let at: u64 = if jget(e, "borrows") is .Some(.List { items }) { if items.len() > 0 { jint(items[0], "base") ?? base } else { base } } else { base }
+        if at != base { warn("the pointer moved to v$at while you waited; run `borrow pull` before editing what you hold") }
+        return true
+    }
     let body = std.json.object()
     body.push("reason", jget(e, "reason") ?? std.json.Value.Null)
     body.push("detail", jget(e, "detail") ?? std.json.Value.Null)

@@ -23,7 +23,7 @@ Contents are stored per repository under `<repository>/<SHA-256>`, gzip-compress
 `bun run build:wasm` builds `dist/borrow.wasm`. The module asks its host for the following (all imports are `bh_*` in `env`; see `blood/host/host.blood`).
 
 - **A clock** (`bh_now`) and **one SQLite database per repository** (`bh_sql`, `bh_take`). Operations on one repository run one at a time, in order
-- **A bucket for contents** (`bh_io`, `bh_put`): something that lists by key prefix (R2, S3, a disk). It stores an encoding with each object (`gzip`, `manifest` or none) and returns it in listings. WebAssembly cannot wait, so each call is an *attempt*: when the module asks for content the host does not have yet (`-1`), the host rolls back that attempt's SQLite writes, fetches what was asked for and runs the same call again. Objects the module asks to store are stored before the commit
+- **A bucket for contents** (`bh_io`, `bh_put`): something that lists by key prefix (R2, S3, a disk). It stores an encoding with each object (`gzip`, `manifest` or none) and returns it in listings. WebAssembly cannot wait, so each call is an *attempt*: when the module asks for content the host does not have yet (`-1`), the host rolls back that attempt's SQLite writes, fetches what was asked for and runs the same call again. Objects the module asks to store are stored before the commit, and before the host fetches anything else the same attempt asked for, since the attempt may read what it just stored. If a call answers 2 (broken), nothing commits; answer the message's `req` with an error so that its sender does not wait for ever
 - **What to do afterwards** (`bh_effect`): replies, forwarding to a repository, sending to connections (to the sender, to an agent's connections, or to every connection with a role), closing, the next alarm time and deleting objects. These happen after the commit, in this order
 
 The host calls `bw_fetch` (an HTTP request), `bw_admit` (whether to accept a WebSocket), `bw_message` (an incoming message), `bw_alarm` (a scheduled time has come) and `bw_init` (a repository was opened).
@@ -134,6 +134,19 @@ borrow git-export --push origin/borrow              # commit the current version
 - An export only moves Git forward. It is refused when the working copy has changes, when Git already has a newer version, or when the branch has commits that did not come from borrow since the last export. A change made in Git goes into borrow by hand (edit and `borrow push`), after which the branch is reset to the last export
 - `--push` is a plain `git push`, so Git refuses it if the remote branch has moved. Protect that branch on the Git host so that only the account that runs `git-export` can push to it. Review on a pull request from that branch; fixes it asks for are made in borrow
 
+## Many agents at once
+
+Locking has a bad name for many agents: when agents take whole files, they spend their time waiting for each other. `sim/agents.sim.ts` measures this against the real server (`bun run sim`). 20 agents change one repository of 10 files, each made of 10 functions of 20 lines. A task picks a function, spends a fixed time working out its change and rewrites two of its lines; when the change cannot go in, the agent reads again and does the task over. Speed is the agents' total editing time divided by the time it took, so 20x would be no waiting at all.
+
+| How agents borrow | Spread: any of the 10 files | Hot: half the tasks in 2 files |
+| --- | --- | --- |
+| Lines, at `push` (`borrow push`) | 9.8x, 22 tasks done over | 11.1x, 26 tasks done over |
+| Lines, before editing (`borrow hold --background <file>#L..`) | **14.6x**, none done over | **12.3x**, 2 done over |
+| Whole files, before editing | 6.1x | 3.2x |
+| The whole repository, before editing | 1.0x | 1.0x |
+
+Each task took 2 seconds to edit and each agent did 4. Taking whole files falls to about 3x when work gathers in a few files, close to the 2–3x reported for Cursor's experiment with 20 agents. Taking lines before editing keeps most of the parallelism and throws away no work, because two agents rarely want the same lines; borrowing them only at `push` never waits but redoes the tasks whose lines someone changed first. With 0.3 s tasks the server's own time shows (one repository runs one message at a time): lines at `push` reached 10.6x and lines before editing 9.9x, against 6.5x and 3.4x for whole files. These are simulated agents with random, independent tasks: real agents choose what to change, and changes that conflict in meaning (an API changed in another file) still need checks or `hold --read`.
+
 ## API
 
 HTTP carries only file contents; everything else is messages on a WebSocket to the repository. You name yourself once when connecting; reading and writing contents needs no name.
@@ -209,7 +222,7 @@ Rules for waiting:
 - First come, first served. A region that overlaps a waiting borrow is not given to later borrows (waiting or not). As long as holders give back or their leases run out, waiting borrows are eventually granted
 - If waiting would make a cycle (tasks waiting on what each other holds or is queued for), the borrow is refused with `deadlock`, and existing borrows stay
 - A task can wait for one borrow at a time, and cannot ask for others while it waits (`waiting`)
-- Line ranges are given in the line numbers of the version when waiting began and are mapped to the version when granted. If lines inside are rewritten in between, the borrow is `refused`
+- A wait is granted in the pointer's version at that moment (`base` is that version). Line ranges are given in the line numbers of the version when waiting began and follow the diff to it; lines rewritten inside them in between widen the range to what replaced them, since the agent has not edited yet and reads that version first. A whole file is granted as it is now. Only a file deleted in between makes the wait `refused`
 - A resend with the same `req` answers `waiting` while waiting and the grant afterwards, also after reconnecting. A `req` that another task is waiting with is refused with `req-in-use`
 
 ### Integrating
@@ -293,6 +306,7 @@ A scope is fine too (`fix(cli): …`). The released command answers its version 
 
 ## Current limits
 
+- borrow is young: the first commit was on 2026-12-25, and it has been written by one person with Claude. Blood, the language it is written in, was first released on 2026-12-22 and keeps no compatibility before 1.0, and its TLS and cryptography have not been audited. The server authenticates no one (put a front end that does in front of it). Until this changes, use it where a mistake costs little
 - Running tests before integration is the job of an outside `checker`; the server only records results. Testing in batches and splitting a failing batch in half is not there yet (the trees worked out ahead let a checker test the queue at once, one tree per integration)
 - No special handling yet for appended files (CHANGELOG) or generated files, no `lend` (lending part of a borrow), and no `&` taken in fragments
 - The TLA+ spec has no line-number mapping and treats lines as "cells". The implementation's log is checked not by TLC but by `test/trace.ts`, against the spec's safety properties (see "Verification")
