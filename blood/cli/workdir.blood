@@ -92,6 +92,32 @@ pub fn Workdir.cache(w: Workdir, hash: str, data: [u8]) needs { std.sys.Fs } fai
     } catch { e => fail io_fail(e) }
 }
 
+// The contents of a version's files, from the local copy of the objects, and the rest from the
+// server all together.
+pub fn Workdir.objects(w: Workdir, hashes: [str], r: Remote) -> Vec<Vec<u8>> needs { std.sys.Fs, http.Client } fails { Fail } {
+    let out: Vec<Option<Vec<u8>>> = []
+    let fetch: Vec<str> = []
+    for h in hashes {
+        let have = w.cached(h)
+        if have.is_none() { fetch.push(h.clone()) }
+        out.push(have)
+    }
+    let got = r.get_all(fetch.view_of())?
+    for i in 0..fetch.len() { w.cache(fetch[i], got[i].view_of())? }
+    let all: Vec<Vec<u8>> = []
+    let next: u64 = 0
+    for o in out {
+        match o {
+            .Some(data) => all.push(data.clone()),
+            .None => {
+                all.push(got[next].clone())
+                next += 1
+            },
+        }
+    }
+    all
+}
+
 // The content of a version's file, from the local copy of the objects or else the server.
 pub fn Workdir.object(w: Workdir, hash: str, r: Remote) -> Vec<u8> needs { std.sys.Fs, http.Client } fails { Fail } {
     if w.cached(hash) is .Some(have) { return have }
