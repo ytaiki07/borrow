@@ -24,7 +24,7 @@ Contents are stored per repository under `<repository>/<SHA-256>`, gzip-compress
 
 - **A clock** (`bh_now`) and **one SQLite database per repository** (`bh_sql`, `bh_take`). Operations on one repository run one at a time, in order
 - **A bucket for contents** (`bh_io`, `bh_put`): something that lists by key prefix (R2, S3, a disk). It stores an encoding with each object (`gzip`, `manifest` or none) and returns it in listings. WebAssembly cannot wait, so each call is an *attempt*: when the module asks for content the host does not have yet (`-1`), the host rolls back that attempt's SQLite writes, fetches what was asked for and runs the same call again. Objects the module asks to store are stored before the commit
-- **What to do afterwards** (`bh_effect`): replies, forwarding to a repository, sending to connections, closing, the next alarm time and deleting objects. These happen after the commit, in this order
+- **What to do afterwards** (`bh_effect`): replies, forwarding to a repository, sending to connections (to the sender, to an agent's connections, or to every connection with a role), closing, the next alarm time and deleting objects. These happen after the commit, in this order
 
 The host calls `bw_fetch` (an HTTP request), `bw_admit` (whether to accept a WebSocket), `bw_message` (an incoming message), `bw_alarm` (a scheduled time has come) and `bw_init` (a repository was opened).
 
@@ -170,6 +170,7 @@ Notices (with `event` instead of `type`):
 - `revoked`: a borrow was revoked (`why` is `expired`, `stalled` or `overwritten`)
 - `settled`: the outcome of a waiting integration
 - `frozen`, `unfrozen`: a pointer you hold borrows on was frozen or unfrozen
+- `checks-needed` (to every `checker` connection): an integration started waiting for checks, or its trees changed because another integration landed first. `{ pending, task, trees, needs }`, where `needs` lists the missing checks per pointer. A checker can start its jobs from this instead of polling `pending`
 
 Rules for waiting:
 

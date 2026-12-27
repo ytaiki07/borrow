@@ -263,7 +263,9 @@ priv fn buf_of_values(v: [std.json.Value]) -> buf<std.json.Value> {
 priv fn enqueue(op: str, task: str, agent: str, parts: [Part], reason: str, trees: str) -> Outcome needs { bhost.Host } fails { Broken } {
     if one("SELECT * FROM pending WHERE op = ?", [atext(op)])? is .Some(row) {
         let id = row.int("id")
+        let before = row.text("trees")
         exec("UPDATE pending SET reason = ?, trees = ? WHERE id = ?", [atext(reason), atext(trees), aint(id)])?
+        if reason == "checks" && before != trees { announce(id, task, trees)? }
         return Outcome.queued(reason, id, trees)
     }
     exec(
@@ -272,7 +274,27 @@ priv fn enqueue(op: str, task: str, agent: str, parts: [Part], reason: str, tree
     )?
     let id = last_id()?
     log("queue", jo([("op", jq(op)), ("task", jq(task)), ("reason", jq(reason)), ("pending", ji(id))]))?
+    if reason == "checks" { announce(id, task, trees)? }
     Outcome.queued(reason, id, trees)
+}
+
+// Tells every checker connection which trees a waiting integration now needs checked: when it
+// starts waiting, and again whenever an integration that landed first changes its trees. A
+// checker can start its jobs from this instead of polling `pending`.
+priv fn announce(id: i64, task: str, trees: str) needs { bhost.Host } fails { Broken } {
+    let d = Dict.from_value(parse_json(std.bytes.of_str(trees).view_of()) ?? .Null)
+    let needs: Vec<(str, str)> = []
+    for i in 0..d.len() {
+        let tree = as_str(.Some(d.values[i].clone())) ?? ""
+        needs.push((d.keys[i].clone(), jstrings(check_state(d.keys[i], tree)?.missing.view_of())))
+    }
+    notify_role("checker", jo([
+        ("event", jq("checks-needed")),
+        ("pending", ji(id)),
+        ("task", jq(task)),
+        ("trees", trees.clone()),
+        ("needs", jo(needs.view_of())),
+    ]))
 }
 
 // What integrating `part` would make of its pointer: the new files and tree, and what changed.

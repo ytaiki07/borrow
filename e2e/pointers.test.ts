@@ -205,6 +205,35 @@ describe('withdrawing a waiting integration', () => {
   })
 })
 
+describe('telling checkers what to check', () => {
+  test('a checker hears which tree a waiting integration needs, and again when one that landed first changes it', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
+    const ci = await repo.connection('ci')
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
+    const one = await repo.integrate('a1', 't1', 1, { 'a.txt': 'A\n' }, 'main', 'op-1')
+    const two = await repo.integrate('a2', 't2', 1, { 'b.txt': 'B\n' }, 'main', 'op-2')
+    const first = await ci.next((e) => e.event === 'checks-needed' && e.task === 't1')
+    expect(first).toMatchObject({ pending: one.body.pending, trees: { main: one.body.trees.main }, needs: { main: ['ci'] } })
+    const before = (await ci.next((e) => e.event === 'checks-needed' && e.task === 't2')).trees.main
+    expect(before).toBe(two.body.trees.main)
+
+    // t1 goes in first, so t2's tree is planned again on top of it.
+    await repo.send('ci', 'check', { tree: one.body.trees.main, name: 'ci', passed: true })
+    const again = await ci.next((e) => e.event === 'checks-needed' && e.task === 't2' && e.trees.main !== before)
+    // The pass for the tree t2 had before counts for nothing now.
+    await repo.send('ci', 'check', { tree: before, name: 'ci', passed: true })
+    expect(await repo.version()).toBe(2)
+    await repo.send('ci', 'check', { tree: again.trees.main, name: 'ci', passed: true })
+    expect(await repo.version()).toBe(3)
+    expect(await repo.file('a.txt')).toBe('A\n')
+    expect(await repo.file('b.txt')).toBe('B\n')
+  })
+})
+
 describe('asking what became of an integration', () => {
   test('outcome answers the settled outcome, queued while it waits, and 404 for an op the server never took', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })

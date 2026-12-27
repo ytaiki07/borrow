@@ -555,6 +555,12 @@ pub fn notify(agent: str, data: str) needs { bhost.Host } {
     effect(jo([("t", jq("send")), ("to", jq("agent")), ("agent", jq(agent)), ("data", jq(data))]))
 }
 
+// Sends `data` to every connection that opened with `role` (the host keeps connections by role
+// as well as by agent).
+pub fn notify_role(role: str, data: str) needs { bhost.Host } {
+    effect(jo([("t", jq("send")), ("to", jq("role")), ("role", jq(role)), ("data", jq(data))]))
+}
+
 // Sends `data` on the connection the message came from.
 pub fn send_self(data: str) needs { bhost.Host } {
     effect(jo([("t", jq("send")), ("to", jq("self")), ("data", jq(data))]))
