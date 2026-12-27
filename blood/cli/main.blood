@@ -38,6 +38,7 @@ priv fn run(argv: [str]) -> u8
     if cmd == "restore" { return cmd_restore(rest)? }
     if cmd == "log" { return cmd_log(rest)? }
     if cmd == "pointers" { return cmd_pointers(rest)? }
+    if cmd == "verify" { return cmd_verify(rest)? }
     if cmd == "switch" { return cmd_switch(rest)? }
     if cmd == "remote" { return cmd_remote(rest)? }
     fail usage("unknown command $cmd\n\n${usage_text()}")

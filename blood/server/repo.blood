@@ -386,6 +386,10 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
         need_admin(caller)?
         return ok(approve(req_int(field(m, "pending"), "pending")?)?.json)
     }
+    if kind == "verify" {
+        need_admin(caller)?
+        return ok(verify()?)
+    }
     if kind == "gc" {
         need_admin(caller)?
         let grace: i64 = if field(m, "graceMs").is_none() { c.settings.gc_grace_ms } else { req_int(field(m, "graceMs"), "graceMs")? }

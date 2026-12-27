@@ -416,6 +416,57 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
     jo([("deleted", ji(doomed.len().to_i64())), ("kept", ji(kept)), ("freedBytes", ji(freed)), ("trees", ji(trees))])
 }
 
+// Every object a version, a tree or a pending integration still names, and for each the file it
+// belongs to (itself, or the manifest of the large file a chunk is part of). Reports those the
+// bucket lacks, so that someone who has the files can send them again (`borrow verify --repair`).
+pub fn verify() -> str needs { bhost.Host } fails { Need, Broken } {
+    let named: Set<str> = Set.new()
+    let order: Vec<str> = []
+    for r in sql("SELECT files FROM trees", [])? {
+        let files = Files.parse(r.text("files"))
+        for i in 0..files.len() {
+            let h = files.hash(i)
+            if named.insert(h.clone()) { order.push(h) }
+        }
+    }
+    for p in pendings_of("SELECT * FROM pending", [])? {
+        for part in parse_parts(p.parts) {
+            for i in 0..part.changes.len() {
+                if as_str(.Some(part.changes.values[i].clone())) is .Some(h) {
+                    if named.insert(h.clone()) { order.push(h) }
+                }
+            }
+        }
+    }
+    let s = store()?
+    let present: Set<str> = Set.new()
+    let manifests: Vec<str> = []
+    for o in s.list()? {
+        let _ = present.insert(o.hash.clone())
+        if o.encoding == MANIFEST && named.contains(o.hash) { manifests.push(o.hash.clone()) }
+    }
+    let missing: Vec<str> = []
+    let total: i64 = 0
+    for h in order {
+        total += 1
+        if !present.contains(h) { missing.push(jo([("hash", jq(h)), ("file", jq(h))])) }
+    }
+    let need = false
+    let chunks: i64 = 0
+    for m in manifests {
+        let got = try { s.get(m)? } catch { Need {} => { need = true; .None }, _ => ? }
+        let .Some(data) = got else { continue }
+        let .Some(list) = bcore.parse_manifest(data.view_of()) else { fail Broken { message: "manifest $m is malformed" } }
+        for c in list {
+            chunks += 1
+            if !present.contains(c.hash) { missing.push(jo([("hash", jq(c.hash)), ("file", jq(m))])) }
+        }
+    }
+    if need { fail Need {} }
+    log("verify", jo([("objects", ji(total)), ("chunks", ji(chunks)), ("missing", ji(missing.len().to_i64()))]))?
+    jo([("objects", ji(total)), ("chunks", ji(chunks)), ("missing", ja(missing.view_of()))])
+}
+
 // The chunks the manifests `hashes` name. Asks for all the manifests before waiting.
 priv fn chunks_of(s: Store, hashes: [str]) -> Vec<str> needs { bhost.Host } fails { Need, Broken } {
     let need = false

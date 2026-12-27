@@ -570,3 +570,64 @@ pub fn cmd_remote(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails {
     }
     fail usage("usage: borrow remote [set-url <repo-url>]")
 }
+
+// The objects the server's versions name that its bucket lacks: (hash, the file it belongs to).
+priv fn missing_objects(r: Remote) -> (u64, u64, Vec<(str, str)>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fail } {
+    let reply = call(r, "verify", std.json.object())?
+    if reply.status != 200 { fail refusal("verify", reply) }
+    let out: Vec<(str, str)> = []
+    if jget(reply.body, "missing") is .Some(.List { items }) {
+        for k in 0..items.len() {
+            out.push((jtext(items[k], "hash") ?? "", jtext(items[k], "file") ?? ""))
+        }
+    }
+    (jint(reply.body, "objects") ?? 0, jint(reply.body, "chunks") ?? 0, out)
+}
+
+pub fn cmd_verify(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, [], ["--repair"])?
+    if a.args.len() > 0 { fail usage("usage: borrow verify [--repair]") }
+    let w = Workdir.find(".")?
+    let r = Remote { role: "admin", ..Remote.of(w.state.url)? }
+    let (objects, chunks, missing) = missing_objects(r)?
+    say("checked $objects files and $chunks chunks that versions name")
+    if missing.len() == 0 {
+        say("nothing is missing")
+        return 0
+    }
+    say("${missing.len()} missing from the server:")
+    for m in missing { say("  ${m.0}") }
+    if !a.has("--repair") {
+        say("run `borrow verify --repair` to send the ones this working copy has")
+        return 1
+    }
+    // The content of each file a missing object belongs to, from the local copy of the objects or
+    // a file here that still has that content.
+    let here = std.OrderedMap.new<str, str>()
+    let scan = w.scan()?
+    scan.files.for_each { path, id => if !here.contains(id) { here.insert(id.clone(), path.clone()) } }
+    let files: Vec<str> = []
+    for m in missing { if !files.contains(m.1) { files.push(m.1.clone()) } }
+    let datas: Vec<Vec<u8>> = []
+    let lacking: u64 = 0
+    for f in files {
+        if w.cached(f) is .Some(data) {
+            datas.push(data)
+        } else if here.get_cloned(f) is .Some(path) {
+            if w.read(path)? is .Some(data) { datas.push(data) } else { lacking += 1 }
+        } else {
+            lacking += 1
+        }
+    }
+    let _ = r.put_all(datas.view_of())?
+    let (_, _, after) = missing_objects(r)?
+    if after.len() == 0 {
+        say("sent them again; nothing is missing now")
+        return 0
+    }
+    say("${after.len()} still missing; this working copy does not have the files they belong to ($lacking)")
+    1
+}
