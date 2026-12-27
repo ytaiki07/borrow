@@ -25,6 +25,12 @@ pub fn schema() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY AUTOINCREMENT, req TEXT UNIQUE, task TEXT NOT NULL UNIQUE, agent TEXT NOT NULL, targets TEXT NOT NULL, at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)",
+        // Indexes for the queries each message makes, so that they cost the rows they need and not
+        // the whole table.
+        "CREATE INDEX IF NOT EXISTS borrows_by_place ON borrows (pointer, path)",
+        "CREATE INDEX IF NOT EXISTS borrows_by_task ON borrows (task)",
+        "CREATE INDEX IF NOT EXISTS tasks_by_lease ON tasks (lease_until)",
+        "CREATE INDEX IF NOT EXISTS pending_by_task ON pending (task)",
     ]
 }
 
@@ -37,7 +43,7 @@ priv fn tables() -> Vec<str> {
 // run, in order, in the same attempt (so it happens whole or not at all). A database whose
 // version is newer than SCHEMA was written by a newer borrow; this one refuses it rather than
 // guess at tables it does not know.
-pub const SCHEMA: i64 = 3
+pub const SCHEMA: i64 = 4
 
 priv fn column_exists(table: str, column: str) -> bool needs { bhost.Host } fails { Broken } {
     exists("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [atext(table), atext(column)])?
@@ -59,6 +65,13 @@ priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
     if version == 3 {
         // Trees are kept as nodes that versions share, not whole.
         split_whole_trees()?
+        return
+    }
+    if version == 4 {
+        // Indexes on borrows, tasks and pending (see schema()).
+        for statement in schema() {
+            if statement.starts_with("CREATE INDEX") { exec(statement, [])? }
+        }
         return
     }
     fail Broken { message: "no migration to schema $version" }
@@ -129,6 +142,38 @@ pub fn Borrow.from_row(r: Row) -> Borrow {
 pub fn borrows_of(q: str, args: [Arg]) -> Vec<Borrow> needs { bhost.Host } fails { Broken } {
     let out: Vec<Borrow> = []
     for r in sql(q, args)? { out.push(Borrow.from_row(r)) }
+    out
+}
+
+// The paths whose borrows can cover `path`: the whole repository (""), each of its parents and
+// itself.
+pub fn covering_paths(path: str) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { out.push(path[0..i].clone()) }
+    }
+    if path != "" { out.push(path.clone()) }
+    out
+}
+
+// The borrows on `pointer` (all but `except`'s) whose path is one of `paths`, asked for in
+// batches, as SQLite takes only so many values at once.
+pub fn borrows_on(pointer: str, paths: [str], except: Option<str>, mut_only: bool) -> Vec<Borrow> needs { bhost.Host } fails { Broken } {
+    let out: Vec<Borrow> = []
+    let at: u64 = 0
+    while at < paths.len() {
+        let upto = if at + 90 < paths.len() { at + 90 } else { paths.len() }
+        let marks = ""
+        let args: Vec<Arg> = [atext(pointer), aopt_text(except), aopt_text(except)]
+        for k in at..upto {
+            if marks != "" { marks.push(", ") }
+            marks.push("?")
+            args.push(atext(paths[k]))
+        }
+        let kind = if mut_only { " AND kind = 'mut'" } else { "" }
+        for b in borrows_of("SELECT * FROM borrows WHERE pointer = ? AND (? IS NULL OR task != ?)$kind AND path IN ($marks) ORDER BY id", args.view_of())? { out.push(b.clone()) }
+        at = upto
+    }
     out
 }
 

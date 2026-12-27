@@ -76,6 +76,42 @@ function attempt(): Attempt {
   return current
 }
 
+// Objects read or stored lately, by key, as `get` and `head` answer them, up to CACHE_BYTES.
+// An object's key is its content's hash, so what is kept never goes out of date; it is dropped
+// when the object is deleted.
+const CACHE_BYTES = 64 * 1024 * 1024
+const objectCache = new Map<string, { get: Uint8Array; head: Uint8Array }>()
+let cacheBytes = 0
+
+function cached(key: string) {
+  const o = objectCache.get(key)
+  if (o) {
+    // Most recently used last.
+    objectCache.delete(key)
+    objectCache.set(key, o)
+  }
+  return o
+}
+
+function remember(key: string, get: Uint8Array, size: number, uploaded: number) {
+  if (get.length > CACHE_BYTES / 8) return
+  forget(key)
+  objectCache.set(key, { get, head: utf8(JSON.stringify({ size, uploaded })) })
+  cacheBytes += get.length
+  for (const [k, o] of objectCache) {
+    if (cacheBytes <= CACHE_BYTES) break
+    objectCache.delete(k)
+    cacheBytes -= o.get.length
+  }
+}
+
+function forget(key: string) {
+  const o = objectCache.get(key)
+  if (!o) return
+  objectCache.delete(key)
+  cacheBytes -= o.get.length
+}
+
 const view = (ptr: number, len: number) => new Uint8Array(instance!.memory.buffer, ptr >>> 0, len >>> 0)
 const text = (ptr: number, len: number) => decoder.decode(view(ptr, len))
 
@@ -107,7 +143,13 @@ const imports = {
         const got = a.answered.get(req)
         return got ? answer(a, got) : -2
       }
-      a.asked.set(req, JSON.parse(req))
+      const q = JSON.parse(req) as { op: string; key?: string; prefix?: string }
+      // Objects are named by their content, so one read before is still right: answered at once,
+      // without ending the attempt.
+      const known = q.key === undefined ? undefined : cached(q.key)
+      if (known && q.op === 'get') return answer(a, known.get)
+      if (known && q.op === 'head') return answer(a, known.head)
+      a.asked.set(req, q)
       return -1
     },
     bh_put(kp: number, kn: number, ep: number, en: number, dp: number, dn: number): number {
@@ -185,6 +227,10 @@ async function fulfil(io: Io, a: Attempt) {
     [...a.puts].map(async ([key, p]) => {
       await bucket!.put(key, p.data, p.encoding ? { customMetadata: { encoding: p.encoding } } : undefined)
       a.stored.add(key)
+      const got = new Uint8Array(p.data.length + 1)
+      got[0] = p.encoding === 'gzip' ? 1 : 0
+      got.set(p.data, 1)
+      remember(key, got, p.data.length, Date.now())
       a.answered.set(JSON.stringify({ op: 'head', key }), utf8(JSON.stringify({ size: p.data.length, uploaded: Date.now() })))
     }),
   )
@@ -201,6 +247,7 @@ async function fulfil(io: Io, a: Attempt) {
           got = new Uint8Array(data.length + 1)
           got[0] = o.customMetadata?.encoding === 'gzip' ? 1 : 0
           got.set(data, 1)
+          remember(q.key!, got, o.size, o.uploaded.getTime())
         }
       } else if (q.op === 'list') {
         const all: { key: string; size: number; uploaded: number; encoding: string }[] = []
@@ -268,6 +315,7 @@ export function settingsOf(vars: Record<string, string | null | undefined>): { s
 }
 
 export async function deleteObjects(bucket: R2Bucket, keys: string[]) {
+  for (const k of keys) forget(k)
   for (let i = 0; i < keys.length; i += 1000) await bucket.delete(keys.slice(i, i + 1000))
 }
 

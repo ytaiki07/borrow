@@ -473,10 +473,17 @@ pub struct Remap {
 // How the other tasks' borrows on `pointer` follow `changed`: line ranges move with the lines
 // around them, and are revoked when the lines inside change; `&` borrows become stale.
 pub fn remap_plan(pointer: str, changed: [Change], except: Option<str>) -> Vec<Remap> needs { bhost.Host } fails { Need, Broken } {
-    let others = borrows_of(
-        "SELECT * FROM borrows WHERE pointer = ? AND (? IS NULL OR task != ?)",
-        [atext(pointer), aopt_text(except), aopt_text(except)],
-    )?
+    let candidates: Vec<str> = []
+    let seen = std.Map.new<str, bool>()
+    for ch in changed {
+        for p in covering_paths(ch.path) {
+            if seen.get_cloned(p).is_none() {
+                let _ = seen.replace(p.clone(), true)
+                candidates.push(p.clone())
+            }
+        }
+    }
+    let others = borrows_on(pointer, candidates.view_of(), except, false)?
     let wanted: Vec<Option<str>> = []
     for b in others {
         if b.kind != "shared" && b.start.is_some() {
@@ -489,6 +496,8 @@ pub fn remap_plan(pointer: str, changed: [Change], except: Option<str>) -> Vec<R
         }
     }
     prefetch_objects(store()?, wanted.view_of())?
+    // Each changed file is diffed once, however many borrows follow its lines.
+    let diffs = std.Map.new<str, Vec<bcore.Hunk>>()
     let updates: Vec<Remap> = []
     for b in others {
         let touched = false
@@ -523,7 +532,9 @@ pub fn remap_plan(pointer: str, changed: [Change], except: Option<str>) -> Vec<R
             updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
             continue
         }
-        let .Some(m) = moved_range(bt.view_of(), at.view_of(), start, end) else {
+        if diffs.get_cloned(b.path).is_none() { let _ = diffs.replace(b.path.clone(), bcore.hunks_of(bt.view_of(), at.view_of())) }
+        let hs = diffs.get_cloned(b.path) ?? []
+        let .Some(m) = moved_in(hs.view_of(), start, end) else {
             updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
             continue
         }
