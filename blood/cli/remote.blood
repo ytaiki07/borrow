@@ -53,40 +53,82 @@ priv fn fetch_fail(what: str, e: http.ClientError) -> Fail {
     oops("$what: $e")
 }
 
-// Requests go out in groups, a few at a time on kept-alive connections; the client resends one
-// that failed in transit (see main.blood). A group stays small so that the bodies it holds do too.
-priv const GROUP: u64 = 32
-priv const IN_FLIGHT: u64 = 8
+// Objects go in batches, several batches at a time on kept-alive connections; the client resends
+// one that failed in transit (see main.blood). A batch stays under the server's limits (1,000
+// hashes to ask about, 256 objects, and its largest object's size in bytes) and small enough that
+// the bodies it holds do too.
+priv const ASK_BATCH: u64 = 1000
+priv const OBJECT_BATCH: u64 = 256
+priv const BATCH_BYTES: u64 = 4194304
+priv const IN_FLIGHT: u64 = 4
 
-priv fn Remote.object_url(r: Remote, hash: str) -> str {
-    "${r.address.url}/objects/$hash"
+priv fn Remote.batch_url(r: Remote, op: str) -> str {
+    "${r.address.url}/objects/$op"
+}
+
+priv fn hash_body(hashes: [str]) -> Vec<u8> {
+    let s = ""
+    for h in hashes {
+        s.push(h)
+        s.push("\n")
+    }
+    std.bytes.of_str(s)
 }
 
 // Downloads objects, checked against their hashes, in the order asked.
 priv fn Remote.fetch_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.Client } fails { Fail } {
-    let out: Vec<Vec<u8>> = []
-    let at: u64 = 0
-    while at < hashes.len() {
-        let upto = std.num.min<u64>(at + GROUP, hashes.len())
+    let got = std.Map.new<str, Vec<u8>>()
+    let todo: Vec<str> = []
+    for h in hashes { if !got.contains(h) && !todo.contains(h) { todo.push(h.clone()) } }
+    while todo.len() > 0 {
         let reqs: Vec<http.ClientRequest> = []
-        for i in at..upto {
-            reqs.push(with_extra(http.ClientRequest.get(r.object_url(hashes[i])).with_max_response_bytes(200_000_000), r)?)
+        let at: u64 = 0
+        while at < todo.len() && reqs.len() < IN_FLIGHT {
+            let upto = std.num.min<u64>(at + OBJECT_BATCH, todo.len())
+            reqs.push(with_extra(http.ClientRequest.post(r.batch_url("get")).with_bytes_body(hash_body(todo.view_of()[at..upto])).with_max_response_bytes(200_000_000), r)?)
+            at = upto
         }
         let results = http.Client.execute_all(reqs.view_of(), IN_FLIGHT)
+        let before = got.len()
         for k in 0..results.len() {
-            let hash = hashes[at + k].clone()
             let resp = match results[k].clone() {
                 .Ok(x) => x,
-                .Err(e) => fail fetch_fail("could not download ${hash[0..12]}", e),
+                .Err(e) => fail fetch_fail("could not download objects", e),
             }
-            if resp.status != 200 { fail oops("could not download ${hash[0..12]}: HTTP ${resp.status}") }
-            // A manifest is named by the file it joins into; get_all checks that file.
-            if sha256_hex(resp.body.view_of()) != hash && !bcore.is_manifest(resp.body.view_of()) { fail oops("the server sent content that does not match $hash") }
-            out.push(resp.body)
+            if resp.status != 200 { fail oops("could not download objects: HTTP ${resp.status}") }
+            let .Some(list) = read_frames(resp.body.view_of()) else { fail oops("the server sent a malformed batch of objects") }
+            for (hash, body) in list {
+                // A manifest is named by the file it joins into; get_all checks that file.
+                if sha256_hex(body.view_of()) != hash && !bcore.is_manifest(body.view_of()) { fail oops("the server sent content that does not match $hash") }
+                let _ = got.replace(hash.clone(), body.clone())
+            }
         }
-        at = upto
+        // The server leaves out what does not fit in one answer, and what it does not have.
+        let rest: Vec<str> = []
+        for h in todo { if !got.contains(h) { rest.push(h.clone()) } }
+        if got.len() == before { fail oops("the server does not have ${rest[0][0..12]}") }
+        todo = rest
     }
+    let out: Vec<Vec<u8>> = []
+    for h in hashes { out.push(got.get_cloned(h) ?? []) }
     out
+}
+
+priv fn read_frames(data: [u8]) -> Option<Vec<(str, Vec<u8>)>> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let nl = at
+        while nl < data.len() && data[nl] != '\n' { nl += 1 }
+        if nl == data.len() || nl - at < 66 { return .None }
+        let head = try { std.bytes.to_str(data[at..nl])? } catch { _ => return .None }
+        let size = try { std.num.parse_u64(head[65..head.len()])? } catch { _ => return .None }
+        let start = nl + 1
+        if size > data.len() - start { return .None }
+        out.push((head[0..64].clone(), data[start..start + size].to_vec()))
+        at = start + size
+    }
+    .Some(out)
 }
 
 // The contents of files, in the order asked: each one object, or for a large file the chunks its
@@ -135,21 +177,31 @@ pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails {
 
 // Which of `hashes` the server already has.
 priv fn Remote.have_all(r: Remote, hashes: [str]) -> Vec<bool> needs { http.Client } fails { Fail } {
-    let out: Vec<bool> = []
+    let reqs: Vec<http.ClientRequest> = []
     let at: u64 = 0
     while at < hashes.len() {
-        let upto = std.num.min<u64>(at + GROUP, hashes.len())
-        let reqs: Vec<http.ClientRequest> = []
-        for i in at..upto { reqs.push(with_extra(http.ClientRequest.head(r.object_url(hashes[i])), r)?) }
-        let results = http.Client.execute_all(reqs.view_of(), IN_FLIGHT)
-        for k in 0..results.len() {
-            match results[k].clone() {
-                .Ok(resp) => out.push(resp.status == 200),
-                .Err(e) => fail fetch_fail("could not ask for ${hashes[at + k][0..12]}", e),
-            }
-        }
+        let upto = std.num.min<u64>(at + ASK_BATCH, hashes.len())
+        reqs.push(with_extra(http.ClientRequest.post(r.batch_url("have")).with_bytes_body(hash_body(hashes[at..upto])), r)?)
         at = upto
     }
+    let missing = Set.new<str>()
+    for result in http.Client.execute_all(reqs.view_of(), IN_FLIGHT) {
+        let resp = match result {
+            .Ok(x) => x,
+            .Err(e) => fail fetch_fail("could not ask which objects the server has", e),
+        }
+        if resp.status != 200 { fail oops("could not ask which objects the server has: HTTP ${resp.status}") }
+        let text = try { std.bytes.to_str(resp.body.view_of())? } catch { _ => fail oops("the server answered which objects it has with something that is not text") }
+        let .Some(v) = jparse(text) else { fail oops("the server answered which objects it has with something that is not JSON") }
+        let .Some(list) = jget(v, "missing") else { fail oops("the server did not say which objects it lacks") }
+        if list is .List { items } {
+            for i in 0..items.len() {
+                if items.get(i).clone() is .Str { value } { let _ = missing.insert(value.clone()) }
+            }
+        }
+    }
+    let out: Vec<bool> = []
+    for h in hashes { out.push(!missing.contains(h)) }
     out
 }
 
@@ -162,24 +214,33 @@ priv struct Piece {
 }
 
 priv fn Remote.upload_all(r: Remote, files: [Vec<u8>], pieces: [Piece]) needs { http.Client } fails { Fail } {
-    let at: u64 = 0
-    while at < pieces.len() {
-        let upto = std.num.min<u64>(at + GROUP, pieces.len())
-        let reqs: Vec<http.ClientRequest> = []
-        for i in at..upto {
-            let p = pieces[i]
-            let body = files[p.file].view_of()[p.start..p.end].to_vec()
-            reqs.push(with_extra(http.ClientRequest.put(r.object_url(p.hash)).with_bytes_body(body), r)?)
+    let bodies: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    let count: u64 = 0
+    for p in pieces {
+        let size = p.end - p.start
+        if count > 0 && (count == OBJECT_BATCH || cur.len() + size > BATCH_BYTES) {
+            bodies.push(cur)
+            cur = []
+            count = 0
         }
-        let results = http.Client.execute_all(reqs.view_of(), IN_FLIGHT)
-        for k in 0..results.len() {
-            let p = pieces[at + k]
-            let resp = match results[k].clone() {
+        cur.push_bytes(std.bytes.of_str("${p.hash} $size\n").view_of())
+        cur.push_bytes(files[p.file].view_of()[p.start..p.end])
+        count += 1
+    }
+    if count > 0 { bodies.push(cur) }
+    let at: u64 = 0
+    while at < bodies.len() {
+        let upto = std.num.min<u64>(at + IN_FLIGHT, bodies.len())
+        let reqs: Vec<http.ClientRequest> = []
+        for i in at..upto { reqs.push(with_extra(http.ClientRequest.post(r.batch_url("put")).with_bytes_body(bodies[i].clone()), r)?) }
+        for result in http.Client.execute_all(reqs.view_of(), IN_FLIGHT) {
+            let resp = match result {
                 .Ok(x) => x,
-                .Err(e) => fail fetch_fail("could not upload ${p.hash[0..12]}", e),
+                .Err(e) => fail fetch_fail("could not upload objects", e),
             }
-            if resp.status == 413 { fail oops("a file is larger than the server accepts (${p.end - p.start} bytes)") }
-            if resp.status != 200 { fail oops("could not upload ${p.hash[0..12]}: HTTP ${resp.status}") }
+            if resp.status == 413 { fail oops("a file is larger than the server accepts") }
+            if resp.status != 200 { fail oops("could not upload objects: HTTP ${resp.status}") }
         }
         at = upto
     }
@@ -289,7 +350,9 @@ pub fn Session.open(r: Remote) -> Session
 
 pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let Session { conn, next: _, prefix: _, events: _ } = move s
-    http.WsConn.close(move conn, http.WsClose.normal(), 1000)
+    // The server needs only the close frame; a host that never answers it must not hold up every
+    // command for long.
+    http.WsConn.close(move conn, http.WsClose.normal(), 100)
 }
 
 // The next message from the server, or none when `ms` pass first.

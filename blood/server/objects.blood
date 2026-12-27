@@ -121,6 +121,32 @@ pub fn Store.missing(s: Store, hashes: [str]) -> Vec<str> needs { bhost.Host } f
     out
 }
 
+// Stores an object the caller has found missing, checked and named already.
+pub fn Store.put_new(s: Store, data: [u8], hash: str) needs { bhost.Host } {
+    if bcore.is_manifest(data) {
+        put_object(s.key(hash), MANIFEST, data)
+        return
+    }
+    let packed = std.compress.gzip.compress(data)
+    if packed.len() < data.len() {
+        put_object(s.key(hash), GZIP, packed.view_of())
+    } else {
+        put_object(s.key(hash), "", data)
+    }
+}
+
+// The bytes of each of `hashes`, asked for together so that one round trip answers them all.
+pub fn Store.get_all(s: Store, hashes: [str]) -> Vec<Option<Vec<u8>>> needs { bhost.Host } fails { Need, Broken } {
+    let need = false
+    let out: Vec<Option<Vec<u8>>> = []
+    for h in hashes {
+        let got = try { s.get(h)? } catch { Need {} => { need = true; .None }, _ => ? }
+        out.push(got)
+    }
+    if need { fail Need {} }
+    out
+}
+
 // The bytes of an object, checked against its hash; .None when there is no such object.
 pub fn Store.get(s: Store, hash: str) -> Option<Vec<u8>> needs { bhost.Host } fails { Need, Broken } {
     // The host answers one byte for the encoding (1 for gzip) and then the stored bytes.

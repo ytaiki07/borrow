@@ -34,6 +34,7 @@ Call `bw_init` inside one transaction. The SQLite schema has a version (`schema`
 
 - `main.ts`: passes HTTP requests to `bw_fetch` and forwards WebSocket requests to the repository
 - `durable.ts`: one repository. It holds the SQLite database, the connections and the alarm, and calls `bw_init`, `bw_admit`, `bw_message` and `bw_alarm`
+- A host should answer a client's WebSocket close frame (as `durable.ts` does in `webSocketClose`); the command waits up to 100 ms for that answer when it disconnects
 - `host.ts`: rerunning attempts (`drive`), fetching what was asked for (`fulfil`), and what to do afterwards
 
 Stop reading a request body one byte past `MAX_OBJECT_BYTES` and pass that on (`bodyUpTo` in `main.ts`). Reading a body without `Content-Length` whole can use up memory.
@@ -116,6 +117,9 @@ HTTP carries only file contents; everything else is messages on a WebSocket to t
 | `PUT /repos/<name>/objects/<sha256>` | Store an object. Refused if the hash does not match. A manifest is refused with `409` `missing-chunk` until every chunk it names is stored |
 | `HEAD /repos/<name>/objects/<sha256>` | `200` if stored, `404` if not (the command uses this to skip chunks the server has) |
 | `GET /repos/<name>/objects/<sha256>` | Fetch an object, checked against its hash on every read. A manifest comes back as it is; fetch its chunks in order and join them |
+| `POST /repos/<name>/objects/have` | Body: hashes, one per line (up to 1,000). Answers `{ missing: [...] }` |
+| `POST /repos/<name>/objects/get` | Body: hashes, one per line (up to 256). Answers the objects framed as `<sha256> <size>\n` and the bytes, as many as fit in `MAX_OBJECT_BYTES` (at least one); ask again for the rest. Objects the server lacks are left out |
+| `POST /repos/<name>/objects/put` | Body: up to 256 framed objects, `MAX_OBJECT_BYTES` in all. Every one is checked before any is stored; a manifest's chunks may come in the same batch. The command sends and fetches through these three |
 | `GET /repos/<name>` | Connect a WebSocket (needs `borrow-name`; without `Upgrade: websocket`, `426`). Names are 1–128 letters, digits and `._-`, not starting with `.` |
 
 A repository is created by its first `init`. On the connection you send JSON and get `{ type: 'reply', req, status, body }` back. `status` uses HTTP numbers (`200` done, `202` waiting, `400` malformed, `403` role not enough, `404` not found, `409` refused).

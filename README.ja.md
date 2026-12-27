@@ -34,6 +34,7 @@
 
 - `main.ts`：HTTP の要求を `bw_fetch` に渡し、WebSocket の要求をリポジトリに転送する
 - `durable.ts`：1 つのリポジトリ。SQLite・接続・alarm を持ち、`bw_init`・`bw_admit`・`bw_message`・`bw_alarm` を呼ぶ
+- ホストは、クライアントの WebSocket の close フレームに答えるとよい（`durable.ts` は `webSocketClose` で答える）。コマンドは切るときにその答えを 100 ms まで待つ
 - `host.ts`：試みのやり直し（`drive`）、求められた中身を取ってくるところ（`fulfil`）、終わったあとにすること
 
 要求の本体は `MAX_OBJECT_BYTES` を 1 バイト超えたところで読むのをやめて渡すこと（`main.ts` の `bodyUpTo`）。`Content-Length` のない本体をまるごと読むと、そこでメモリを使い切りうる。
@@ -116,6 +117,9 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `PUT /repos/<名前>/objects/<sha256>` | 中身を置く。ハッシュが合わなければ断る。マニフェストは、名前を挙げたチャンクがすべて置かれていないと `409` の `missing-chunk` |
 | `HEAD /repos/<名前>/objects/<sha256>` | 置かれていれば `200`、なければ `404`（コマンドはこれで、もうあるチャンクを送らない） |
 | `GET /repos/<名前>/objects/<sha256>` | 中身を取る。読むたびにハッシュを確かめる。マニフェストはそのまま返すので、チャンクを順に取ってつなぐ |
+| `POST /repos/<名前>/objects/have` | 本文はハッシュを 1 行に 1 つ（1,000 まで）。`{ missing: [...] }` を返す |
+| `POST /repos/<名前>/objects/get` | 本文はハッシュを 1 行に 1 つ（256 まで）。中身を `<sha256> <大きさ>\n` とバイト列の並びで、`MAX_OBJECT_BYTES` に収まるだけ（少なくとも 1 つ）返す。残りはもう一度聞く。サーバーにないものは抜ける |
+| `POST /repos/<名前>/objects/put` | 本文は同じ形の中身を 256 まで、合わせて `MAX_OBJECT_BYTES` まで。どれかを置く前にすべて確かめる。マニフェストのチャンクは同じまとめの中にあってよい。コマンドはこの 3 つで送受信する |
 | `GET /repos/<名前>` | WebSocket につなぐ（`borrow-name` が要る。`Upgrade: websocket` がないと `426`）。名前は英数字と `._-` の 1〜128 文字で、`.` では始まらない |
 
 リポジトリは最初の `init` で作られる。接続の上では JSON を送り、`{ type: 'reply', req, status, body }` が返る。`status` は HTTP と同じ番号（`200` 成功、`202` 待ち、`400` 形の誤り、`403` 役割が足りない、`404` ない、`409` 断られた）。
