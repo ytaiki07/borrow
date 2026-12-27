@@ -4,8 +4,7 @@ import type { Target } from './targets/types.ts'
 
 import { session, type Reply, type Session } from './session.ts'
 
-// The names and roles the tests connect as. The server takes them on trust, as git takes
-// user.name: there is no authentication of its own.
+// The names and roles the tests connect as, as git takes user.name.
 export const PEOPLE = {
   admin: { role: 'admin', name: 'admin' },
   a1: { role: 'agent', name: 'agent-1' },

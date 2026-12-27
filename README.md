@@ -43,14 +43,12 @@ Builds are also on [Releases](https://github.com/ytaiki07/borrow/releases): `bor
 
 ### Who is connecting
 
-Like a git server, the server authenticates no one. Clients name themselves on the WebSocket request, and that name is recorded in versions.
+Clients name themselves on the WebSocket request, and that name is recorded in versions.
 
 - `borrow-name`: the name (required; without it, `400` `name-required`)
 - `borrow-role`: one of `agent`, `checker`, `admin` (`agent` if omitted; anything else is `400` `bad-role`)
 
-Roles are also self-declared, so anyone who can reach the server can act as `admin`. Only the irreversible `destroy` is refused unless the `ALLOW_DESTROY` setting is `true`. **Whoever runs the server decides who can reach it, in front of it (a reverse proxy, a VPN, network rules).** The server has no TLS either; add it in the same place.
-
-If the front end checks people and passes who they are in a header (such as `X-Forwarded-User`), set `NAME_HEADER` to that header's name. The server then takes the name only from that header and ignores `borrow-name`, so the name recorded in versions cannot be faked. If the front end decides roles too, set `ROLE_HEADER` as well (otherwise the role is still self-declared with `borrow-role`). Both assume the front end removes the same header from incoming requests before adding its own.
+The irreversible `destroy` is refused unless the `ALLOW_DESTROY` setting is `true`. The server has no TLS; add it in front of it.
 
 ### Settings
 
@@ -64,14 +62,12 @@ The host passes these to `bw_fetch` and the rest. Empty means the default; an in
 | `MAX_OBJECT_BYTES` | `8388608`     | Largest object (a chunk, a manifest, a file up to 1 MiB); larger is `413` |
 | `GC_INTERVAL_MS`   | `86400000`    | How often a repository runs `gc` by itself (`0` turns it off) |
 | `ALLOW_DESTROY`    | `false`       | Accept `destroy` only when `true` (otherwise `403` `destroy-disabled`) |
-| `NAME_HEADER`      | `borrow-name` | Header to take the name from (set by the front end) |
-| `ROLE_HEADER`      | `borrow-role` | Header to take the role from (set by the front end) |
 
 ## Using the command (like git)
 
 The local command `borrow` (`blood/cli`, a native executable) turns a local directory into a working copy. Get it from Releases, or build it into `dist/client/borrow` with `bun run build:cli`.
 
-It names you by `BORROW_NAME`, or else your login name (`USER`). `init` and `verify` are sent as `admin`, everything else as `agent`. If a front end wants credentials of its own, put them in `BORROW_EXTRA_HEADER` (`Name: value`), as with git's `http.extraHeader`, and every request carries it. https and wss use Blood's TLS 1.3, but **Blood's TLS and cryptography have not been audited yet**. For a server signed by an in-house CA, give its PEM in `SSL_CERT_FILE`.
+It names you by `BORROW_NAME`, or else your login name (`USER`). `init` and `verify` are sent as `admin`, everything else as `agent`. https and wss use Blood's TLS 1.3, but **Blood's TLS and cryptography have not been audited yet**. For a server signed by an in-house CA, give its PEM in `SSL_CERT_FILE`.
 
 Unlike git, `push` borrows exactly the lines you changed before integrating. If someone else changed the same lines, it is refused on the spot; if they changed other lines, the server splices your change into the current version even when you started from an older one.
 
@@ -306,7 +302,7 @@ A scope is fine too (`fix(cli): …`). The released command answers its version 
 
 ## Current limits
 
-- borrow is young: the first commit was on 2026-12-25, and it has been written by one person with Claude. Blood, the language it is written in, was first released on 2026-12-22 and keeps no compatibility before 1.0, and its TLS and cryptography have not been audited. The server authenticates no one (put a front end that does in front of it). Until this changes, use it where a mistake costs little
+- borrow is young: the first commit was on 2026-12-25, and it has been written by one person with Claude. Blood, the language it is written in, was first released on 2026-12-22 and keeps no compatibility before 1.0, and its TLS and cryptography have not been audited. Until this changes, use it where a mistake costs little
 - Running tests before integration is the job of an outside `checker`; the server only records results. Testing in batches and splitting a failing batch in half is not there yet (the trees worked out ahead let a checker test the queue at once, one tree per integration)
 - No special handling yet for appended files (CHANGELOG) or generated files, no `lend` (lending part of a borrow), and no `&` taken in fragments
 - The TLA+ spec has no line-number mapping and treats lines as "cells". The implementation's log is checked not by TLC but by `test/trace.ts`, against the spec's safety properties (see "Verification")

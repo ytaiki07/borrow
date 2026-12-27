@@ -1,9 +1,8 @@
-import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 
 import { netTarget } from '../targets/net.ts'
-import { buildServer, cli, start, tempDir } from './server.ts'
+import { buildServer, start, tempDir } from './server.ts'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => {
@@ -39,11 +38,6 @@ describe('a server whose settings are wrong', () => {
     expect(await health(s.url)).toEqual({ status: 500, body: { reason: 'misconfigured', error: 'LEASE_MS must be a whole number, not "soon"' } })
   })
 
-  test('with a header setting that is not a header name, answers that it is misconfigured', async () => {
-    const s = await server(await dir(), { server: await built({ NAME_HEADER: 'x user' }) })
-    expect(await health(s.url)).toEqual({ status: 500, body: { reason: 'misconfigured', error: 'NAME_HEADER must be a header name, not "x user"' } })
-  })
-
   test('with a limit on objects, refuses an object larger than it', async () => {
     const data = await dir()
     const s = await server(data, { server: await built({ MAX_OBJECT_BYTES: '1024' }) })
@@ -74,7 +68,6 @@ async function ask(url: string, path: string, headers: Record<string, string>, m
   return r as { status: number; body: any }
 }
 
-const version = async (url: string, path: string, headers: Record<string, string>, n: number) => (await ask(url, path, headers, { type: 'version', version: n })).body
 
 describe('a server that does not allow destroy', () => {
   test('refuses destroy even from an admin, and leaves the repository as it was', async () => {
@@ -84,28 +77,5 @@ describe('a server that does not allow destroy', () => {
     const r = await ask(s.url, '/repos/p', admin, { type: 'destroy', confirm: 'destroy' })
     expect([r.status, r.body.reason]).toEqual([403, 'destroy-disabled'])
     expect((await ask(s.url, '/repos/p', admin, { type: 'pointer', pointer: 'main' })).status).toBe(200)
-  })
-})
-
-describe('a server behind a proxy that says who people are', () => {
-  test('takes the name from NAME_HEADER alone, and borrow-name no longer names anyone', async () => {
-    const data = await dir()
-    const s = await server(data, { server: await built({ NAME_HEADER: 'x-forwarded-user' }) })
-    const t = netTarget(s.url, data)
-    expect((await t.socket('/repos/p', { 'borrow-name': 'mallory' })).status).toBe(400)
-    const d = await dir()
-    const env = { BORROW_NAME: 'mallory', BORROW_EXTRA_HEADER: 'X-Forwarded-User: carol' }
-    await writeFile(join(d, 'a.txt'), 'a\n')
-    expect((await cli(d, ['init', `${s.url}/repos/p`], env)).code).toBe(0)
-    await writeFile(join(d, 'a.txt'), 'b\n')
-    expect((await cli(d, ['push'], env)).code).toBe(0)
-    expect((await version(s.url, '/repos/p', { 'x-forwarded-user': 'dave' }, 2)).agent).toBe('carol')
-  })
-
-  test('takes the role from ROLE_HEADER alone, so asking for admin with borrow-role does not make anyone admin', async () => {
-    const s = await server(await dir(), { server: await built({ NAME_HEADER: 'x-forwarded-user', ROLE_HEADER: 'x-forwarded-role' }) })
-    const r = await cli(await dir(), ['init', `${s.url}/repos/p`], { BORROW_NAME: 'mallory', BORROW_EXTRA_HEADER: 'x-forwarded-user: carol' })
-    expect(r.code).toBe(1)
-    expect(r.output).toContain('the role is not allowed')
   })
 })

@@ -23,7 +23,6 @@ pub const COMMANDS: [(str, str, str); 15] = [
 
 pub const ENVIRONMENT: str = "environment:
   BORROW_NAME          the name you work under (else the login name, USER)
-  BORROW_EXTRA_HEADER  \"Name: value\" to send with every request, for a proxy in front of the server
   SSL_CERT_FILE        a PEM file of trust roots to use instead of the system's"
 
 pub fn usage_text() -> str {

@@ -22,11 +22,9 @@ export interface Env {
   MAX_OBJECT_BYTES?: string | null
   GC_INTERVAL_MS?: string | null
   ALLOW_DESTROY?: string | null
-  NAME_HEADER?: string | null
-  ROLE_HEADER?: string | null
 }
 
-const VARS = ['LEASE_MS', 'MAX_BORROW_MS', 'GC_GRACE_MS', 'MAX_OBJECT_BYTES', 'GC_INTERVAL_MS', 'NAME_HEADER', 'ROLE_HEADER', 'ALLOW_DESTROY'] as const
+const VARS = ['LEASE_MS', 'MAX_BORROW_MS', 'GC_GRACE_MS', 'MAX_OBJECT_BYTES', 'GC_INTERVAL_MS', 'ALLOW_DESTROY'] as const
 
 export interface Exports {
   memory: WebAssembly.Memory
