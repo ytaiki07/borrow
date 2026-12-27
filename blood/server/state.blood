@@ -432,7 +432,7 @@ pub fn destroy() -> str needs { bhost.Host } fails { Need, Broken } {
     for o in s.list()? { all.push(o.hash.clone()) }
     effect(jo([("t", jq("alarm")), ("at", "null")]))
     for table in tables() { exec("DROP TABLE IF EXISTS \"$table\"", [])? }
-    create_schema()?
+    prepare_schema()?
     exec("INSERT INTO meta (key, value) VALUES ('name', ?)", [atext(s.repo)])?
     s.delete(all.view_of())
     // Every connection hears that the repository is gone; all but the sender are closed.
