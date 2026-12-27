@@ -58,14 +58,38 @@ pub fn moved_range(before: [u8], after: [u8], start: i64, end: i64) -> Option<(i
 }
 
 // The rows a borrow of `targets` would insert, or a refusal.
+// Each pointer's version and each version's files, read once however many targets name them.
+priv struct Trees {
+    versions: std.Map<str, i64>,
+    at: std.Map<i64, u64>,
+    files: Vec<Files>,
+}
+
+priv fn Trees.version(mut t: Trees, pointer: str) -> i64 needs { bhost.Host } fails { Refusal, Broken } {
+    if t.versions.get_cloned(pointer) is .Some(v) { return v }
+    let v = pointer_version(pointer)?
+    let _ = t.versions.replace(pointer.clone(), v)
+    v
+}
+
+priv fn Trees.of(mut t: Trees, version: i64) -> u64 needs { bhost.Host } fails { Refusal, Broken } {
+    if t.at.get_cloned(version) is .Some(k) { return k }
+    t.files.push(files_of(version)?)
+    let k = t.files.len() - 1
+    let _ = t.at.replace(version, k)
+    k
+}
+
 pub fn resolve(task: str, agent: str, kind: str, targets: [Resolved]) -> Vec<Borrow> needs { bhost.Host } fails { Refusal, Need, Broken } {
     let rows: Vec<Borrow> = []
+    let trees = Trees { versions: std.Map.new<str, i64>(), at: std.Map.new<i64, u64>(), files: [] }
     for t in targets {
-        let current = pointer_version(t.pointer)?
+        let current = trees.version(t.pointer)?
         let base = t.base ?? current
         let path = bcore.region_path(t.reg) ?? ""
         let lines = bcore.region_lines(t.reg)
-        let base_files = files_of(base)?
+        let bk = trees.of(base)?
+        let ck = trees.of(current)?
         let row = Borrow {
             id: 0,
             task: task.clone(),
@@ -84,7 +108,7 @@ pub fn resolve(task: str, agent: str, kind: str, targets: [Resolved]) -> Vec<Bor
             stale: 0,
         }
         if kind == "shared" {
-            rows.push(Borrow { blob: base_files.get(path), ..row })
+            rows.push(Borrow { blob: trees.files[bk].get(path), ..row })
             continue
         }
         if frozen(t.pointer)? is .Some(f) {
@@ -98,14 +122,14 @@ pub fn resolve(task: str, agent: str, kind: str, targets: [Resolved]) -> Vec<Bor
         }
         let .Some(l) = lines else {
             if base != current {
-                if base_files.get(path) != files_of(current)?.get(path) { fail stale_base(t) }
+                if trees.files[bk].get(path) != trees.files[ck].get(path) { fail stale_base(t) }
             }
             rows.push(row)
             continue
         }
-        let cur_hash: Option<str> = if base != current { files_of(current)?.get(path) } else { .None }
-        prefetch_objects(store()?, [base_files.get(path), cur_hash])?
-        let .Some(base_text) = text_of(base_files.get(path))? else {
+        let cur_hash: Option<str> = if base != current { trees.files[ck].get(path) } else { .None }
+        prefetch_objects(store()?, [trees.files[bk].get(path), cur_hash])?
+        let .Some(base_text) = text_of(trees.files[bk].get(path))? else {
             fail refuse_with(409, "not-lineable", jo([("pointer", jq(t.pointer)), ("path", jq(path))]))
         }
         let bstart = l.start.to_i64()
@@ -115,16 +139,19 @@ pub fn resolve(task: str, agent: str, kind: str, targets: [Resolved]) -> Vec<Bor
         }
         let cur: (i64, i64) = (bstart, bend)
         if base != current {
-            let .Some(cur_text) = text_of(files_of(current)?.get(path))? else { fail stale_base(t) }
+            let .Some(cur_text) = text_of(trees.files[ck].get(path))? else { fail stale_base(t) }
             let .Some(m) = moved_range(base_text.view_of(), cur_text.view_of(), bstart, bend) else { fail stale_base(t) }
             cur = m
         }
         rows.push(Borrow { start: .Some(cur.0), end: .Some(cur.1), bstart: .Some(bstart), bend: .Some(bend), ..row })
     }
     if kind == "mut" {
+        let regions: Vec<str> = []
+        for r in rows { regions.push(region_of(r)) }
+        let ix = bcore.RegionIndex.of(regions.view_of())
         for i in 0..rows.len() {
-            for j in 0..i {
-                if rows[j].pointer == rows[i].pointer && bcore.overlaps(region_of(rows[j]), region_of(rows[i])) {
+            for j in ix.near(regions[i]) {
+                if j < i && rows[j].pointer == rows[i].pointer && bcore.overlaps(regions[j], regions[i]) {
                     fail refuse(400, "overlapping-targets")
                 }
             }
@@ -157,10 +184,14 @@ priv fn wait_graph() -> Vec<Waiting> needs { bhost.Host } fails { Need, Broken }
 priv fn blockers_of(task: str, rows: [Borrow], earlier: [Waiting]) -> Vec<Blocker> needs { bhost.Host } fails { Broken } {
     let out: Vec<Blocker> = []
     let held = borrows_of("SELECT * FROM borrows WHERE kind = 'mut' AND task != ?", [atext(task)])?
+    let held_regions: Vec<str> = []
+    for h in held { held_regions.push(region_of(h)) }
+    let ix = bcore.RegionIndex.of(held_regions.view_of())
     for r in rows {
         let rg = region_of(r)
-        for h in held {
-            if h.pointer == r.pointer && bcore.overlaps(region_of(h), rg) {
+        for k in ix.near(rg) {
+            let h = held[k]
+            if h.pointer == r.pointer && bcore.overlaps(held_regions[k], rg) {
                 out.push(Blocker { pointer: h.pointer.clone(), reg: region_of(h), task: h.task.clone(), agent: h.agent.clone(), waiting: false })
             }
         }

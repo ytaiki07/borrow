@@ -180,6 +180,93 @@ pub fn overlaps(a: str, b: str) -> bool {
     region_overlaps(x, y)
 }
 
+// Finds, among many regions, the few that can overlap or cover a given one, so that checking a
+// borrow of thousands of files against thousands of others is not a check of every pair. Two
+// regions can only overlap when one's path covers the other's (or one does not parse), so the
+// index answers the regions whose path is the asked path, an ancestor of it or under it. Callers
+// still check each candidate with `overlaps` or `covers`.
+pub struct RegionIndex {
+    // The distinct paths, in byte order, and the regions at each.
+    sorted: Vec<str>,
+    at: std.Map<str, Vec<u64>>,
+    // Regions that do not parse, which may overlap anything.
+    odd: Vec<u64>,
+    count: u64,
+}
+
+pub fn RegionIndex.of(regions: [str]) -> RegionIndex {
+    let at = std.Map.new<str, Vec<u64>>()
+    let odd: Vec<u64> = []
+    let sorted: Vec<str> = []
+    for i in 0..regions.len() {
+        let .Some(r) = parse_region(regions[i]) else {
+            odd.push(i)
+            continue
+        }
+        if !at.contains(r.path) { sorted.push(r.path.clone()) }
+        at.push_entry(r.path.clone(), i)
+    }
+    sorted.sort_by { (x: str, y: str) -> std.Ordering => x.cmp(y) }
+    RegionIndex { sorted, at, odd, count: regions.len() }
+}
+
+priv fn RegionIndex.take(ix: RegionIndex, path: str, mut out: Vec<u64>) {
+    if ix.at.get_cloned(path) is .Some(list) { for i in list { out.push(i) } }
+}
+
+// The positions, in order, of the indexed regions that may overlap or cover `reg`, or be covered
+// by it.
+pub fn RegionIndex.near(ix: RegionIndex, reg: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(r) = parse_region(reg) else {
+        for i in 0..ix.count { out.push(i) }
+        return out
+    }
+    for i in ix.odd { out.push(i) }
+    if r.path == "" {
+        for p in ix.sorted { ix.take(p, mut out) }
+    } else {
+        // Ancestors, the root among them, and the path itself.
+        ix.take("", mut out)
+        let i: u64 = 0
+        while i <= r.path.len() {
+            if i == r.path.len() || r.path.byte(i) == '/' { ix.take(r.path[0..i].clone(), mut out) }
+            i = i + 1
+        }
+        // Everything under it: in byte order, the paths that start with "<path>/" come together.
+        let under = "${r.path}/"
+        let lo: u64 = 0
+        let hi = ix.sorted.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if ix.sorted[mid].cmp(under) == std.Ordering.Less { lo = mid + 1 } else { hi = mid }
+        }
+        while lo < ix.sorted.len() && ix.sorted[lo].starts_with(under) {
+            ix.take(ix.sorted[lo].clone(), mut out)
+            lo = lo + 1
+        }
+    }
+    out.sort_by { (x: u64, y: u64) -> std.Ordering => x.cmp(y) }
+    out
+}
+
+test "the region index finds every region that overlaps or covers, and few others" {
+    let regions: Vec<str> = []
+    for p in ["", "a", "a/b", "a/b/c", "a/bc", "ab", "b", "a/b#L1-3", "a/b#L5-6", "a/b/c#L2", "/bad", "z/y/x"] { regions.push(p.clone()) }
+    let ix = RegionIndex.of(regions.view_of())
+    let asks: Vec<str> = []
+    for p in ["", "a", "a/b", "a/b#L2", "a/b/c/d", "ab", "b/x", "q", "a//b", "z"] { asks.push(p.clone()) }
+    for q in asks {
+        let near = ix.near(q)
+        for i in 0..regions.len() {
+            let needed = overlaps(regions[i], q) || covers(regions[i], q) || covers(q, regions[i])
+            if needed { assert(near.contains(i)) }
+        }
+    }
+    assert(!ix.near("ab").contains(1))
+    assert(!ix.near("a/bc").contains(2))
+}
+
 test "regions normalize and reject what is not a region" {
     assert normalize_region("src/") == .Some("src")
     assert normalize_region(".") == .Some("")
