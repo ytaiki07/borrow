@@ -45,7 +45,7 @@ describe('the client refuses what it cannot do', () => {
     const d = await dir()
     expect(await cli(d, ['--version'], agent)).toMatchObject({ code: 0, output: 'borrow 0.1.0\n' })
     const all = await cli(d, ['help'], agent)
-    expect([all.code, all.output.includes('BORROW_EXTRA_HEADER')]).toEqual([0, true])
+    expect([all.code, all.output.includes('BORROW_NAME')]).toEqual([0, true])
     for (const args of [['help', 'push'], ['push', '--help']]) {
       const r = await cli(d, args, agent)
       expect(r.code).toBe(0)
@@ -61,12 +61,6 @@ describe('the client refuses what it cannot do', () => {
     const r = await cli(d, ['clone', 'http://127.0.0.1:1/repos/a'], {})
     expect(r.code).toBe(1)
     expect(r.output).toContain('set BORROW_NAME')
-  })
-
-  test('a BORROW_EXTRA_HEADER that is not "Name: value" stops the command before anything is sent', async () => {
-    const r = await cli(await dir(), ['clone', 'http://127.0.0.1:1/repos/a'], { ...agent, BORROW_EXTRA_HEADER: 'no colon' })
-    expect(r.code).toBe(1)
-    expect(r.output).toContain('BORROW_EXTRA_HEADER must look like')
   })
 
   test('commands that need a working copy say so outside one', async () => {

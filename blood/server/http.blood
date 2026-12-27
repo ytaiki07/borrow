@@ -1,11 +1,8 @@
 namespace bserver
 
 // The server's settings, and its HTTP side: health, contents (`/repos/<name>/objects/<sha256>`)
-// and handing a WebSocket over to the repository. Like git, the server authenticates nobody: a
-// connection says who it is (borrow-name) and in which role (borrow-role), and keeping strangers
-// out is up to whoever runs the server. Where a proxy in front authenticates people and passes on
-// who they are, NAME_HEADER and ROLE_HEADER name the headers it sets, and the server takes the
-// name and role from those alone.
+// and handing a WebSocket over to the repository. A connection says who it is (borrow-name) and
+// in which role (borrow-role).
 
 @derive(Copy)
 pub struct Settings {
@@ -67,32 +64,6 @@ pub fn read_settings(env: std.json.Value) -> Settings fails { SettingsError } {
         max_object_bytes: whole(as_str(field(env, "MAX_OBJECT_BYTES")), "MAX_OBJECT_BYTES", d.max_object_bytes, 1, 2147483647)?,
         gc_interval_ms: whole(as_str(field(env, "GC_INTERVAL_MS")), "GC_INTERVAL_MS", d.gc_interval_ms, 0, MAX_SAFE_INTEGER)?,
         allow_destroy: flag(as_str(field(env, "ALLOW_DESTROY")), "ALLOW_DESTROY", d.allow_destroy)?,
-    }
-}
-
-// Which request headers say who is connecting and in which role.
-pub struct Identity {
-    name_header: str,
-    role_header: str,
-}
-
-// A header's name as HTTP spells a token, kept in lower case as hosts hand headers over.
-priv fn header_name(raw: Option<str>, setting: str, fallback: str) -> str fails { SettingsError } {
-    let .Some(r) = raw else { return fallback.clone() }
-    if r == "" { return fallback.clone() }
-    let h = r.lower()
-    for i in 0..h.len() {
-        let c = h.byte(i)
-        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-        if !ok { fail SettingsError { message: "$setting must be a header name, not ${jq(r)}" } }
-    }
-    h
-}
-
-pub fn read_identity(env: std.json.Value) -> Identity fails { SettingsError } {
-    Identity {
-        name_header: header_name(as_str(field(env, "NAME_HEADER")), "NAME_HEADER", "borrow-name")?,
-        role_header: header_name(as_str(field(env, "ROLE_HEADER")), "ROLE_HEADER", "borrow-role")?,
     }
 }
 
@@ -363,12 +334,6 @@ pub fn route(env: std.json.Value, request: std.json.Value) needs { bhost.Host } 
             return respond_json(500, jo([("reason", jq("misconfigured")), ("error", jq(message))]))
         },
     }
-    let identity = try { read_identity(env)? } catch {
-        SettingsError { message } => {
-            console_error(jo([("level", jq("error")), ("event", jq("misconfigured")), ("error", jq(message))]))
-            return respond_json(500, jo([("reason", jq("misconfigured")), ("error", jq(message))]))
-        },
-    }
     let path = as_str(field(request, "path")) ?? "/"
     if path == "/healthz" { return respond_json(200, jo([("ok", "true")])) }
     let parts = segments(path)
@@ -383,9 +348,9 @@ pub fn route(env: std.json.Value, request: std.json.Value) needs { bhost.Host } 
         return objects(method, length, Store { repo: name }, parts[3], settings.max_object_bytes)?
     }
     if parts.len() > 2 { return respond_json(404, reason("no-such-route")) }
-    let who = header(request, identity.name_header).trim()
+    let who = header(request, "borrow-name").trim()
     if who == "" { return respond_json(400, reason("name-required")) }
-    let given_role = header(request, identity.role_header).trim()
+    let given_role = header(request, "borrow-role").trim()
     let role = if given_role == "" { "agent" } else { given_role }
     if !is_role(role) { return respond_json(400, reason("bad-role")) }
     let upgrade = as_str(field(request, "upgrade")) ?? ""
