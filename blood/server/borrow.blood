@@ -28,11 +28,11 @@ priv fn expand(targets: [std.json.Value]) -> Vec<Resolved> needs { bhost.Host } 
             } else {
                 .None
             }
-            out.push(Resolved { pointer: p, reg: reg.clone(), base })
+            out.push(Resolved { pointer: p, reg: reg.clone(), base, follow: false })
         } else if as_str(field(t, "tag")) is .Some(tag) {
             let pointers = sql("SELECT pointer FROM tags WHERE tag = ? ORDER BY pointer", [atext(tag)])?
             if pointers.len() == 0 { fail refuse_with(404, "no-pointer-with-tag", jo([("tag", jq(tag))])) }
-            for p in pointers { out.push(Resolved { pointer: p.text("pointer"), reg: reg.clone(), base: .None }) }
+            for p in pointers { out.push(Resolved { pointer: p.text("pointer"), reg: reg.clone(), base: .None, follow: false }) }
         } else {
             fail refuse(400, "bad-target")
         }
@@ -55,6 +55,24 @@ pub fn moved_range(before: [u8], after: [u8], start: i64, end: i64) -> Option<(i
     if bcore.any_touches_inside(hs.view_of(), r) { return .None }
     let .Some(m) = bcore.map_range(r, hs.view_of(), false) else { return .None }
     .Some((m.start.to_i64(), m.end.to_i64()))
+}
+
+// Where lines `start`..`end` (0-based, end excluded) of `before` are in `after`, widened to cover
+// any lines that were rewritten inside them.
+pub fn followed_range(before: [u8], after: [u8], start: i64, end: i64) -> Option<(i64, i64)> {
+    let hs = hunks(before, after)
+    let s = start.to_u64()
+    let e = end.to_u64()
+    for h in hs {
+        if bcore.touches_inside(h, bcore.Lines { start: start.to_u64(), end: end.to_u64() }) {
+            if h.a0 < s { s = h.a0 }
+            if h.a1 > e { e = h.a1 }
+        }
+    }
+    let .Some(ms) = bcore.map_pos(s, hs.view_of(), true) else { return .None }
+    let .Some(me) = bcore.map_pos(e, hs.view_of(), s == e) else { return .None }
+    if me < ms { return .None }
+    .Some((ms.to_i64(), me.to_i64()))
 }
 
 // The rows a borrow of `targets` would insert, or a refusal.
@@ -121,6 +139,11 @@ pub fn resolve(task: str, agent: str, kind: str, targets: [Resolved]) -> Vec<Bor
             }
         }
         let .Some(l) = lines else {
+            if t.follow {
+                // A whole file has nothing to map: it is granted as it is now.
+                rows.push(Borrow { base: current, ..row })
+                continue
+            }
             if base != current {
                 if trees.files[bk].get(path) != trees.files[ck].get(path) { fail stale_base(t) }
             }
@@ -140,6 +163,11 @@ pub fn resolve(task: str, agent: str, kind: str, targets: [Resolved]) -> Vec<Bor
         let cur: (i64, i64) = (bstart, bend)
         if base != current {
             let .Some(cur_text) = text_of(trees.files[ck].get(path))? else { fail stale_base(t) }
+            if t.follow {
+                let .Some(m) = followed_range(base_text.view_of(), cur_text.view_of(), bstart, bend) else { fail stale_base(t) }
+                rows.push(Borrow { base: current, start: .Some(m.0), end: .Some(m.1), bstart: .Some(m.0), bend: .Some(m.1), ..row })
+                continue
+            }
             let .Some(m) = moved_range(base_text.view_of(), cur_text.view_of(), bstart, bend) else { fail stale_base(t) }
             cur = m
         }
@@ -321,7 +349,7 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
     let stored: Vec<str> = []
     for t in targets {
         let base = t.base ?? pointer_version(t.pointer)?
-        stored.push(Resolved { pointer: t.pointer.clone(), reg: t.reg.clone(), base: .Some(base) }.to_json())
+        stored.push(Resolved { pointer: t.pointer.clone(), reg: t.reg.clone(), base: .Some(base), follow: false }.to_json())
     }
     exec(
         "INSERT INTO waits (req, task, agent, targets, at) VALUES (?, ?, ?, ?, ?)",

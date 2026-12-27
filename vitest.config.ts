@@ -38,6 +38,8 @@ export default defineConfig({
       },
       net('unit-net', ['test/api.test.ts', 'test/net/**/*.test.ts']),
       net('e2e-net', ['e2e/**/*.test.ts'], ['e2e/timing/**', 'e2e/workers/**']),
+      // Only with `bun run sim`, which takes minutes and prints numbers rather than checking.
+      ...(process.env.BORROW_SIM ? [net('sim', ['sim/**/*.sim.ts'])] : []),
     ],
   },
 })
