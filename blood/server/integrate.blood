@@ -190,6 +190,13 @@ pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) ->
             if as_str(.Some(p.changes.values[i].clone())) is .Some(h) { hashes.push(h) }
         }
     }
+    // The plan reads the new contents of files changed by lines; asking for them now, with the
+    // check that they exist, saves a round trip.
+    if hashes.len() <= 64 {
+        let wanted: Vec<Option<str>> = []
+        for h in hashes { wanted.push(.Some(h.clone())) }
+        let _ = try { prefetch_objects(store()?, wanted.view_of())?; true } catch { Need {} => false, _ => ? }
+    }
     require_objects(hashes.view_of())?
     let plans: Vec<Plan> = []
     for part in parts {
