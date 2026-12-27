@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
 import { afterEach, describe, expect, inject, test } from 'vitest'
@@ -45,6 +45,32 @@ describe('cloning and pulling', () => {
     const out = await ok(wc, ['status'])
     expect(out).toContain('on main at v1 (up to date)')
     expect(out).toContain('nothing changed')
+  })
+
+  test('status takes a file\'s hash from .borrow/index.json while its size, times and inode stay the same', async () => {
+    const repo = await Repo.create({ 'a.txt': 'aaaa\n', 'b.txt': 'b\n' })
+    const wc = await cloned(repo)
+    expect(await ok(wc, ['status'])).toContain('nothing changed')
+    const indexPath = join(wc, '.borrow', 'index.json')
+    const index = JSON.parse(await readFile(indexPath, 'utf8')) as Record<string, string>
+    expect(Object.keys(index).sort()).toEqual(['a.txt', 'b.txt'])
+    // Rewrite the remembered hash of a.txt: status trusts it, which shows it did not read a.txt again.
+    index['a.txt'] = (index['a.txt'] ?? '').replace(/[0-9a-f]{64}$/, '0'.repeat(64))
+    await writeFile(indexPath, JSON.stringify(index))
+    const out = await ok(wc, ['status'])
+    expect(out).toContain('M a.txt')
+    expect(out).not.toContain('b.txt')
+  })
+
+  test('status sees an edit that keeps the size and puts the modification time back', async () => {
+    const repo = await Repo.create({ 'a.txt': 'aaaa\n' })
+    const wc = await cloned(repo)
+    expect(await ok(wc, ['status'])).toContain('nothing changed')
+    const file = join(wc, 'a.txt')
+    const before = await stat(file)
+    await writeFile(file, 'bbbb\n')
+    await utimes(file, before.atime, before.mtime)
+    expect(await ok(wc, ['status'])).toContain('M a.txt')
   })
 
   test('pull brings in what others integrated and keeps local edits to files nobody else touched', async () => {
