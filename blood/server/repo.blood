@@ -11,6 +11,7 @@ priv const MAX_MESSAGE_LENGTH: u64 = 4096
 pub fn schema() -> Vec<str> {
     [
         "CREATE TABLE IF NOT EXISTS trees (hash TEXT PRIMARY KEY, files TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS tree_nodes (hash TEXT PRIMARY KEY, files TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER, tree TEXT NOT NULL, task TEXT, agent TEXT, at INTEGER NOT NULL, message TEXT)",
         "CREATE TABLE IF NOT EXISTS pointers (name TEXT PRIMARY KEY, version INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS tags (pointer TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (pointer, tag))",
@@ -28,7 +29,7 @@ pub fn schema() -> Vec<str> {
 }
 
 priv fn tables() -> Vec<str> {
-    ["trees", "versions", "pointers", "tags", "freezes", "conditions", "checks", "tasks", "borrows", "pending", "ops", "waits", "meta", "log"]
+    ["trees", "tree_nodes", "versions", "pointers", "tags", "freezes", "conditions", "checks", "tasks", "borrows", "pending", "ops", "waits", "meta", "log"]
 }
 
 // The schema's version, kept in meta under 'schema'. Each migration takes a database from the
@@ -36,7 +37,7 @@ priv fn tables() -> Vec<str> {
 // run, in order, in the same attempt (so it happens whole or not at all). A database whose
 // version is newer than SCHEMA was written by a newer borrow; this one refuses it rather than
 // guess at tables it does not know.
-pub const SCHEMA: i64 = 2
+pub const SCHEMA: i64 = 3
 
 priv fn column_exists(table: str, column: str) -> bool needs { bhost.Host } fails { Broken } {
     exists("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [atext(table), atext(column)])?
@@ -53,6 +54,11 @@ priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
         // what checkers were last told about them.
         if !column_exists("pending", "ahead")? { exec("ALTER TABLE pending ADD COLUMN ahead TEXT NOT NULL DEFAULT '{}'", [])? }
         if !column_exists("pending", "announced")? { exec("ALTER TABLE pending ADD COLUMN announced TEXT NOT NULL DEFAULT ''", [])? }
+        return
+    }
+    if version == 3 {
+        // Trees are kept as nodes that versions share, not whole.
+        split_whole_trees()?
         return
     }
     fail Broken { message: "no migration to schema $version" }

@@ -9,17 +9,88 @@ pub fn files_of(version: i64) -> Files needs { bhost.Host } fails { Refusal, Bro
     tree_files(v.text("tree"))?
 }
 
+// A tree is kept as its files split into nodes, as a prolly tree (Dolt, Noms) or a Merkle
+// search tree (Auvolat and Taïani, 2019) splits its keys: in path order, a node ends after each
+// path whose xxh64 has its low six bits zero, so a node holds 64 files on average. Where a node
+// ends depends only on the paths in it, so a version that changes a few files stores only the
+// nodes holding them and a new list of nodes; versions share the rest. The trees table keeps, for
+// each tree, its nodes' SHA-256s one after another, and tree_nodes keeps each node's files.
+priv const NODE_MASK: u64 = 63
+
+priv fn node_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at + 64 <= text.len() {
+        out.push(text[at..at + 64].clone())
+        at += 64
+    }
+    out
+}
+
 pub fn tree_files(hash: str) -> Files needs { bhost.Host } fails { Refusal, Broken } {
     let .Some(t) = one("SELECT files FROM trees WHERE hash = ?", [atext(hash)])? else {
         fail refuse_with(404, "no-such-tree", jo([("hash", jq(hash))]))
     }
-    Files.parse(t.text("files"))
+    let nodes = node_list(t.text("files"))
+    let files = Files.new()
+    if nodes.len() == 0 { return files }
+    // Durable Objects bind at most 100 values to one statement.
+    let found = std.Map.new<str, str>()
+    let at: u64 = 0
+    while at < nodes.len() {
+        let end = if at + 90 < nodes.len() { at + 90 } else { nodes.len() }
+        let marks: Vec<str> = []
+        let args: Vec<Arg> = []
+        for k in at..end {
+            marks.push("?")
+            args.push(atext(nodes[k].clone()))
+        }
+        for r in sql("SELECT hash, files FROM tree_nodes WHERE hash IN (${std.text.join(marks.clone(), ", ")})", args.view_of())? {
+            let _ = found.replace(r.text("hash"), r.text("files"))
+        }
+        at = end
+    }
+    for n in nodes {
+        let .Some(text) = found.get_cloned(n) else { fail Broken { message: "tree $hash lacks node $n" } }
+        let part = Files.parse(text)
+        for i in 0..part.len() { files.set(part.path(i), part.hash(i)) }
+    }
+    files
+}
+
+priv fn write_tree(hash: str, files: Files) needs { bhost.Host } fails { Broken } {
+    let list = ""
+    let node = Files.new()
+    let order = path_order(files)
+    for k in 0..order.len() {
+        let i = order[k]
+        let path = files.path(i)
+        node.set(path.clone(), files.hash(i))
+        let last = k + 1 == order.len()
+        if last || (std.hash.xxh64(std.bytes.of_str(path).view_of(), 0) & NODE_MASK) == 0 {
+            let text = node.to_json()
+            let h = sha256_hex(std.bytes.of_str(text).view_of())
+            exec("INSERT OR IGNORE INTO tree_nodes (hash, files) VALUES (?, ?)", [atext(h.clone()), atext(text)])?
+            list.push(h)
+            node = Files.new()
+        }
+    }
+    exec("INSERT OR IGNORE INTO trees (hash, files) VALUES (?, ?)", [atext(hash), atext(list)])?
 }
 
 pub fn store_tree(files: Files) -> str needs { bhost.Host } fails { Broken } {
     let hash = tree_hash(files)
-    exec("INSERT OR IGNORE INTO trees (hash, files) VALUES (?, ?)", [atext(hash), atext(files.to_json())])?
+    if !exists("SELECT 1 FROM trees WHERE hash = ?", [atext(hash.clone())])? { write_tree(hash.clone(), files)? }
     hash
+}
+
+// Moves trees kept whole, as before schema 3, into nodes.
+pub fn split_whole_trees() needs { bhost.Host } fails { Broken } {
+    for r in sql("SELECT hash, files FROM trees WHERE files LIKE '{%'", [])? {
+        let hash = r.text("hash")
+        exec("DELETE FROM trees WHERE hash = ?", [atext(hash.clone())])?
+        write_tree(hash, Files.parse(r.text("files")))?
+    }
 }
 
 pub fn pointer_version(name: str) -> i64 needs { bhost.Host } fails { Refusal, Broken } {
@@ -389,7 +460,16 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
         exec("DELETE FROM checks WHERE tree = ?", [atext(hash)])?
         trees += 1
     }
+    // The nodes no tree lists any more go too.
+    let live: Set<str> = Set.new()
     for r in sql("SELECT files FROM trees", [])? {
+        for n in node_list(r.text("files")) { let _ = live.insert(n.clone()) }
+    }
+    for r in sql("SELECT hash FROM tree_nodes", [])? {
+        let h = r.text("hash")
+        if !live.contains(h) { exec("DELETE FROM tree_nodes WHERE hash = ?", [atext(h)])? }
+    }
+    for r in sql("SELECT files FROM tree_nodes", [])? {
         let files = Files.parse(r.text("files"))
         for i in 0..files.len() { let _ = referenced.insert(files.hash(i)) }
     }
@@ -424,7 +504,7 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
 pub fn verify() -> str needs { bhost.Host } fails { Need, Broken } {
     let named: Set<str> = Set.new()
     let order: Vec<str> = []
-    for r in sql("SELECT files FROM trees", [])? {
+    for r in sql("SELECT files FROM tree_nodes", [])? {
         let files = Files.parse(r.text("files"))
         for i in 0..files.len() {
             let h = files.hash(i)

@@ -17,7 +17,7 @@ const schema = async (repo: Repo) => (await query<{ value: string }>(repo, "SELE
 describe('the schema version', () => {
   test('a new repository records the schema it was made with', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    expect(await schema(repo)).toBe('2')
+    expect(await schema(repo)).toBe('3')
   })
 
   test('a repository from before versions had a message gains the column when it opens, and keeps its data', async () => {
@@ -25,20 +25,20 @@ describe('the schema version', () => {
     await query(repo, 'ALTER TABLE versions DROP COLUMN message')
     await query(repo, "DELETE FROM meta WHERE key = 'schema'")
     await reopen(repo)
-    expect(await schema(repo)).toBe('2')
+    expect(await schema(repo)).toBe('3')
     const columns = await query<{ name: string }>(repo, "SELECT name FROM pragma_table_info('versions')")
     expect(columns.map((c) => c.name)).toContain('message')
     expect((await repo.send('admin', 'version', { version: 1 })).body.files).toHaveProperty('a.txt')
     // Opening again changes nothing.
     await reopen(repo)
-    expect(await schema(repo)).toBe('2')
+    expect(await schema(repo)).toBe('3')
   })
 
   test('a repository written by a newer server is refused, not guessed at', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await query(repo, "UPDATE meta SET value = '3' WHERE key = 'schema'")
-    await expect(reopen(repo)).rejects.toThrow(/schema 3, newer than this server knows \(2\)/)
-    expect(await schema(repo)).toBe('3')
+    await query(repo, "UPDATE meta SET value = '4' WHERE key = 'schema'")
+    await expect(reopen(repo)).rejects.toThrow(/schema 4, newer than this server knows \(3\)/)
+    expect(await schema(repo)).toBe('4')
   })
   test('a repository at schema 1 gains the look-ahead columns of waiting integrations, and they keep working', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
@@ -50,10 +50,55 @@ describe('the schema version', () => {
     await query(repo, 'ALTER TABLE pending DROP COLUMN announced')
     await query(repo, "UPDATE meta SET value = '1' WHERE key = 'schema'")
     await reopen(repo)
-    expect(await schema(repo)).toBe('2')
+    expect(await schema(repo)).toBe('3')
     const columns = (await query<{ name: string }>(repo, "SELECT name FROM pragma_table_info('pending')")).map((c) => c.name)
     expect(columns).toEqual(expect.arrayContaining(['ahead', 'announced']))
     await repo.send('ci', 'check', { tree: q.body.trees.main, name: 'ci', passed: true })
     expect(await repo.version()).toBe(2)
+  })
+})
+
+describe('trees kept as shared nodes', () => {
+  const files = (n: number, changed = -1) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`src/f${i}.txt`, i === changed ? 'changed\n' : `${i}\n`]))
+  const stored = async (repo: Repo) =>
+    (await query<{ n: number; bytes: number }>(repo, 'SELECT count(*) AS n, coalesce(sum(length(files)), 0) AS bytes FROM tree_nodes'))[0]!
+
+  test('a version that changes one file of 2,000 stores one or two new nodes, not the whole tree', async () => {
+    const repo = await Repo.create(files(2000))
+    const before = await stored(repo)
+    expect(before.n).toBeGreaterThan(10)
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'src/f1234.txt' }])
+    expect((await repo.integrate('a1', 't1', 1, { 'src/f1234.txt': 'changed\n' })).status).toBe(200)
+    const after = await stored(repo)
+    expect(after.n - before.n).toBeLessThanOrEqual(2)
+    // The new version's own rows: its list of nodes and the node it changed.
+    expect(after.bytes - before.bytes).toBeLessThan(before.bytes / 10)
+    expect(await repo.file('src/f1234.txt')).toBe('changed\n')
+    expect(await repo.file('src/f7.txt')).toBe('7\n')
+    expect(Object.keys((await repo.send('admin', 'version', { version: 1 })).body.files)).toHaveLength(2000)
+  })
+
+  test('a repository at schema 2, whose trees are whole, has them split into nodes when it opens', async () => {
+    const repo = await Repo.create(files(300))
+    const tree = (await query<{ hash: string }>(repo, 'SELECT hash FROM trees'))[0]!.hash
+    const whole = JSON.stringify((await repo.send('admin', 'version', { version: 1 })).body.files)
+    await query(repo, `UPDATE trees SET files = '${whole.replaceAll("'", "''")}'`)
+    await query(repo, 'DELETE FROM tree_nodes')
+    await query(repo, "UPDATE meta SET value = '2' WHERE key = 'schema'")
+    await reopen(repo)
+    expect(await schema(repo)).toBe('3')
+    expect((await query<{ hash: string }>(repo, 'SELECT hash FROM trees'))[0]!.hash).toBe(tree)
+    expect((await stored(repo)).n).toBeGreaterThan(1)
+    expect(Object.keys((await repo.send('admin', 'version', { version: 1 })).body.files)).toHaveLength(300)
+    expect(await repo.file('src/f299.txt')).toBe('299\n')
+  })
+
+  test('gc drops the nodes of trees nobody keeps', async () => {
+    const repo = await Repo.create(files(200))
+    await query(repo, "INSERT INTO tree_nodes (hash, files) VALUES ('" + '0'.repeat(64) + "', '{}')")
+    await repo.send('admin', 'gc', { graceMs: 0 })
+    expect((await query<{ n: number }>(repo, "SELECT count(*) AS n FROM tree_nodes WHERE hash = '" + '0'.repeat(64) + "'"))[0]!.n).toBe(0)
+    expect(Object.keys((await repo.send('admin', 'version', { version: 1 })).body.files)).toHaveLength(200)
   })
 })
