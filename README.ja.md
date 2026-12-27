@@ -109,13 +109,30 @@ borrow push -m "新しい API を使う"                   # どちらの借用�
 | `borrow pointers` | ポインターの一覧 |
 | `borrow switch <ポインター>` | 変更のない作業コピーを別のポインターの版にする |
 | `borrow remote [set-url <URL>]` | リポジトリの URL を見る・変える |
+| `borrow git-export [-m <メッセージ>] [--push <リモート>/<ブランチ>]` | 作業コピーの今の版を同じディレクトリの Git にコミットし、`borrow/<ポインター>/v<N>` のタグを付ける。`--push` で両方を Git のホストに送る（「Git と使う」を参照） |
 | `borrow verify [--repair]` | サーバーの版が挙げる中身とチャンクが、置き場に揃っているかを確かめる（`admin` として送る）。`--repair` なら、欠けたものを手元の中身の写しか作業コピーのファイルから送り直す |
 | `borrow help [<コマンド>]`・`borrow <コマンド> --help` | 使い方（全体か、そのコマンドだけ）。`borrow --version` で版 |
 
-- 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。どこかの段が `.git` か `.borrow`（大文字小文字を問わない）のパスや NUL を含むパスは、サーバーが `bad-path` で断り、コマンドも書かない。シンボリックリンクになったディレクトリを通して書くことも断る（作業コピーの外に書かないため）。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から、`!` で前の行が外したものを戻す）が使える。`.gitignore` と同じく最後に当てはまった行が決め、外したディレクトリの中は戻せない
+- 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。どこかの段が `.git` か `.borrow`（大文字小文字を問わない）のパスや NUL を含むパスは、サーバーが `bad-path` で断り、コマンドも書かない。シンボリックリンクになったディレクトリを通して書くことも断る（作業コピーの外に書かないため）。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から、`!` で前の行が外したものを戻す）が使える。`.gitignore` と同じく最後に当てはまった行が決め、外したディレクトリの中は戻せない。`.borrowignore` のない作業コピーでは、代わりに `.gitignore` を読む
 - `.borrow/index.json` に、git の index と同じく各ファイルの大きさ・時刻・inode・ハッシュを覚えておき、`status`・`diff`・`push` は変わったファイルだけを読む
 - `push` は送った `op` を、結果がわかるまで `.borrow/push.json` に残す。答えが届かなかったとき（接続が切れた、コマンドを止めた）は、次の `push` がまずその結果をサーバーに確かめるので、二重に統合しない
 - 同じ行を変えていて `push` が断られたら、変更を控えて `borrow restore <パス>`、`borrow pull` して変え直す。マージの印は入れない
+
+### Git と使う
+
+正は borrow で、Git はその読み取り専用の写しとする。これで pull request・CI・Git を読むエディターがそのまま使える。エージェントは borrow を通してだけファイルを変え、Git のブランチに書くのも borrow だけなので、2 つが食い違うことはない。
+
+```sh
+cd 既存の-git-チェックアウト
+borrow init https://borrow.example.com/repos/app    # 中のファイルが v1 になる。.borrowignore がなければ .gitignore を使う
+# ... エージェントが clone・hold・編集・push する ...
+borrow pull
+borrow git-export --push origin/borrow              # 今の版をコミットし、タグと一緒に push する
+```
+
+- 書き出しは 1 回が 1 コミットで、メッセージの末尾に `Borrow-Pointer` と `Borrow-Version` の trailer が付き、`borrow/<ポインター>/v<N>` のタグが付く。`.borrow/` は `.git/info/exclude` で Git から外す
+- 書き出しは Git を前に進めるだけ。作業コピーに変更があるとき、Git にもっと新しい版があるとき、前回の書き出しのあとに borrow から来ていないコミットがブランチにあるときは断る。Git で変えたものは手で borrow に入れ（編集して `borrow push`）、ブランチは前回の書き出しに戻す
+- `--push` はふつうの `git push` なので、リモートのブランチが進んでいれば Git が断る。Git のホストでそのブランチを保護し、`git-export` を動かすアカウントだけが push できるようにする。レビューはそのブランチからの pull request で行い、直したい点は borrow で直す
 
 ## API
 

@@ -529,6 +529,88 @@ pub fn cmd_hold(argv: [str]) -> u8
     }
 }
 
+// Runs git in the working copy and answers what it printed, or fails with what it said.
+priv fn git(w: Workdir, args: [str]) -> str needs { std.sys.Process } fails { Fail } {
+    let cmd = std.sys.command("git")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, w.root)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => fail oops("could not run git; is it installed?") }
+    if !(out.status is .Code { code: 0 }) { fail oops("git ${std.text.join(args.to_vec(), " ")} failed: ${out.stderr.trim()}") }
+    out.stdout
+}
+
+// Commits the version this working copy is at to Git, in the same directory, so that the
+// version can go to a Git host for review, CI and the tools that read Git. borrow is the source
+// of truth and Git a read-only mirror: each commit records the borrow version it holds
+// (Borrow-Pointer and Borrow-Version trailers), an export only moves Git forward from the last
+// one, and it refuses when Git has commits of its own since. A Git checkout made into a
+// repository with `borrow init` is the starting point. With --push, the commit and its tag go to
+// a remote branch, which should be protected so that only borrow pushes there.
+pub fn cmd_git_export(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Process }
+    fails { Fail } {
+    let a = parse_args(argv, ["-m", "--message", "--push"], [])?
+    if a.args.len() > 0 { fail usage("usage: borrow git-export [-m <message>] [--push <remote>/<branch>]") }
+    let w = Workdir.find(".")?
+    let scan = w.scan()?
+    if changes(w.state.files, scan.files).len() > 0 { fail oops("the working copy has changes; push or restore them first") }
+    let have_git = try { std.sys.Fs.stat("${w.root}/.git")?; true } catch { _ => false }
+    if !have_git { let _ = git(w, ["init", "-q"])? }
+    let exclude = "${w.root}/.git/info/exclude"
+    let ex = try { std.sys.Fs.read_text(exclude)? } catch { _ => "" }
+    if !ex.contains(".borrow/") {
+        try {
+            std.sys.Fs.make_dir_all("${w.root}/.git/info")?
+            std.sys.Fs.write(exclude, std.bytes.of_str("$ex${if ex.len() > 0 && !ex.ends_with("\n") { "\n" } else { "" }}.borrow/\n"))?
+        } catch { e => fail io_fail(e) }
+    }
+    // Git may only have moved through exports since the last one.
+    let head: Option<str> = try { .Some(git(w, ["rev-parse", "-q", "--verify", "HEAD"])?.trim()) } catch { Fail { .. } => .None }
+    let last = if head.is_some() { git(w, ["log", "-1", "--format=%H", "--grep=^Borrow-Version: ", "HEAD"])?.trim() } else { "" }
+    if last != "" {
+        if head != Option.Some(last.clone()) {
+            fail oops("Git has commits that did not come from borrow since its last export (${last[0..12]}); Git is a read-only mirror, so bring those changes into borrow first, or reset the branch to ${last[0..12]}")
+        }
+        let trailers = git(w, ["log", "-1", "--format=%(trailers:key=Borrow-Pointer,valueonly)%(trailers:key=Borrow-Version,valueonly)", last.clone()])?
+        let lines: Vec<str> = []
+        for l in trailers.lines() { if l.trim() != "" { lines.push(l.trim()) } }
+        if lines.len() == 2 && lines[0] == w.state.pointer {
+            let was = try { std.num.parse_u64(lines[1])? } catch { _ => 0 }
+            if was > w.state.version { fail oops("Git already has ${w.state.pointer} v$was, newer than this working copy's v${w.state.version}; run `borrow pull` first") }
+        }
+    }
+    let r = Remote.of(w.state.url)?
+    let s = Session.open(r)?
+    defer Session.close(move s)
+    let o = std.json.object()
+    o.push("version", jnum(w.state.version))
+    let info = s.must("version", move o)?
+    let _ = git(w, ["add", "-A"])?
+    let staged = git(w, ["status", "--porcelain"])?
+    let agent = jtext(info, "agent") ?? "borrow"
+    let what = a.flag("-m", "--message") ?? jtext(info, "message") ?? (if jtext(info, "task") is .Some(t) { "task $t" } else { "initial version" })
+    let tag = "borrow/${w.state.pointer}/v${w.state.version}"
+    if staged.trim() == "" && last != "" {
+        say("git already has ${w.state.pointer} v${w.state.version}")
+    } else {
+        let msg = "${w.state.pointer} v${w.state.version}: $what\n\nBorrow-Pointer: ${w.state.pointer}\nBorrow-Version: ${w.state.version}\n"
+        let _ = git(w, ["-c", "user.name=$agent", "-c", "user.email=$agent@borrow.invalid", "commit", "-q", "--allow-empty", "-m", msg])?
+        say("committed ${w.state.pointer} v${w.state.version} to git")
+    }
+    let _ = git(w, ["tag", "-f", tag.clone()])?
+    if a.flag("--push", "--push") is .Some(dest) {
+        let slash = try { dest.find("/")? } catch { std.NotFound { .. } => fail usage("--push takes <remote>/<branch>") }
+        let remote = dest[0..slash].clone()
+        let branch = dest[slash + 1..dest.len()].clone()
+        // A plain push: Git refuses it when the branch has moved on, so nothing is overwritten.
+        let _ = git(w, ["push", "-q", remote.clone(), "HEAD:refs/heads/$branch", "refs/tags/$tag"])?
+        say("pushed ${w.state.pointer} v${w.state.version} to $remote/$branch")
+    } else {
+        say("tagged $tag")
+    }
+    0
+}
+
 pub fn cmd_release(argv: [str]) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
     fails { Fail } {

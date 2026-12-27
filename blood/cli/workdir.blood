@@ -265,8 +265,11 @@ pub fn Rule.matches(r: Rule, path: str, is_dir: bool) -> bool {
     glob(r.pattern, 0, path[start..path.len()], 0)
 }
 
+// The ignore rules: .borrowignore, or, in a working copy that has none (such as a Git checkout
+// made into a repository), .gitignore.
 pub fn Workdir.rules(w: Workdir) -> Vec<Rule> needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text("${w.root}/.borrowignore")? } catch { _ => "" }
+    let own: Option<str> = try { .Some(std.sys.Fs.read_text("${w.root}/.borrowignore")?) } catch { _ => .None }
+    let text = own ?? (try { std.sys.Fs.read_text("${w.root}/.gitignore")? } catch { _ => "" })
     let out: Vec<Rule> = []
     for line in text.lines() {
         let t = line.trim()

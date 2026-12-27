@@ -36,6 +36,7 @@ priv fn run(argv: [str]) -> u8
     if cmd == "push" { return cmd_push(rest)? }
     if cmd == "hold" { return cmd_hold(rest)? }
     if cmd == "release" { return cmd_release(rest)? }
+    if cmd == "git-export" { return cmd_git_export(rest)? }
     if cmd == "restore" { return cmd_restore(rest)? }
     if cmd == "log" { return cmd_log(rest)? }
     if cmd == "pointers" { return cmd_pointers(rest)? }
