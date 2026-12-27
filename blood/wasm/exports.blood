@@ -176,16 +176,7 @@ priv fn ctx_of(env: [u8]) -> bserver.Ctx fails { bserver.Broken } {
 @export("bw_init")
 pub fn bw_init() -> i32 needs { bhost.Host } {
     try {
-        bserver.create_schema()?
-        // A migration that was already made fails, which is how it is skipped.
-        for statement in bserver.migrations() {
-            let _made = try {
-                bserver.exec(statement, [])?
-                true
-            } catch {
-                bserver.Broken { .. } => false,
-            }
-        }
+        bserver.prepare_schema()?
         DONE
     } catch {
         bserver.Broken { message } => broken(message),
