@@ -16,8 +16,7 @@ jobs:
       - uses: ./.github/actions/tools
         with:
           proofs: true
-      - run: bun install --frozen-lockfile
-      - run: bun run check
+      - run: mise run check
 
   commits:
     # semantic-release decides the next version from these messages, so each commit a pull

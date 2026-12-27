@@ -224,16 +224,12 @@ The tree and contents of an integration that failed its checks go in the next `g
 | `spec/` | TLA+ specifications |
 | `test/`, `e2e/` | Tests (`test/host/` is the tests' host, not shipped) |
 
-Blood goes in `~/.blood`, Lean in `~/.elan`, and Java and the TLA+ tools in `~/.local/opt` (they need not be on PATH). Building WebAssembly also needs Clang 16 or later and `wasm-ld`. `bun install` installs workerd.
+Tools come from [mise](https://mise.jdx.dev/) (`mise.toml`): `mise install` gets Bun, Node and Java, and `mise run setup` gets what mise has no plugins for, Blood in `~/.blood`, Lean (through elan) in `~/.elan` and the TLA+ tools in `~/.local/opt/tlaplus`. Building WebAssembly also needs Clang 16 or later and `wasm-ld` from the system. `bun install` installs workerd. CI installs the tools the same way.
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23
-curl -fsSL -o jdk.tar.gz https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse
-tar xzf jdk.tar.gz -C ~/.local/opt && ln -sfn "$(ls -d ~/.local/opt/jdk-21* | head -1 | xargs basename)" ~/.local/opt/jdk
-mkdir -p ~/.local/opt/tlaplus && curl -fsSL -o ~/.local/opt/tlaplus/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
-
-bun install
-bun run check
+mise install
+mise run setup
+mise run check
 ```
 
 - `bun run build`: builds `dist/borrow.wasm` and `dist/client/borrow`

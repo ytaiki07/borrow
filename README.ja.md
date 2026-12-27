@@ -224,16 +224,12 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `spec/` | TLA+ の仕様 |
 | `test/`・`e2e/` | テスト（`test/host/` はテスト用の実行環境で、配るものではない） |
 
-Blood は `~/.blood`、Lean は `~/.elan`、Java と TLA+ の道具は `~/.local/opt` に置く（PATH になくてよい）。WebAssembly を作るには Clang 16 以上と `wasm-ld` も要る。workerd は `bun install` で入る。
+道具は [mise](https://mise.jdx.dev/) で入れる（`mise.toml`）。`mise install` で Bun・Node・Java が入り、`mise run setup` で mise にプラグインのないもの（Blood は `~/.blood`、Lean は elan を通して `~/.elan`、TLA+ の道具は `~/.local/opt/tlaplus`）が入る。WebAssembly を作るには、システムの Clang 16 以上と `wasm-ld` も要る。workerd は `bun install` で入る。CI も同じやり方で入れる。
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23
-curl -fsSL -o jdk.tar.gz https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jdk/hotspot/normal/eclipse
-tar xzf jdk.tar.gz -C ~/.local/opt && ln -sfn "$(ls -d ~/.local/opt/jdk-21* | head -1 | xargs basename)" ~/.local/opt/jdk
-mkdir -p ~/.local/opt/tlaplus && curl -fsSL -o ~/.local/opt/tlaplus/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
-
-bun install
-bun run check
+mise install
+mise run setup
+mise run check
 ```
 
 - `bun run build`：`dist/borrow.wasm` と `dist/client/borrow` を作る
