@@ -51,8 +51,7 @@ export class Repo {
 
   static async create(files: Record<string, string | Uint8Array>, pointer = 'main', target: Target = defaultTarget): Promise<Repo> {
     const repo = new Repo(target)
-    const hashes: Record<string, string> = {}
-    for (const [p, data] of Object.entries(files)) hashes[p] = await repo.put(data)
+    const hashes = await repo.putAll(files)
     const r = await repo.send('admin', 'init', { pointer, files: hashes })
     if (r.status !== 200) throw new Error(`init failed: ${JSON.stringify(r.body)}`)
     return repo
@@ -67,6 +66,27 @@ export class Repo {
     const res = await objects(this.path, 'PUT', hash, data, this.target)
     if (res.status !== 200) throw new Error(`put failed: ${res.status}`)
     return hash
+  }
+
+  // Stores many files through the batch endpoint, 256 at a time, and answers what each is called.
+  async putAll(files: Record<string, string | Uint8Array>): Promise<Record<string, string>> {
+    const enc = new TextEncoder()
+    const entries = Object.entries(files).map(([p, d]) => [p, typeof d === 'string' ? enc.encode(d) : d] as const)
+    const hashes: Record<string, string> = {}
+    for (const [p, d] of entries) hashes[p] = await hashOf(d)
+    for (let at = 0; at < entries.length; at += 256) {
+      const parts: Uint8Array[] = []
+      for (const [p, d] of entries.slice(at, at + 256)) parts.push(enc.encode(`${hashes[p]} ${d.length}\n`), d)
+      const body = new Uint8Array(parts.reduce((n, x) => n + x.length, 0))
+      let o = 0
+      for (const x of parts) {
+        body.set(x, o)
+        o += x.length
+      }
+      const res = await this.target.request(`${this.path}/objects/put`, { method: 'POST', body })
+      if (res.status !== 200) throw new Error(`put failed: ${res.status} ${await res.text()}`)
+    }
+    return hashes
   }
 
   async text(hash: string): Promise<string> {
