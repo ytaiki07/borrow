@@ -1,0 +1,38 @@
+# The tools for building and checking borrow. `mise install` gets Bun, Node (semantic-release
+# runs on it) and Java (for TLC); `mise run setup` gets Blood, Lean (through elan) and the TLA+
+# tools, which mise has no plugins for. Building WebAssembly also needs Clang 16 or later and
+# wasm-ld from the system.
+[tools]
+bun = "1.4"
+node = "22"
+java = "temurin-21"
+
+[env]
+_.path = ["{{env.HOME}}/.blood/bin", "{{env.HOME}}/.elan/bin"]
+TLA2TOOLS = "{{env.HOME}}/.local/opt/tlaplus/tla2tools.jar"
+
+[tasks."setup:blood"]
+description = "Install the Blood toolchain that blood/workspace.blood names, and fetch its packages"
+run = '''
+version="$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' blood/workspace.blood)"
+tmp="$(mktemp -d)"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$tmp/install.sh" "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
+sh "$tmp/install.sh" --version "$version"
+cd blood && blood pkg fetch
+'''
+
+[tasks."setup:proofs"]
+description = "Install elan (Lean comes from proofs/lean-toolchain) and the TLA+ tools"
+run = '''
+command -v elan >/dev/null || curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+mkdir -p "$(dirname "$TLA2TOOLS")"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$TLA2TOOLS" https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
+'''
+
+[tasks.setup]
+description = "Install everything the full check needs that mise does not"
+depends = ["setup:blood", "setup:proofs"]
+
+[tasks.check]
+description = "Type checks, tests, proofs and specifications"
+run = ["bun install --frozen-lockfile", "bun run check"]

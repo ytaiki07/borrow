@@ -1,38 +1,41 @@
 name: tools
-description: Installs Blood (and, for the full check, Lean, Java and TLA+) the way the README does.
+description: Installs the tools with mise (mise.toml), as the README does. Lean, Java and TLA+ only for the full check.
 
 inputs:
   proofs:
     description: Also install Lean, Java and the TLA+ tools.
     default: "false"
+  node:
+    description: Also install Node (for semantic-release).
+    default: "false"
+  blood:
+    description: Install Blood.
+    default: "true"
 
 runs:
   using: composite
   steps:
-    - uses: oven-sh/setup-bun@v2
     - name: Clang and wasm-ld
-      if: runner.os == 'Linux'
+      if: runner.os == 'Linux' && inputs.blood == 'true'
       shell: bash
       run: sudo apt-get update -q && sudo apt-get install -yq clang lld
-    - name: Blood
+    - name: Trust mise.toml
       shell: bash
-      run: |
-        version="$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' blood/workspace.blood)"
-        curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$RUNNER_TEMP/install.sh" "https://github.com/anomalyco/blood/raw/v$version/tools/install/install.sh"
-        sh "$RUNNER_TEMP/install.sh" --version "$version"
-        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-        cd blood && "$HOME/.blood/bin/blood" pkg fetch
-    - uses: actions/setup-java@v4
-      if: inputs.proofs == 'true'
+      run: echo "MISE_TRUSTED_CONFIG_PATHS=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+    - uses: jdx/mise-action@v2
       with:
-        distribution: temurin
-        java-version: "21"
+        install_args: bun ${{ inputs.node == 'true' && 'node' || '' }} ${{ inputs.proofs == 'true' && 'java' || '' }}
+    - name: Blood
+      if: inputs.blood == 'true'
+      shell: bash
+      run: mise run setup:blood
     - name: Lean and TLA+
       if: inputs.proofs == 'true'
       shell: bash
+      run: mise run setup:proofs
+    - name: Put the installed tools on PATH
+      shell: bash
       run: |
-        curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
         echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-        mkdir -p "$HOME/.local/opt/tlaplus"
-        curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$HOME/.local/opt/tlaplus/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar
-        echo "JAVA=$JAVA_HOME/bin/java" >> "$GITHUB_ENV"
+        echo "TLA2TOOLS=$HOME/.local/opt/tlaplus/tla2tools.jar" >> "$GITHUB_ENV"
