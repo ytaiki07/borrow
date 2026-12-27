@@ -47,16 +47,11 @@ pub fn as_text(data: [u8]) -> bool {
 // JavaScript wrote it (JSON.stringify, strings compared by UTF-16 code units).
 pub fn tree_hash(files: Files) -> str {
     let order: Vec<u64> = []
-    for i in 0..files.len() {
-        let j = order.len()
-        order.push(i)
-        while j > 0 && js_less(files.path(order[j]), files.path(order[j - 1])) {
-            let t = order[j]
-            order[j] = order[j - 1]
-            order[j - 1] = t
-            j -= 1
-        }
-    }
+    for i in 0..files.len() { order.push(i) }
+    // Paths are unique keys, so two never compare equal.
+    let paths: Vec<str> = []
+    for i in 0..files.len() { paths.push(files.path(i)) }
+    order.sort_by { a, b => if js_less(paths[a], paths[b]) { std.Ordering.Less } else { std.Ordering.Greater } }
     let items: Vec<str> = []
     for i in order {
         let pair: Vec<str> = [jq(files.path(i)), jq(files.hash(i))]

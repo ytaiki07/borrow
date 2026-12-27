@@ -168,7 +168,7 @@ pub struct Plan {
 pub fn Plan.clone_plan(p: Plan) -> Plan {
     let changed: Vec<Change> = []
     for ch in p.changed { changed.push(Change { path: ch.path.clone(), before: ch.before.clone(), after: ch.after.clone() }) }
-    Plan { pointer: p.pointer.clone(), from: p.from, files: Files { d: Dict { keys: p.files.d.keys.clone(), values: p.files.d.values.clone() } }, tree: p.tree.clone(), changed }
+    Plan { pointer: p.pointer.clone(), from: p.from, files: Files { d: Dict.of(p.files.d.keys.view_of(), p.files.d.values.view_of()) }, tree: p.tree.clone(), changed }
 }
 
 pub enum Planned {
@@ -305,7 +305,7 @@ priv fn plan(task: str, part: Part) -> Planned needs { bhost.Host } fails { Refu
         }
     }
     prefetch_objects(store()?, wanted.view_of())?
-    let files = Files { d: Dict { keys: cur_files.d.keys.clone(), values: cur_files.d.values.clone() } }
+    let files = Files { d: Dict.of(cur_files.d.keys.view_of(), cur_files.d.values.view_of()) }
     let changed: Vec<Change> = []
     for i in 0..part.changes.len() {
         let path = part.changes.keys[i].clone()
@@ -459,7 +459,7 @@ pub fn move_pointer(pointer: str, expect: i64, to: i64, approved: bool) -> str n
     for i in 0..before.len() { paths.push(before.path(i)) }
     for i in 0..target_files.len() {
         let p = target_files.path(i)
-        if !contains_str(paths.view_of(), p) { paths.push(p) }
+        if before.get(p).is_none() { paths.push(p) }
     }
     let changed: Vec<Change> = []
     for p in paths {

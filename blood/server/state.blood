@@ -61,8 +61,12 @@ pub fn prefetch_objects(s: Store, hashes: [Option<str>]) needs { bhost.Host } fa
 
 pub fn require_objects(hashes: [str]) needs { bhost.Host } fails { Refusal, Need, Broken } {
     let seen: Vec<str> = []
+    let have = std.Map.new<str, bool>()
     for h in hashes {
-        if !contains_str(seen.view_of(), h) { seen.push(h.clone()) }
+        if !have.contains(h) {
+            have.insert(h.clone(), true)
+            seen.push(h.clone())
+        }
     }
     let s = store()?
     let valid: Vec<str> = []

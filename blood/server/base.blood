@@ -208,10 +208,24 @@ pub fn req_int(v: Option<std.json.Value>, name: str) -> i64 fails { Refusal } {
 pub struct Dict {
     keys: Vec<str>,
     values: Vec<std.json.Value>,
+    // Where each key is in `keys`, so that a lookup does not walk them all (a version's tree has
+    // a key per file).
+    index: std.Map<str, u64>,
 }
 
 pub fn Dict.new() -> Dict {
-    Dict { keys: [], values: [] }
+    Dict { keys: [], values: [], index: std.Map.new<str, u64>() }
+}
+
+pub fn Dict.of(keys: [str], values: [std.json.Value]) -> Dict {
+    let d = Dict { keys: keys.to_vec(), values: values.to_vec(), index: std.Map.new<str, u64>() }
+    d.reindex()
+    d
+}
+
+priv fn Dict.reindex(mut d: Dict) {
+    d.index.clear()
+    for i in 0..d.keys.len() { d.index.insert(d.keys[i].clone(), i) }
 }
 
 priv fn array_index(k: str) -> Option<u64> {
@@ -228,10 +242,7 @@ priv fn array_index(k: str) -> Option<u64> {
 }
 
 pub fn Dict.find(d: Dict, k: str) -> Option<u64> {
-    for i in 0..d.keys.len() {
-        if d.keys[i] == k { return .Some(i) }
-    }
-    .None
+    d.index.get_cloned(k)
 }
 
 pub fn Dict.get(d: Dict, k: str) -> Option<std.json.Value> {
@@ -266,8 +277,10 @@ pub fn Dict.set(mut d: Dict, k: str, v: std.json.Value) {
         }
         d.keys = keys
         d.values = values
+        d.reindex()
         return
     }
+    d.index.insert(k.clone(), d.keys.len())
     d.keys.push(k.clone())
     d.values.push(v.clone())
 }
@@ -284,6 +297,7 @@ pub fn Dict.remove(mut d: Dict, k: str) {
     }
     d.keys = keys
     d.values = values
+    d.reindex()
 }
 
 pub fn Dict.len(d: Dict) -> u64 {
