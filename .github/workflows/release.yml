@@ -20,7 +20,7 @@ concurrency:
 jobs:
   version:
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:
@@ -52,7 +52,7 @@ jobs:
   wasm:
     needs: version
     if: needs.version.outputs.version != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,7 +70,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: ubuntu-24.04, name: borrow-linux-x86_64 }
+          - { os: ubuntu-latest, name: borrow-linux-x86_64 }
           - { os: ubuntu-24.04-arm, name: borrow-linux-arm64 }
           - { os: macos-15, name: borrow-macos-arm64 }
     runs-on: ${{ matrix.os }}
@@ -93,7 +93,7 @@ jobs:
 
   release:
     needs: [version, wasm, cli]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
