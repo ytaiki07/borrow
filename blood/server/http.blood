@@ -202,6 +202,120 @@ priv fn objects(method: str, content_length: str, store: Store, hash: str, max_b
     respond_json(405, reason("method-not-allowed"))
 }
 
+// Many objects in one request, so that a command sends and fetches a tree's files in a few round
+// trips instead of one per file. Bodies are hashes one per line, or objects framed as
+// "<sha256> <size>\n" followed by the bytes.
+priv const BATCH_HASHES: u64 = 1000
+priv const BATCH_OBJECTS: u64 = 256
+
+priv fn hash_lines(data: [u8]) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let text = try { std.bytes.to_str(data)? } catch { _ => return .None }
+    for line in text.split("\n") {
+        let h = line.trim()
+        if h == "" { continue }
+        if !is_hash(h) { return .None }
+        out.push(h.clone())
+    }
+    .Some(out)
+}
+
+@derive(Copy)
+priv struct Frame {
+    start: u64,
+    end: u64,
+}
+
+// The objects of a framed body, or none when it is malformed.
+priv fn frames(data: [u8]) -> Option<Vec<(str, Frame)>> {
+    let out: Vec<(str, Frame)> = []
+    let at: u64 = 0
+    while at < data.len() {
+        let nl = at
+        while nl < data.len() && data[nl] != '\n' { nl += 1 }
+        if nl == data.len() || nl - at < 66 || nl - at > 90 { return .None }
+        let head = try { std.bytes.to_str(data[at..nl])? } catch { _ => return .None }
+        if head.byte(64) != ' ' { return .None }
+        let hash = head[0..64].clone()
+        if !is_hash(hash) { return .None }
+        let size = try { std.num.parse_u64(head[65..head.len()])? } catch { _ => return .None }
+        let start = nl + 1
+        if size > data.len() - start { return .None }
+        out.push((hash, Frame { start, end: start + size }))
+        at = start + size
+    }
+    .Some(out)
+}
+
+priv fn push_frame(mut out: Vec<u8>, hash: str, data: [u8]) {
+    out.push_bytes(std.bytes.of_str(hash).view_of())
+    out.push(' ')
+    out.push_bytes(std.bytes.of_str(std.text.show(data.len())).view_of())
+    out.push('\n')
+    out.push_bytes(data)
+}
+
+priv fn batch(op: str, content_length: str, store: Store, max_bytes: i64) needs { bhost.Host } fails { Need, Broken } {
+    if declared_too_large(content_length, max_bytes) { return respond_json(413, reason("too-large")) }
+    let data = io(jo([("op", jq("body"))]))? ?? []
+    if data.len().to_i64() > max_bytes { return respond_json(413, reason("too-large")) }
+    if op == "have" {
+        let .Some(hashes) = hash_lines(data.view_of()) else { return respond_json(400, reason("bad-batch")) }
+        if hashes.len() > BATCH_HASHES { return respond_json(400, reason("batch-too-large")) }
+        let gone = store.missing(hashes.view_of())?
+        return respond_json(200, jo([("missing", jstrings(gone.view_of()))]))
+    }
+    if op == "get" {
+        let .Some(hashes) = hash_lines(data.view_of()) else { return respond_json(400, reason("bad-batch")) }
+        if hashes.len() > BATCH_OBJECTS { return respond_json(400, reason("batch-too-large")) }
+        let got = store.get_all(hashes.view_of())?
+        // As many as fit in one object's worth of bytes (at least one); the command asks again
+        // for the rest. An object the store lacks is left out.
+        let out: Vec<u8> = []
+        for i in 0..hashes.len() {
+            let .Some(body) = got[i].clone() else { continue }
+            if out.len() > 0 && (out.len() + body.len()).to_i64() > max_bytes { break }
+            push_frame(mut out, hashes[i], body.view_of())
+        }
+        effect_with(jo([("t", jq("respond")), ("status", "200"), ("headers", jo([("content-type", jq("application/octet-stream"))]))]), out.view_of())
+        return
+    }
+    if op == "put" {
+        let .Some(list) = frames(data.view_of()) else { return respond_json(400, reason("bad-batch")) }
+        if list.len() > BATCH_OBJECTS { return respond_json(400, reason("batch-too-large")) }
+        let names: Vec<str> = []
+        for (h, _) in list { names.push(h.clone()) }
+        let absent = Set.new<str>()
+        for h in store.missing(names.view_of())? { let _ = absent.insert(h.clone()) }
+        // Every object is checked before any is stored, so a bad batch stores nothing.
+        let chunk_names: Vec<str> = []
+        for (hash, f) in list {
+            let body = data.view_of()[f.start..f.end]
+            let own = sha256_hex(body) == hash
+            if own == bcore.is_manifest(body) { return respond_json(400, jo([("reason", jq("hash-mismatch")), ("hash", jq(hash))])) }
+            if bcore.is_manifest(body) {
+                let .Some(chunks) = bcore.parse_manifest(body) else { return respond_json(400, jo([("reason", jq("bad-manifest")), ("hash", jq(hash))])) }
+                for c in chunks {
+                    if c.size > bcore.MAX_CHUNK { return respond_json(400, jo([("reason", jq("bad-manifest")), ("hash", jq(hash))])) }
+                    chunk_names.push(c.hash.clone())
+                }
+            }
+        }
+        // A manifest's chunks must be stored already, or come in the same batch.
+        let sent = Set.new<str>()
+        for (h, _) in list { let _ = sent.insert(h.clone()) }
+        let outside: Vec<str> = []
+        for c in chunk_names { if !sent.contains(c) { outside.push(c.clone()) } }
+        let gone = store.missing(outside.view_of())?
+        if gone.len() > 0 { return respond_json(409, jo([("reason", jq("missing-chunk")), ("hash", jq(gone[0]))])) }
+        for (hash, f) in list {
+            if absent.remove(hash) { store.put_new(data.view_of()[f.start..f.end], hash) }
+        }
+        return respond_json(200, jo([("stored", ji(names.len().to_i64()))]))
+    }
+    respond_json(404, reason("no-such-route"))
+}
+
 priv fn header(request: std.json.Value, name: str) -> str {
     let .Some(headers) = field(request, "headers") else { return "" }
     as_str(field(headers, name)) ?? ""
@@ -231,6 +345,9 @@ pub fn route(env: std.json.Value, request: std.json.Value) needs { bhost.Host } 
     if parts.len() == 4 && parts[2] == "objects" {
         let method = as_str(field(request, "method")) ?? "GET"
         let length = as_str(field(request, "contentLength")) ?? ""
+        if method == "POST" && (parts[3] == "have" || parts[3] == "get" || parts[3] == "put") {
+            return batch(parts[3], length, Store { repo: name }, settings.max_object_bytes)?
+        }
         return objects(method, length, Store { repo: name }, parts[3], settings.max_object_bytes)?
     }
     if parts.len() > 2 { return respond_json(404, reason("no-such-route")) }

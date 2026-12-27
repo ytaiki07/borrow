@@ -153,3 +153,77 @@ describe('large files as chunks', () => {
     for (const gone of [unused, await hashOf(c), await hashOf(d)]) expect(await stored(repo, gone)).toBeNull()
   })
 })
+
+describe('batches of objects', () => {
+  const post = (repo: Repo, op: string, body: string | Uint8Array) => target.request(`${repo.path}/objects/${op}`, { method: 'POST', body })
+  const frame = async (...objs: (string | Uint8Array)[]) => {
+    const parts: Uint8Array[] = []
+    for (const o of objs) {
+      const b = typeof o === 'string' ? new TextEncoder().encode(o) : o
+      parts.push(new TextEncoder().encode(`${await hashOf(b)} ${b.length}\n`), b)
+    }
+    return joined(...parts)
+  }
+  const named = async (hash: string, body: Uint8Array | string) => {
+    const b = typeof body === 'string' ? new TextEncoder().encode(body) : body
+    return joined(new TextEncoder().encode(`${hash} ${b.length}\n`), b)
+  }
+  const unframe = (data: Uint8Array) => {
+    const out: [string, string][] = []
+    let at = 0
+    while (at < data.length) {
+      const nl = data.indexOf(10, at)
+      const [hash, size] = new TextDecoder().decode(data.subarray(at, nl)).split(' ')
+      out.push([hash!, new TextDecoder().decode(data.subarray(nl + 1, nl + 1 + Number(size)))])
+      at = nl + 1 + Number(size)
+    }
+    return out
+  }
+
+  test('have answers which of many hashes are missing, in one request', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const [a, b] = [await hashOf('a\n'), await hashOf('b\n')]
+    const r = await post(repo, 'have', `${a}\n${b}\n`)
+    expect(r.status).toBe(200)
+    expect(await r.json()).toEqual({ missing: [b] })
+    expect((await post(repo, 'have', 'not a hash\n')).status).toBe(400)
+  })
+
+  test('put stores many objects at once, and stores none when one is wrong', async () => {
+    const repo = new Repo()
+    const r = await post(repo, 'put', await frame('one\n', 'two\n'))
+    expect([r.status, await r.json()]).toEqual([200, { stored: 2 }])
+    expect(await repo.text(await hashOf('two\n'))).toBe('two\n')
+    const bad = joined(await frame('three\n'), await named(await hashOf('x'), 'four\n'))
+    const refused = await post(repo, 'put', bad)
+    expect(refused.status).toBe(400)
+    expect((await objects(repo.path, 'HEAD', await hashOf('three\n'))).status).toBe(404)
+    expect((await post(repo, 'put', 'garbage')).status).toBe(400)
+  })
+
+  test('a manifest may come in the same batch as its chunks', async () => {
+    const repo = new Repo()
+    const [a, b] = [bytes(3000, 11), bytes(4000, 12)]
+    const file = await hashOf(joined(a, b))
+    const alone = await post(repo, 'put', await named(file, await manifest(a, b)))
+    expect([alone.status, ((await alone.json()) as { reason: string }).reason]).toEqual([409, 'missing-chunk'])
+    const r = await post(repo, 'put', joined(await frame(a, b), await named(file, await manifest(a, b))))
+    expect(r.status).toBe(200)
+    expect((await stored(repo, file))!.encoding).toBe('manifest')
+  })
+
+  test('get answers many objects, leaves out what it lacks, and stops before too many bytes', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    const [a, b, none] = [await hashOf('a\n'), await hashOf('b\n'), await hashOf('none')]
+    const r = await post(repo, 'get', `${a}\n${none}\n${b}\n`)
+    expect(r.status).toBe(200)
+    expect(unframe(new Uint8Array(await r.arrayBuffer()))).toEqual([[a, 'a\n'], [b, 'b\n']])
+    // MAX_OBJECT_BYTES is 8 MiB: two 5 MiB objects come one at a time.
+    const big = [bytes(5 << 20, 1), bytes(5 << 20, 2)]
+    await post(repo, 'put', await frame(big[0]!))
+    await post(repo, 'put', await frame(big[1]!))
+    const [h0, h1] = [await hashOf(big[0]!), await hashOf(big[1]!)]
+    const first = unframe(new Uint8Array(await (await post(repo, 'get', `${h0}\n${h1}\n`)).arrayBuffer()))
+    expect(first.map(([h]) => h)).toEqual([h0])
+  })
+})

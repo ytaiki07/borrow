@@ -78,6 +78,15 @@ export class Repo extends DurableObject<Env> {
     })
   }
 
+  // Answers a client's close frame, so that the client need not wait for it.
+  override webSocketClose(ws: WebSocket, code: number) {
+    try {
+      ws.close(code === 1005 || code === 1006 ? 1000 : code, 'closing')
+    } catch {
+      // Already closed.
+    }
+  }
+
   override async alarm() {
     await this.serial(async () => {
       await this.apply(await drive(this.io, [envBytes(this.env)], (e, [v]) => e.bw_alarm(v!.ptr, v!.len)))
