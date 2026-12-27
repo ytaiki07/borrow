@@ -68,7 +68,7 @@ git のサーバーと同じく、サーバーは誰も認証しない。つな�
 
 手元用のコマンド `borrow`（`blood/cli`、ネイティブの実行ファイル）で、手元のディレクトリを作業コピーにする。Releases から取るか、`bun run build:cli` で `dist/client/borrow` に作る。
 
-名前は `BORROW_NAME`、なければログイン名（`USER`）で名乗る。`init` は `admin`、ほかは `agent` として送る。前段が自分の資格情報を求めるときは、git の `http.extraHeader` と同じく `BORROW_EXTRA_HEADER`（`Name: value`）に入れると、すべての要求に付けて送る。https と wss には Blood の TLS 1.3 を使うが、**Blood の TLS と暗号はまだ監査されていない**。社内の CA で署名したサーバーには、`SSL_CERT_FILE` にその PEM を渡す。
+名前は `BORROW_NAME`、なければログイン名（`USER`）で名乗る。`init` と `verify` は `admin`、ほかは `agent` として送る。前段が自分の資格情報を求めるときは、git の `http.extraHeader` と同じく `BORROW_EXTRA_HEADER`（`Name: value`）に入れると、すべての要求に付けて送る。https と wss には Blood の TLS 1.3 を使うが、**Blood の TLS と暗号はまだ監査されていない**。社内の CA で署名したサーバーには、`SSL_CERT_FILE` にその PEM を渡す。
 
 git と違って、`push` のときに自分が変えた行だけを借りてから統合する。同じ行をほかの人が変えていればその場で断られ、違う行なら古い版から変えたものでもサーバーが今の版に差し込む。
 
@@ -96,6 +96,7 @@ borrow pull
 | `borrow pointers` | ポインターの一覧 |
 | `borrow switch <ポインター>` | 変更のない作業コピーを別のポインターの版にする |
 | `borrow remote [set-url <URL>]` | リポジトリの URL を見る・変える |
+| `borrow verify [--repair]` | サーバーの版が挙げる中身とチャンクが、置き場に揃っているかを確かめる（`admin` として送る）。`--repair` なら、欠けたものを手元の中身の写しか作業コピーのファイルから送り直す |
 | `borrow help [<コマンド>]`・`borrow <コマンド> --help` | 使い方（全体か、そのコマンドだけ）。`borrow --version` で版 |
 
 - 作業コピーの状態は `.borrow/` に置く。`.git` と `.borrow` は追わない。どこかの段が `.git` か `.borrow`（大文字小文字を問わない）のパスや NUL を含むパスは、サーバーが `bad-path` で断り、コマンドも書かない。シンボリックリンクになったディレクトリを通して書くことも断る（作業コピーの外に書かないため）。`.borrowignore` には `.gitignore` の簡単な書き方（`*`・`**`・`?`、末尾の `/`、`/` を含むものは根から、`!` で前の行が外したものを戻す）が使える。`.gitignore` と同じく最後に当てはまった行が決め、外したディレクトリの中は戻せない
@@ -140,6 +141,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `pending`       | checker | 待っている統合と、それぞれに足りない検査                                                                                                   |
 | `check`         | checker | `{ tree, name, passed }`。待っている統合を流し直す                                                                                         |
 | `approve`       | admin   | `{ pending }`。凍結中の統合を承認して通す                                                                                                  |
+| `verify`        | admin   | 版・木・待っている統合が挙げる中身と、残るマニフェストのチャンクのうち、置き場にないもの。`{ objects, chunks, missing: [{ hash, file }] }`。`file` はその中身を含むファイル（チャンクなら大きいファイルのマニフェスト）で、持っている人が送り直せばよい |
 | `gc`            | admin   | `{ graceMs? }`。どこからも辿れない中身と木を消す（下の「掃除」）                                                                             |
 | `destroy`       | admin   | `{ confirm: 'destroy' }`。`ALLOW_DESTROY` が `true` のときだけ。リポジトリの状態（版・ポインター・借用・記録）と中身をすべて消し、つないでいる全員に `destroyed` を送り、送ってきた接続のほかはすべて切る |
 

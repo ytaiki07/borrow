@@ -2,8 +2,8 @@ import { env } from 'cloudflare:workers'
 import { runInDurableObject } from 'cloudflare:test'
 import { describe, expect, test } from 'vitest'
 
-import { Repo } from '../test/client.ts'
-import { once } from '../test/host/host.ts'
+import { Repo } from '../../test/client.ts'
+import { once } from '../../test/host/host.ts'
 
 const stub = (repo: Repo) => env.REPO.get(env.REPO.idFromName(repo.name))
 
