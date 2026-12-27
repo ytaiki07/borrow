@@ -3,7 +3,7 @@ namespace bcli
 pub const VERSION: str = "0.1.0"
 
 // Each command: its name, how to call it, and what it does.
-pub const COMMANDS: [(str, str, str); 14] = [
+pub const COMMANDS: [(str, str, str); 15] = [
     ("init", "borrow init <repo-url> [-p <pointer>]", "create a repository from the current directory (as admin)"),
     ("clone", "borrow clone <repo-url> [<dir>] [-p <pointer>]", "download a pointer's version into a new working copy"),
     ("status", "borrow status", "show what changed here since the version you have"),
@@ -17,6 +17,7 @@ pub const COMMANDS: [(str, str, str); 14] = [
     ("pointers", "borrow pointers", "list the pointers"),
     ("switch", "borrow switch <pointer>", "move a clean working copy to another pointer"),
     ("remote", "borrow remote [set-url <repo-url>]", "show or change the repository URL"),
+    ("git-export", "borrow git-export [-m <message>] [--push <remote>/<branch>]", "commit the version this working copy is at to Git in the same directory (a read-only mirror: only forward from the last export) and tag it; --push sends it to a Git host"),
     ("verify", "borrow verify [--repair]", "check that the server still has every object its versions name; with --repair, send again the ones this working copy has"),
 ]
 

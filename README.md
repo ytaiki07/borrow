@@ -109,13 +109,30 @@ borrow push -m "use the new api"                    # ends both holds
 | `borrow pointers` | List the pointers |
 | `borrow switch <pointer>` | Move a working copy with no changes to another pointer's version |
 | `borrow remote [set-url <url>]` | Show or change the repository URL |
+| `borrow git-export [-m <message>] [--push <remote>/<branch>]` | Commit the version this working copy is at to Git in the same directory and tag it `borrow/<pointer>/v<N>`; `--push` sends both to a Git host (see "Working with Git") |
 | `borrow verify [--repair]` | Check that the bucket still has every object and chunk the server's versions name (sent as `admin`). With `--repair`, send the missing ones again from the local copies of objects or the working copy's files |
 | `borrow help [<command>]`, `borrow <command> --help` | Usage (all, or one command). `borrow --version` prints the version |
 
-- A working copy keeps its state in `.borrow/`. `.git` and `.borrow` are not tracked. Paths with a `.git` or `.borrow` segment (any case) or a NUL are refused by the server with `bad-path` and never written by the command. Writing through a directory that is a symbolic link is refused too, so nothing is written outside the working copy. `.borrowignore` takes a simple form of `.gitignore` syntax (`*`, `**`, `?`, a trailing `/`, patterns with `/` anchored at the root, and `!` to take back what an earlier line left out). As in `.gitignore`, the last matching line decides, and nothing inside an ignored directory can be taken back
+- A working copy keeps its state in `.borrow/`. `.git` and `.borrow` are not tracked. Paths with a `.git` or `.borrow` segment (any case) or a NUL are refused by the server with `bad-path` and never written by the command. Writing through a directory that is a symbolic link is refused too, so nothing is written outside the working copy. `.borrowignore` takes a simple form of `.gitignore` syntax (`*`, `**`, `?`, a trailing `/`, patterns with `/` anchored at the root, and `!` to take back what an earlier line left out). As in `.gitignore`, the last matching line decides, and nothing inside an ignored directory can be taken back. A working copy without `.borrowignore` reads `.gitignore` instead
 - `.borrow/index.json` remembers each file's size, times, inode and hash, as git's index does, so `status`, `diff` and `push` read only the files that changed
 - A `push` keeps the `op` it sent in `.borrow/push.json` until its outcome is known. If the answer is lost (a dropped connection, a stopped command), the next `push` asks the server what became of it first, so it never integrates twice
 - If `push` is refused because the same lines changed, keep a copy of your edit, run `borrow restore <path>` and `borrow pull`, and edit again. No merge markers are written
+
+### Working with Git
+
+borrow is the source of truth, and Git is a read-only mirror of it, so that pull requests, CI and editors that read Git still work. Agents change files only through borrow, and only borrow writes to the Git branch, so the two never disagree.
+
+```sh
+cd existing-git-checkout
+borrow init https://borrow.example.com/repos/app    # its files become v1; .gitignore is used while there is no .borrowignore
+# ... agents clone, hold, edit and push ...
+borrow pull
+borrow git-export --push origin/borrow              # commit the current version and push it with its tag
+```
+
+- Each export is one commit whose message ends with `Borrow-Pointer` and `Borrow-Version` trailers, and is tagged `borrow/<pointer>/v<N>`. `.borrow/` is kept out of Git through `.git/info/exclude`
+- An export only moves Git forward. It is refused when the working copy has changes, when Git already has a newer version, or when the branch has commits that did not come from borrow since the last export. A change made in Git goes into borrow by hand (edit and `borrow push`), after which the branch is reset to the last export
+- `--push` is a plain `git push`, so Git refuses it if the remote branch has moved. Protect that branch on the Git host so that only the account that runs `git-export` can push to it. Review on a pull request from that branch; fixes it asks for are made in borrow
 
 ## API
 
