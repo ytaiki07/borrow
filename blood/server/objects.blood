@@ -45,13 +45,19 @@ pub fn as_text(data: [u8]) -> bool {
 
 // The hash of a tree: SHA-256 of the JSON array of [path, hash] pairs sorted by path, as
 // JavaScript wrote it (JSON.stringify, strings compared by UTF-16 code units).
-pub fn tree_hash(files: Files) -> str {
+// The positions of `files` in path order, as JavaScript sorts strings.
+pub fn path_order(files: Files) -> Vec<u64> {
     let order: Vec<u64> = []
     for i in 0..files.len() { order.push(i) }
     // Paths are unique keys, so two never compare equal.
     let paths: Vec<str> = []
     for i in 0..files.len() { paths.push(files.path(i)) }
     order.sort_by { a, b => if js_less(paths[a], paths[b]) { std.Ordering.Less } else { std.Ordering.Greater } }
+    order
+}
+
+pub fn tree_hash(files: Files) -> str {
+    let order = path_order(files)
     let items: Vec<str> = []
     for i in order {
         let pair: Vec<str> = [jq(files.path(i)), jq(files.hash(i))]
