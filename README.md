@@ -34,7 +34,7 @@
 
 要求の本体は `MAX_OBJECT_BYTES` を 1 バイト超えたところで読むのをやめて渡すこと（`main.ts` の `bodyUpTo`）。`Content-Length` のない本体をまるごと読むと、そこでメモリを使い切りうる。
 
-ビルドしたものは [Releases](https://github.com/ytaiki07/borrow/releases) にも置く（`v` で始まるタグを打つと `.github/workflows/release.yml` が作る）。`borrow.wasm` と、Linux（x86_64・arm64）と macOS（arm64）のコマンド、`SHA256SUMS`。
+ビルドしたものは [Releases](https://github.com/ytaiki07/borrow/releases) にも置く。`borrow.wasm` と、Linux（x86_64・arm64）と macOS（arm64）のコマンド、`SHA256SUMS`。タグは手で打たない。main で検査が通るたびに `.github/workflows/release.yml` が semantic-release でコミットの書き方から次の版を決め、タグとリリースを作る（「開発」のコミットの書き方を参照）。
 
 ### 誰がつないでいるか
 
@@ -230,6 +230,17 @@ bun run check
 - `bun run check:proofs`：Lean の証明をビルドし、証明済みのモデルの表を作り直して Blood の実装と突き合わせる
 - `bun run check:spec`：TLC で `Borrow.cfg`（安全性）と `Liveness.cfg`（活性）を検査する
 - `bun run check`：型検査・テスト・証明・仕様をまとめて行う。GitHub Actions（`.github/workflows/check.yml`）が push と pull request のたびに流す
+
+### コミットの書き方
+
+版は [Conventional Commits](https://www.conventionalcommits.org/ja/v1.0.0/) の書き方から決まる。PR のコミットはこの形でないと検査で落ちる。
+
+- `fix: …`：直した。次の版は `0.1.1` のように 3 つ目が上がる
+- `feat: …`：足した。`0.2.0` のように 2 つ目が上がる
+- `feat!: …` か、本文に `BREAKING CHANGE: …`：互換が壊れる。`1.0.0` のように 1 つ目が上がる
+- `docs:`・`test:`・`ci:`・`refactor:`・`chore:` など：版は上がらない
+
+`(cli)` のように範囲を付けてもよい（`fix(cli): …`）。リリースのコマンドは、その版を `borrow --version` で答える。
 
 ## 検証
 
