@@ -1,19 +1,62 @@
 name: release
 
-# Pushing a tag like v0.1.0 builds the server module and the command, and attaches them to a
-# GitHub release, so people can use borrow without installing Blood.
+# After check passes on main, semantic-release reads the commit messages since the last tag
+# (Conventional Commits: fix → patch, feat → minor, a breaking change → major). When they call
+# for a release, this builds the server module and the command with that version, tags the
+# commit, and attaches them to a GitHub release. With no v* tag yet, the first release is v0.1.0.
 on:
-  push:
-    tags: ["v*"]
+  workflow_run:
+    workflows: [check]
+    types: [completed]
+    branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  version:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      first: ${{ steps.next.outputs.first }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: bun install --frozen-lockfile
+      - id: next
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$(git tag -l 'v*')" ]; then
+            echo "version=0.1.0" >> "$GITHUB_OUTPUT"
+            echo "first=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git checkout -B main
+          npx semantic-release --dry-run
+          if [ -f .next-version ]; then echo "version=$(cat .next-version)" >> "$GITHUB_OUTPUT"; fi
+
   wasm:
+    needs: version
+    if: needs.version.outputs.version != ''
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
       - uses: ./.github/actions/tools
       - run: scripts/build-wasm.sh
       - uses: actions/upload-artifact@v4
@@ -22,6 +65,8 @@ jobs:
           path: dist/borrow.wasm
 
   cli:
+    needs: version
+    if: needs.version.outputs.version != ''
     strategy:
       matrix:
         include:
@@ -31,7 +76,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
       - uses: ./.github/actions/tools
+      - name: Set the version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          perl -pi -e 's/^pub const VERSION: str = ".*"/pub const VERSION: str = "$ENV{VERSION}"/' blood/cli/commands.blood
+          grep -q "\"$VERSION\"" blood/cli/commands.blood
       - run: scripts/build-cli.sh && mv dist/client/borrow "dist/${{ matrix.name }}"
       - uses: actions/upload-artifact@v4
         with:
@@ -39,20 +92,40 @@ jobs:
           path: dist/${{ matrix.name }}
 
   release:
-    needs: [wasm, cli]
+    needs: [version, wasm, cli]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: out
           merge-multiple: true
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Checksums
         run: |
           cd out
           chmod +x borrow-*
           sha256sum * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes *
+      - name: First release
+        if: needs.version.outputs.first == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create v0.1.0 --repo "$GITHUB_REPOSITORY" --target "${{ github.event.workflow_run.head_sha }}" --title v0.1.0 --generate-notes out/*
+      - uses: oven-sh/setup-bun@v2
+        if: needs.version.outputs.first != 'true'
+      - uses: actions/setup-node@v4
+        if: needs.version.outputs.first != 'true'
+        with:
+          node-version: "22"
+      - name: semantic-release
+        if: needs.version.outputs.first != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          bun install --frozen-lockfile
+          git checkout -B main
+          npx semantic-release

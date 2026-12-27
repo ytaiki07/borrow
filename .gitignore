@@ -8,3 +8,5 @@ spec/*_TTrace_*.tla
 dist/
 data/
 .secrets
+.next-version
+out/
