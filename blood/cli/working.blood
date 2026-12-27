@@ -173,7 +173,7 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
 
 // Borrows `regions`, waiting for them when `wait` says so. Answers false when Ctrl-C stopped the
 // wait, after withdrawing it.
-priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions: [str], wait: bool, watch: Option<std.sys.SignalWatcher>) -> bool
+priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions: [str], kind: str, wait: bool, watch: Option<std.sys.SignalWatcher>) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals } fails { Fail } {
     let targets = std.buf.new<std.json.Value>()
     for reg in regions {
@@ -186,7 +186,7 @@ priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions
     let o = std.json.object()
     o.push("task", jstr(task))
     o.push("targets", .List { items: targets })
-    o.push("kind", jstr("mut"))
+    o.push("kind", jstr(kind))
     o.push("wait", jbool(wait))
     let r = s.send("borrow", move o)?
     if r.status == 200 { return true }
@@ -307,7 +307,7 @@ pub fn cmd_push(argv: [str]) -> u8
     }
     let borrowed = missing.len() > 0
     if borrowed {
-        if !take_borrows(mut s, task, pointer, base, missing.view_of(), wait, watch)? {
+        if !take_borrows(mut s, task, pointer, base, missing.view_of(), "mut", wait, watch)? {
             give_back(mut s, task)?
             warn("stopped; nothing was pushed, and what this push held was given back")
             return STOPPED
@@ -407,11 +407,60 @@ priv fn finish_push(mut w: Workdir, r: Remote, mut s: Session, pointer: str, bas
     0
 }
 
+// Quotes an argument for sh.
+priv fn sh_quote(s: str) -> str {
+    let out = "'"
+    for ch in s.chars() {
+        if ch == '\'' { out.push("'\\''") } else { out.push_char(ch) }
+    }
+    out.push("'")
+    out
+}
+
+// Runs `borrow hold` again in the background, detached from this terminal, and returns once it
+// holds the regions (or is waiting for them), so that editing can start straight away. What it
+// prints goes to .borrow/hold.log; it gives the regions back when they are pushed or when it is
+// stopped (`borrow release`).
+priv fn hold_in_background(w: Workdir, regions: [str], read: bool, wait: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Fail } {
+    let me = try { std.sys.Process.self_path()? } catch { e => fail io_fail(e) }
+    let log = "${w.root}/$META/hold.log"
+    let before: u64 = try { std.sys.Fs.read(log)?.len() } catch { _ => 0 }
+    let line = "exec ${sh_quote(me)} hold"
+    if read { line.push(" --read") }
+    if wait { line.push(" --wait") }
+    for r in regions { line.push(" ${sh_quote(r)}") }
+    line.push(" >> ${sh_quote(log)} 2>&1 < /dev/null &")
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, line)
+    std.sys.in_dir(mut cmd, w.root)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_fail(e) }
+    if !(out.status is .Code { code: 0 }) { fail oops("could not start borrow hold in the background") }
+    for _ in 0..600 {
+        std.time.sleep(std.time.millis(100))
+        let all = try { std.sys.Fs.read(log)? } catch { _ => [] }
+        if all.len() <= before { continue }
+        let text = std.text.from_utf8_lossy(all.view_of()[before..all.len()])
+        if text.contains("holding ") || text.contains("reading ") {
+            say("${text.trim()} (in the background; `borrow release` gives them back)")
+            return 0
+        }
+        if text.contains("waiting for ") {
+            say("${text.trim()} (in the background; it holds them once they are returned, see .borrow/hold.log)")
+            return 0
+        }
+        if text.contains("borrow:") || text.contains("stopped") { fail oops(text.trim().replace("borrow: ", "")) }
+    }
+    fail oops("borrow hold did not start in time; see .borrow/hold.log")
+}
+
 pub fn cmd_hold(argv: [str]) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Signals }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Signals, std.sys.Process }
     fails { Fail } {
-    let a = parse_args(argv, [], ["--wait"])?
-    if a.args.len() == 0 { fail usage("usage: borrow hold <path>[#L<from>-<to>]... [--wait]") }
+    let a = parse_args(argv, [], ["--wait", "--read", "--background", "-b"])?
+    if a.args.len() == 0 { fail usage("usage: borrow hold <path>[#L<from>-<to>]... [--read] [--wait] [--background]") }
+    let read = a.has("--read")
     let w = Workdir.find(".")?
     let regions: Vec<str> = []
     for arg in a.args {
@@ -423,6 +472,7 @@ pub fn cmd_hold(argv: [str]) -> u8
         let .Some(reg) = bcore.normalize_region("${rel[0]}$lines") else { fail usage("not a region: $arg") }
         regions.push(reg)
     }
+    if a.has("--background") || a.has("-b") { return hold_in_background(w, regions.view_of(), read, a.has("--wait"))? }
     let r = Remote.of(w.state.url)?
     let task = w.state.task.clone()
     let s = Session.open(r)?
@@ -432,13 +482,18 @@ pub fn cmd_hold(argv: [str]) -> u8
     let open = std.json.object()
     open.push("task", jstr(task))
     let _ = s.must("open", move open)?
-    if !take_borrows(mut s, task, w.state.pointer, w.state.version, regions.view_of(), a.has("--wait"), watch)? {
+    let kind = if read { "shared" } else { "mut" }
+    if !take_borrows(mut s, task, w.state.pointer, w.state.version, regions.view_of(), kind, a.has("--wait"), watch)? {
         give_back(mut s, task)?
         warn("stopped before anything was held")
         return STOPPED
     }
     let joined = std.text.join(regions, ", ")
-    say("holding $joined on ${w.state.pointer} (from v${w.state.version}); edit, then run `borrow push`. Ctrl-C gives them back.")
+    if read {
+        say("reading $joined on ${w.state.pointer} (from v${w.state.version}); a push is refused if someone changes them first. Ctrl-C gives them back.")
+    } else {
+        say("holding $joined on ${w.state.pointer} (from v${w.state.version}); edit, then run `borrow push`. Ctrl-C gives them back.")
+    }
     loop {
         // Notices that arrive while holding.
         let i: u64 = 0
@@ -447,6 +502,7 @@ pub fn cmd_hold(argv: [str]) -> u8
             if jtext(e, "task") == .Some(task.clone()) {
                 if jtext(e, "event") == .Some("revoked") { warn("${jtext(e, "region") ?? "?"} was taken back (${jtext(e, "why") ?? "?"})") }
                 if jtext(e, "event") == .Some("frozen") { warn("${jtext(e, "pointer") ?? "?"} was frozen") }
+                if jtext(e, "event") == .Some("changed") { warn("${jtext(e, "region") ?? "?"}, which you read, was changed by someone else; run `borrow pull` and check your work before pushing") }
             }
             i = i + 1
         }
@@ -471,6 +527,20 @@ pub fn cmd_hold(argv: [str]) -> u8
             }
         }
     }
+}
+
+pub fn cmd_release(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, [], [])?
+    if a.args.len() > 0 { fail usage("usage: borrow release") }
+    let w = Workdir.find(".")?
+    let r = Remote.of(w.state.url)?
+    let s = Session.open(r)?
+    defer Session.close(move s)
+    give_back(mut s, w.state.task)?
+    say("gave back everything this working copy held")
+    0
 }
 
 pub fn cmd_restore(argv: [str]) -> u8

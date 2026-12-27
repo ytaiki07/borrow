@@ -205,6 +205,45 @@ describe('pushing', () => {
     expect(await repo.file('a.txt')).toBe('mine\n')
   })
 
+  test('hold --background returns at once and keeps the region until it is pushed', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(4) })
+    const one = await cloned(repo, 'a1')
+    const out = await ok(one, ['hold', '--background', 'a.txt#L2-2'], 'a1')
+    expect(out).toContain('holding a.txt#L2-2 on main (from v1)')
+    await repo.task('a2', 't2')
+    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])).body.reason).toBe('busy')
+    await writeFile(join(one, 'a.txt'), lines(4).replace('line 2', 'mine'))
+    await ok(one, ['push'], 'a1')
+    expect(await repo.file('a.txt')).toBe(lines(4).replace('line 2', 'mine'))
+    // The holder in the background finds nothing held any more and stops.
+    let left = 0
+    for (let i = 0; i < 50; i++) {
+      left = (await readFile(join(one, '.borrow', 'hold.log'), 'utf8')).includes('nothing is held any more') ? 0 : 1
+      if (left === 0) break
+      await new Promise((r) => setTimeout(r, 200))
+    }
+    expect(left).toBe(0)
+    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])).status).toBe(200)
+  })
+
+  test('hold --read makes a push fail when someone changes what was read, and release gives it back', async () => {
+    const repo = await Repo.create({ 'api.txt': 'v1\n', 'use.txt': 'calls v1\n' })
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    expect(await ok(one, ['hold', '--read', '--background', 'api.txt'], 'a1')).toContain('reading api.txt')
+    // Reading does not stop anyone else from writing.
+    await writeFile(join(two, 'api.txt'), 'v2\n')
+    await ok(two, ['push'], 'a2')
+    await writeFile(join(one, 'use.txt'), 'calls v1 more\n')
+    const refused = await cli(one, ['push'], as('a1'))
+    expect(refused.code).toBe(1)
+    expect(refused.output).toContain('a file you read was changed by someone else')
+    await ok(one, ['release'], 'a1')
+    await ok(one, ['pull'], 'a1')
+    await ok(one, ['push'], 'a1')
+    expect(await repo.file('use.txt')).toBe('calls v1 more\n')
+  })
+
   test('Ctrl-C on hold gives the regions back at once, without waiting for the lease', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const wc = await cloned(repo, 'a1')
