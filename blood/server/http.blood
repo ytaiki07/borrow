@@ -205,7 +205,7 @@ priv fn objects(method: str, content_length: str, store: Store, hash: str, max_b
 // Many objects in one request, so that a command sends and fetches a tree's files in a few round
 // trips instead of one per file. Bodies are hashes one per line, or objects framed as
 // "<sha256> <size>\n" followed by the bytes.
-priv const BATCH_HASHES: u64 = 1000
+priv const BATCH_HASHES: u64 = 500
 priv const BATCH_OBJECTS: u64 = 256
 
 priv fn hash_lines(data: [u8]) -> Option<Vec<str>> {

@@ -54,10 +54,10 @@ priv fn fetch_fail(what: str, e: http.ClientError) -> Fail {
 }
 
 // Objects go in batches, several batches at a time on kept-alive connections; the client resends
-// one that failed in transit (see main.blood). A batch stays under the server's limits (1,000
+// one that failed in transit (see main.blood). A batch stays under the server's limits (500
 // hashes to ask about, 256 objects, and its largest object's size in bytes) and small enough that
 // the bodies it holds do too.
-priv const ASK_BATCH: u64 = 1000
+priv const ASK_BATCH: u64 = 500
 priv const OBJECT_BATCH: u64 = 256
 priv const BATCH_BYTES: u64 = 4194304
 priv const IN_FLIGHT: u64 = 4
