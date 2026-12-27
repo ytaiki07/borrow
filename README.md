@@ -16,7 +16,7 @@ There are only three mechanisms, and everything else is built from them.
 
 Pointers can carry tags, and conditions ("only advance to a tree that passed this check") attach to a pointer or a tag. Code freeze is the one built-in, expressed by the reserved tag `sys:freeze`.
 
-Contents are stored per repository under `<repository>/<SHA-256>`, gzip-compressed when that makes them smaller. Files over 4 MiB are cut into content-defined chunks (1–4 MiB), as restic and borg do, and the list of chunks (the manifest) is kept in the version as the file's content. A large file changed a little stores only its changed chunks and a new manifest. The server holds one object at a time (8 MiB by default), so its memory use does not depend on file size.
+Contents are stored per repository under `<repository>/<SHA-256>`, gzip-compressed when that makes them smaller. Files over 1 MiB are cut into content-defined chunks (16–256 KiB), as restic and borg do. A version names every file by the SHA-256 of its bytes, and a large file's list of chunks (its manifest) is kept under that name, so a large file changed a little stores only its changed chunks and a new manifest, and changing how files are cut renames nothing. Versions made before 1.0, whose large files are named by their manifest, still read back, and an unchanged file keeps its old name; a command older than 1.0 cannot read large files pushed by 1.0 and says so. The server holds one object at a time (8 MiB by default), so its memory use does not depend on file size.
 
 ## Running the server
 
@@ -60,7 +60,7 @@ The host passes these to `bw_fetch` and the rest. Empty means the default; an in
 | `LEASE_MS`         | `30000`       | Length of a lease                          |
 | `MAX_BORROW_MS`    | `3600000`     | How long a borrow may be held              |
 | `GC_GRACE_MS`      | `86400000`    | How long `gc` leaves newly stored objects alone |
-| `MAX_OBJECT_BYTES` | `8388608`     | Largest object (a chunk, a manifest, a file up to 4 MiB); larger is `413` |
+| `MAX_OBJECT_BYTES` | `8388608`     | Largest object (a chunk, a manifest, a file up to 1 MiB); larger is `413` |
 | `GC_INTERVAL_MS`   | `86400000`    | How often a repository runs `gc` by itself (`0` turns it off) |
 | `ALLOW_DESTROY`    | `false`       | Accept `destroy` only when `true` (otherwise `403` `destroy-disabled`) |
 | `NAME_HEADER`      | `borrow-name` | Header to take the name from (set by the front end) |
@@ -271,5 +271,5 @@ A scope is fine too (`fix(cli): …`). The released command answers its version 
 - The TLA+ spec has no line-number mapping and treats lines as "cells". The implementation's log is checked not by TLC but by `test/trace.ts`, against the spec's safety properties (see "Verification")
 - Line diffs are Myers diffs in `blood/core/lines.blood` (after removing the common head and tail), and may cut hunks differently from git. The server and the command share the implementation, so they never disagree with each other
 - Blood is still pre-alpha and its syntax will change before 1.0. `blood/workspace.blood` pins version 0.0.23
-- Files up to 4 MiB are stored whole for each version (only gzip-compressed). Small files are not packed as deltas like git's packfiles yet. Each version also keeps its whole tree (path to hash); with 8,000 files, reading a version takes 17 ms and a borrow 10 ms (measured on the tests' host)
+- Files up to 1 MiB are stored whole for each version (only gzip-compressed). Small files are not packed as deltas like git's packfiles yet. Each version also keeps its whole tree (path to hash); with 8,000 files, reading a version takes 17 ms and a borrow 10 ms (measured on the tests' host)
 - The command's `push` does not help merge with someone who changed the same lines (it refuses and shows which lines). It does not track symbolic links or paths the server does not accept (such as ones containing `#`)

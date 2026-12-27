@@ -363,7 +363,11 @@ pub fn Workdir.scan(w: Workdir) -> Scan needs { std.sys.Fs } fails { Fail } {
                     let st = try { std.sys.Fs.stat(full)? } catch { err => fail io_fail(err) }
                     let hash = if remembered(index, written, path, st) is .Some(h) { h } else {
                         let data = try { std.sys.Fs.read(full)? } catch { err => fail io_fail(err) }
-                        bcore.file_id(data.view_of())
+                        let id = bcore.file_id(data.view_of())
+                        // A version made before 1.0 names a file over 4 MiB by its manifest; an
+                        // unchanged one keeps that name.
+                        let had = w.state.files.get_cloned(path)
+                        if had.is_some() && had != .Some(id.clone()) && bcore.legacy_file_id(data.view_of()) == had { had ?? id } else { id }
                     }
                     seen.insert(path.clone(), "${stamp(st)} $hash")
                     found.push((path, hash))
