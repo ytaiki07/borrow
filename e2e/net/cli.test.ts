@@ -130,6 +130,24 @@ describe('pushing', () => {
     expect(await ok(wc, ['push'])).toContain('nothing to push')
   })
 
+  test('a push whose answer was lost asks what became of it, and does not integrate twice', async () => {
+    const repo = await Repo.create({ 'a.txt': 'one\n' })
+    const wc = await cloned(repo)
+    await writeFile(join(wc, 'a.txt'), 'two\n')
+    // The server took this push, but its answer never reached the working copy.
+    const task = JSON.parse(await read(wc, '.borrow/state.json')).task as string
+    await repo.task('a1', task)
+    await repo.borrow('a1', task, [{ pointer: 'main', region: 'a.txt' }])
+    expect((await repo.integrate('a1', task, 1, { 'a.txt': 'two\n' }, 'main', 'op-lost')).body.status).toBe('integrated')
+    await writeFile(join(wc, '.borrow', 'push.json'), JSON.stringify({ op: 'op-lost', base: 1 }))
+    const out = await ok(wc, ['push'])
+    expect(out).toContain('the earlier push went through')
+    expect(out).toContain('v1 -> v2')
+    expect(await repo.version()).toBe(2)
+    expect(await ok(wc, ['status'])).toContain('nothing changed')
+    await expect(readFile(join(wc, '.borrow', 'push.json'))).rejects.toThrow()
+  })
+
   test('two working copies that changed different lines of one file from the same version both push, and the second gets both changes', async () => {
     const repo = await Repo.create({ 'a.txt': lines(6) })
     const one = await cloned(repo, 'a1')

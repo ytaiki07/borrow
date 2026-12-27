@@ -103,6 +103,7 @@ borrow pull
 
 - A working copy keeps its state in `.borrow/`. `.git` and `.borrow` are not tracked. Paths with a `.git` or `.borrow` segment (any case) or a NUL are refused by the server with `bad-path` and never written by the command. Writing through a directory that is a symbolic link is refused too, so nothing is written outside the working copy. `.borrowignore` takes a simple form of `.gitignore` syntax (`*`, `**`, `?`, a trailing `/`, patterns with `/` anchored at the root, and `!` to take back what an earlier line left out). As in `.gitignore`, the last matching line decides, and nothing inside an ignored directory can be taken back
 - `.borrow/index.json` remembers each file's size, times, inode and hash, as git's index does, so `status`, `diff` and `push` read only the files that changed
+- A `push` keeps the `op` it sent in `.borrow/push.json` until its outcome is known. If the answer is lost (a dropped connection, a stopped command), the next `push` asks the server what became of it first, so it never integrates twice
 - If `push` is refused because the same lines changed, keep a copy of your edit, run `borrow restore <path>` and `borrow pull`, and edit again. No merge markers are written
 
 ## API
@@ -141,6 +142,7 @@ A repository is created by its first `init`. On the connection you send JSON and
 | `release`       | agent   | `{ task, pointer? }`. Give the borrows back                                                                                                |
 | `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` or `{ task, op, parts: [...], message? }` (into several pointers at once). `message` is a description of up to 4096 characters, kept in the new version |
 | `withdraw`      | agent   | `{ task, op }`. Withdraw your own task's waiting integration (settled as `rejected` `withdrawn`; the borrows stay) |
+| `outcome`       | agent   | `{ task, op }`. What became of your integration `op`: its settled outcome, `queued` while it waits, or `404` `no-such-op` if the server never took it. The command asks this when a push's answer was lost |
 | `pending`       | checker | The waiting integrations and the checks each still lacks                                                                                   |
 | `check`         | checker | `{ tree, name, passed }`. Runs the waiting integrations again                                                                              |
 | `approve`       | admin   | `{ pending }`. Approve an integration waiting on a freeze                                                                                  |
