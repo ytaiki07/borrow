@@ -3,8 +3,8 @@
 # tools, which mise has no plugins for. Building WebAssembly also needs Clang 16 or later and
 # wasm-ld from the system.
 [tools]
-bun = "1.4"
-node = "22"
+bun = "1.5.0"
+node = "26.15.1"
 java = "temurin-21"
 
 [env]
