@@ -481,6 +481,20 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
         if o.encoding == MANIFEST && (referenced.contains(o.hash) || t - o.uploaded < grace_ms) { manifests.push(o.hash.clone()) }
     }
     for c in chunks_of(s, manifests.view_of())? { let _ = referenced.insert(c.clone()) }
+    // A delta's base stays as long as the delta does, and so on down the chain.
+    let deltas = Set.new<str>()
+    for o in listed { if o.encoding == DELTA { let _ = deltas.insert(o.hash.clone()) } }
+    let frontier: Vec<str> = []
+    for o in listed {
+        if o.encoding == DELTA && (referenced.contains(o.hash) || t - o.uploaded < grace_ms) { frontier.push(o.hash.clone()) }
+    }
+    while frontier.len() > 0 {
+        let next: Vec<str> = []
+        for b in bases_of(s, frontier.view_of())? {
+            if referenced.insert(b.clone()) && deltas.contains(b) { next.push(b.clone()) }
+        }
+        frontier = next
+    }
     let doomed: Vec<str> = []
     let kept: i64 = 0
     let freed: i64 = 0
@@ -523,9 +537,31 @@ pub fn verify() -> str needs { bhost.Host } fails { Need, Broken } {
     let s = store()?
     let present: Set<str> = Set.new()
     let manifests: Vec<str> = []
-    for o in s.list()? {
+    let deltas = Set.new<str>()
+    let listed = s.list()?
+    for o in listed {
         let _ = present.insert(o.hash.clone())
         if o.encoding == MANIFEST && named.contains(o.hash) { manifests.push(o.hash.clone()) }
+        if o.encoding == DELTA { let _ = deltas.insert(o.hash.clone()) }
+    }
+    // Every base under a named delta must be there too; a lost one is reported with the file it
+    // rebuilds.
+    let frontier: Vec<(str, str)> = []
+    for h in order { if deltas.contains(h) { frontier.push((h.clone(), h.clone())) } }
+    let checked = Set.new<str>()
+    let lost_bases: Vec<str> = []
+    while frontier.len() > 0 {
+        let names: Vec<str> = []
+        for (d, _) in frontier { names.push(d.clone()) }
+        let bases = bases_of(s, names.view_of())?
+        let next: Vec<(str, str)> = []
+        for k in 0..bases.len() {
+            let b = bases[k].clone()
+            let file = frontier[k].1.clone()
+            if !checked.insert(b.clone()) { continue }
+            if !present.contains(b) { lost_bases.push(jo([("hash", jq(b)), ("file", jq(file))])) } else if deltas.contains(b) { next.push((b, file)) }
+        }
+        frontier = next
     }
     let missing: Vec<str> = []
     let total: i64 = 0
@@ -545,11 +581,26 @@ pub fn verify() -> str needs { bhost.Host } fails { Need, Broken } {
         }
     }
     if need { fail Need {} }
+    for l in lost_bases { missing.push(l.clone()) }
     log("verify", jo([("objects", ji(total)), ("chunks", ji(chunks)), ("missing", ji(missing.len().to_i64()))]))?
     jo([("objects", ji(total)), ("chunks", ji(chunks)), ("missing", ja(missing.view_of()))])
 }
 
 // The chunks the manifests `hashes` name. Asks for all the manifests before waiting.
+// The bases of the deltas `hashes`, read together.
+priv fn bases_of(s: Store, hashes: [str]) -> Vec<str> needs { bhost.Host } fails { Need, Broken } {
+    let need = false
+    let out: Vec<str> = []
+    for h in hashes {
+        let got = try { s.raw(h)? } catch { Need {} => { need = true; .None }, _ => ? }
+        let .Some(data) = got else { continue }
+        let .Some(d) = bcore.delta_header(data.view_of()) else { fail Broken { message: "delta $h is malformed" } }
+        out.push(d.base.clone())
+    }
+    if need { fail Need {} }
+    out
+}
+
 priv fn chunks_of(s: Store, hashes: [str]) -> Vec<str> needs { bhost.Host } fails { Need, Broken } {
     let need = false
     let out: Vec<str> = []

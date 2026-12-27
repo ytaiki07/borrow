@@ -316,6 +316,9 @@ pub fn cmd_push(argv: [str]) -> u8
     let edits = std.json.object()
     let sent: Vec<str> = []
     let datas: Vec<Vec<u8>> = []
+    // The version each changed file had, from the local copy of the objects, so that a small
+    // edit goes as its changes.
+    let bases: Vec<Option<(str, Vec<u8>)>> = []
     for c in ch {
         if c.kind == Kind.Deleted {
             edits.push(c.path, std.json.Value.Null)
@@ -325,8 +328,12 @@ pub fn cmd_push(argv: [str]) -> u8
         let .Some(data) = w.read(c.path)? else { fail oops("${c.path} disappeared while pushing") }
         sent.push(c.path.clone())
         datas.push(data)
+        let base: Option<(str, Vec<u8>)> = if w.state.files.get_cloned(c.path) is .Some(bh) {
+            if w.cached(bh) is .Some(bd) { .Some((bh, bd)) } else { .None }
+        } else { .None }
+        bases.push(base)
     }
-    let ids = r.put_all(datas.view_of())?
+    let ids = r.put_all_from(datas.view_of(), bases.view_of())?
     for i in 0..sent.len() {
         w.cache(ids[i], datas[i].view_of())?
         edits.push(sent[i], jstr(ids[i]))

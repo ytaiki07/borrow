@@ -227,3 +227,77 @@ describe('batches of objects', () => {
     expect(first.map(([h]) => h)).toEqual([h0])
   })
 })
+
+describe('files kept as deltas', () => {
+  const enc = new TextEncoder()
+  // Copies the first `keep` bytes of the base, then inserts `tail`.
+  const delta = (base: string, keep: number, tail: string, baseHash: string) => `\u0000borrow-delta 1\n${baseHash} 1\nC 0 ${keep}\nI ${enc.encode(tail).length}\n${tail}`
+  const text = (n: number) => Array.from({ length: n }, (_, i) => `line ${i} of a file that is long enough\n`).join('')
+
+  test('a delta is kept under the hash of the file it rebuilds, and read back as that file', async () => {
+    const repo = new Repo()
+    const base = text(100)
+    const b = await repo.put(base)
+    const next = base.slice(0, 2000) + 'changed\n'
+    const file = await hashOf(next)
+    const d = delta(base, 2000, 'changed\n', b)
+    expect((await objects(repo.path, 'PUT', file, d)).status).toBe(200)
+    expect((await stored(repo, file))!.encoding).toBe('delta')
+    expect(await repo.text(file)).toBe(next)
+    // Not under its own hash, not under a name it does not rebuild, and not without its base.
+    for (const [name, body, want] of [
+      [await hashOf(d), d, [400, 'hash-mismatch']],
+      [await hashOf('other'), d, [400, 'hash-mismatch']],
+      [await hashOf(next + 'x'), delta(base, 2000, 'changed\nx', '0'.repeat(64)), [409, 'missing-base']],
+      [await hashOf('y'), `\u0000borrow-delta 1\n${b} 1\nC 0 999999\n`, [400, 'bad-delta']],
+    ] as const) {
+      const r = await objects(repo.path, 'PUT', name, body)
+      expect([r.status, ((await r.json()) as { reason: string }).reason], body.slice(0, 40)).toEqual(want)
+    }
+  })
+
+  test('a chain longer than 16 deltas is cut by keeping a file whole', async () => {
+    const repo = new Repo()
+    let prev = text(50)
+    let prevHash = await repo.put(prev)
+    const encodings: string[] = []
+    for (let i = 0; i < 18; i++) {
+      const next = prev + `added ${i}\n`
+      const h = await hashOf(next)
+      expect((await objects(repo.path, 'PUT', h, delta(prev, enc.encode(prev).length, `added ${i}\n`, prevHash))).status).toBe(200)
+      encodings.push((await stored(repo, h))!.encoding ?? '')
+      expect(await repo.text(h)).toBe(next)
+      ;[prev, prevHash] = [next, h]
+    }
+    expect(encodings.slice(0, 16).every((e) => e === 'delta')).toBe(true)
+    expect(encodings[16]).not.toBe('delta')
+    expect(encodings[17]).toBe('delta')
+  })
+
+  test('gc keeps the bases of a delta a version names, and verify names a lost base with its file', async () => {
+    const repo = new Repo()
+    const base = text(80)
+    const b = await repo.put(base)
+    const next = base.slice(0, 1000) + 'end\n'
+    const file = await hashOf(next)
+    await objects(repo.path, 'PUT', file, delta(base, 1000, 'end\n', b))
+    expect((await repo.send('admin', 'init', { pointer: 'main', files: { 'a.txt': file } })).status).toBe(200)
+    const r = await repo.send('admin', 'gc', { graceMs: 0 })
+    expect(r.body).toMatchObject({ deleted: 0, kept: 2 })
+    expect(await repo.file('a.txt')).toBe(next)
+    expect((await repo.send('admin', 'verify', {})).body.missing).toEqual([])
+  })
+
+  test('a batch may carry deltas, rebuilt from bases the server has', async () => {
+    const repo = new Repo()
+    const base = text(60)
+    const b = await repo.put(base)
+    const next = base.slice(0, 500) + 'batch\n'
+    const file = await hashOf(next)
+    const d = enc.encode(delta(base, 500, 'batch\n', b))
+    const body = new Uint8Array([...enc.encode(`${file} ${d.length}\n`), ...d])
+    const res = await target.request(`${repo.path}/objects/put`, { method: 'POST', body })
+    expect(res.status).toBe(200)
+    expect(await repo.text(file)).toBe(next)
+  })
+})
