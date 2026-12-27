@@ -58,7 +58,8 @@ describe('a repository across restarts of its host', () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' }, 'main', netTarget(first.url, data))
     await first.stop()
     const [file] = await repositoryFiles(data)
-    const script = `const { Database } = require('bun:sqlite'); new Database(process.argv[1]).exec('ALTER TABLE versions DROP COLUMN message')`
+    // As a repository stored then was: no message column, and no schema version.
+    const script = `const { Database } = require('bun:sqlite'); const db = new Database(process.argv[1]); db.exec('ALTER TABLE versions DROP COLUMN message'); db.exec("DELETE FROM meta WHERE key = 'schema'")`
     const old = await bun(['-e', script, file!])
     expect([old.code, old.output]).toEqual([0, ''])
 

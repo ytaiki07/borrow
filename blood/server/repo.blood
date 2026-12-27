@@ -31,10 +31,41 @@ priv fn tables() -> Vec<str> {
     ["trees", "versions", "pointers", "tags", "freezes", "conditions", "checks", "tasks", "borrows", "pending", "ops", "waits", "meta", "log"]
 }
 
-// Repositories created before versions had a message gain the column here; the statement fails
-// harmlessly once it exists.
-pub fn migrations() -> Vec<str> {
-    ["ALTER TABLE versions ADD COLUMN message TEXT"]
+// The schema's version, kept in meta under 'schema'. Each migration takes a database from the
+// version before it to its own, and a repository opens only after every migration it lacks has
+// run, in order, in the same attempt (so it happens whole or not at all). A database whose
+// version is newer than SCHEMA was written by a newer borrow; this one refuses it rather than
+// guess at tables it does not know.
+pub const SCHEMA: i64 = 1
+
+priv fn column_exists(table: str, column: str) -> bool needs { bhost.Host } fails { Broken } {
+    exists("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [atext(table), atext(column)])?
+}
+
+priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
+    if version == 1 {
+        // Versions gained a message.
+        if !column_exists("versions", "message")? { exec("ALTER TABLE versions ADD COLUMN message TEXT", [])? }
+        return
+    }
+    fail Broken { message: "no migration to schema $version" }
+}
+
+pub fn schema_version() -> i64 needs { bhost.Host } fails { Broken } {
+    let .Some(r) = one("SELECT value FROM meta WHERE key = 'schema'", [])? else { return 0 }
+    try { std.num.parse_i64(r.text("value"))? } catch { _ => fail Broken { message: "meta.schema is not a number" } }
+}
+
+// Brings the database up to SCHEMA: the tables a new repository needs, then the migrations an
+// older one lacks.
+pub fn prepare_schema() needs { bhost.Host } fails { Broken } {
+    create_schema()?
+    let at = schema_version()?
+    if at > SCHEMA { fail Broken { message: "this repository uses schema $at, newer than this server knows ($SCHEMA); run a newer borrow.wasm" } }
+    for v in at + 1..SCHEMA + 1 { migrate_to(v)? }
+    if at < SCHEMA {
+        exec("INSERT INTO meta (key, value) VALUES ('schema', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [atext(ji(SCHEMA))])?
+    }
 }
 
 pub fn create_schema() needs { bhost.Host } fails { Broken } {

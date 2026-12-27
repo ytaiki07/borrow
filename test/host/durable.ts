@@ -11,7 +11,8 @@ export class Repo extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
     this.io = { bucket: env.OBJECTS, sql: ctx.storage.sql, transaction: (fn) => ctx.storage.transactionSync(fn) }
-    once(ctx.storage.sql, (e) => e.bw_init())
+    // Opening runs the schema's migrations, all or none.
+    ctx.storage.transactionSync(() => once(ctx.storage.sql, (e) => e.bw_init()))
   }
 
   // One message at a time, in the order they arrive.

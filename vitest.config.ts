@@ -37,7 +37,7 @@ export default defineConfig({
         test: { name: 'e2e-timing', include: ['e2e/timing/**/*.test.ts'], setupFiles: ['test/setup.ts', 'test/trace-setup.ts'] },
       },
       net('unit-net', ['test/api.test.ts', 'test/net/**/*.test.ts']),
-      net('e2e-net', ['e2e/**/*.test.ts'], ['e2e/timing/**']),
+      net('e2e-net', ['e2e/**/*.test.ts'], ['e2e/timing/**', 'e2e/schema.test.ts']),
     ],
   },
 })
