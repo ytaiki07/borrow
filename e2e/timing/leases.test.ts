@@ -31,9 +31,12 @@ describe('leases', () => {
     await repo.task('a1', 't1')
     await repo.task('a2', 't2')
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    await sleep(250)
-    await repo.send('a2', 'heartbeat', { task: 't2' })
-    await sleep(250)
+    // t2 sends heartbeats often enough to outlive the 400 ms lease on a slow machine, while t1,
+    // which sends none, runs out.
+    for (let i = 0; i < 5; i++) {
+      await sleep(100)
+      expect((await repo.send('a2', 'heartbeat', { task: 't2' })).status).toBe(200)
+    }
     expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
     expect(await events.next((e) => e.event === 'revoked')).toMatchObject({ task: 't1', why: 'expired' })
     expect((await repo.send('a1', 'task', { task: 't1' })).status).toBe(404)
