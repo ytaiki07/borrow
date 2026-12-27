@@ -329,6 +329,11 @@ priv struct Piece {
 // into `theirs`, the latest version. None when `ours` changed lines outside the ranges, or when
 // `theirs` changed lines inside them.
 pub fn splice(base: [u8], ours: [u8], theirs: [u8], ranges: [Lines]) -> Option<Vec<u8>> {
+    // A range must lie inside `base`; anything else is not a borrow of it.
+    let lines = line_count(base)
+    for r in ranges {
+        if r.start > r.end || r.end > lines { return .None }
+    }
     let own = union_ranges(ranges)
     let our_hunks = hunks_of(base, ours)
     for h in our_hunks {
@@ -386,6 +391,10 @@ test "splicing borrowed lines into the latest version" {
     let edge: Vec<Lines> = [Lines { start: 1, end: 3 }]
     assert splice(base, b"1\nX\nY\n4\n5\n", base, edge.view_of()) == .Some(std.bytes.of_str("1\nX\nY\n4\n5\n"))
     assert splice(b"a\nb", b"a\nB", b"a\nb\nc\n", r.view_of()) == .None
+    let past: Vec<Lines> = [Lines { start: 0, end: 6 }]
+    assert splice(base, base, base, past.view_of()) == .None
+    let backwards: Vec<Lines> = [Lines { start: 3, end: 2 }]
+    assert splice(base, base, base, backwards.view_of()) == .None
     let tail: Vec<Lines> = [Lines { start: 5, end: 5 }]
     assert splice(base, b"1\n2\n3\n4\n5\n6\n", base, tail.view_of()) == .Some(std.bytes.of_str("1\n2\n3\n4\n5\n6\n"))
     let mine: Vec<Lines> = [Lines { start: 0, end: 1 }]
