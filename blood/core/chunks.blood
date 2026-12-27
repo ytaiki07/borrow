@@ -36,22 +36,48 @@ pub fn gear_table() -> Vec<u64> {
 }
 
 // Where each chunk of `data` ends, the last being `data.len()`; none for empty data.
+//
+// The hash at byte i is the sum of gear[byte j] << (i - j) over the chunk so far, and a term
+// shifted 64 places or more is gone, so it only depends on the last 64 bytes. A cut can come no
+// earlier than `min` bytes into a chunk, so hashing starts 63 bytes before that point: the cuts
+// are the same as hashing every byte, and most of each chunk is skipped.
 pub fn chunk_ends(data: [u8], s: ChunkSizes) -> Vec<u64> {
     let gear = gear_table()
     let ends: Vec<u64> = []
+    let n = data.len()
     let start: u64 = 0
-    let h: u64 = 0
-    for i in 0..data.len() {
-        h = (h << 1).wrapping_add(gear[data[i].to_u64()])
-        let len = i + 1 - start
-        if (len >= s.min && (h & s.mask) == 0) || len >= s.max {
-            ends.push(i + 1)
-            start = i + 1
-            h = 0
+    while start < n {
+        let limit = std.num.min<u64>(start + s.max, n)
+        // The first byte whose end may be a cut: the chunk is `min` bytes long there.
+        let first = start + std.num.max<u64>(s.min, 1) - 1
+        let end = limit
+        if first < limit {
+            let i = if first - start >= 63 { first - 63 } else { start }
+            let h: u64 = 0
+            while i < limit {
+                h = (h << 1).wrapping_add(gear[data[i].to_u64()])
+                if i >= first && (h & s.mask) == 0 {
+                    end = i + 1
+                    break
+                }
+                i += 1
+            }
         }
+        ends.push(end)
+        start = end
     }
-    if start < data.len() { ends.push(data.len()) }
     ends
+}
+
+// The manifest of a large file and its chunks, each named by its SHA-256.
+pub fn chunks_of(data: [u8]) -> Vec<Chunk> {
+    let chunks: Vec<Chunk> = []
+    let start: u64 = 0
+    for end in chunk_ends(data, CHUNKS) {
+        chunks.push(Chunk { hash: sha256_hex(data[start..end]), size: end - start })
+        start = end
+    }
+    chunks
 }
 
 pub fn sha256_hex(data: [u8]) -> str {
@@ -60,13 +86,7 @@ pub fn sha256_hex(data: [u8]) -> str {
 
 // The manifest of a large file: its chunks, each named by its SHA-256.
 pub fn manifest_for(data: [u8]) -> Vec<u8> {
-    let chunks: Vec<Chunk> = []
-    let start: u64 = 0
-    for end in chunk_ends(data, CHUNKS) {
-        chunks.push(Chunk { hash: sha256_hex(data[start..end]), size: end - start })
-        start = end
-    }
-    manifest_of(chunks.view_of())
+    manifest_of(chunks_of(data).view_of())
 }
 
 // What a version's tree calls a file: the SHA-256 of its bytes, or for a file larger than
@@ -162,4 +182,46 @@ test "chunks split data into pieces of the allowed sizes, and a manifest reads b
     assert(back.len() == 2 && back[1].size == 7)
     assert(parse_manifest(std.bytes.of_str("hello").view_of()).is_none())
     assert(parse_manifest(std.bytes.of_str("${MANIFEST_MAGIC}é").view_of()).is_none())
+}
+
+// Hashes every byte, as chunk_ends did before it skipped the bytes that cannot reach a cut.
+priv fn chunk_ends_every_byte(data: [u8], s: ChunkSizes) -> Vec<u64> {
+    let gear = gear_table()
+    let ends: Vec<u64> = []
+    let start: u64 = 0
+    let h: u64 = 0
+    for i in 0..data.len() {
+        h = (h << 1).wrapping_add(gear[data[i].to_u64()])
+        let len = i + 1 - start
+        if (len >= s.min && (h & s.mask) == 0) || len >= s.max {
+            ends.push(i + 1)
+            start = i + 1
+            h = 0
+        }
+    }
+    if start < data.len() { ends.push(data.len()) }
+    ends
+}
+
+test "skipping the bytes before a chunk's minimum gives the same cuts as hashing every byte" {
+    let data: Vec<u8> = []
+    for i in 0..60000u64 { data.push((splitmix(i * 7919u64) & 255u64).to_u8()) }
+    // A run of zeros, where the hash settles, and a long chunk that ends at the maximum.
+    for _ in 0..5000u64 { data.push(0u8) }
+    let sizes: Vec<ChunkSizes> = [
+        ChunkSizes { min: 1, mask: 0, max: 1 },
+        ChunkSizes { min: 1, mask: 3, max: 10 },
+        ChunkSizes { min: 63, mask: 31, max: 200 },
+        ChunkSizes { min: 64, mask: 31, max: 200 },
+        ChunkSizes { min: 65, mask: 63, max: 300 },
+        ChunkSizes { min: 200, mask: 255, max: 1000 },
+        ChunkSizes { min: 1000, mask: 1023, max: 4000 },
+        ChunkSizes { min: 4096, mask: 4095, max: 4096 },
+    ]
+    for s in sizes {
+        for len in [0u64, 1u64, 64u64, 999u64, 4097u64, data.len()] {
+            let part = data[0..len]
+            assert(chunk_ends(part, s) == chunk_ends_every_byte(part, s))
+        }
+    }
 }
