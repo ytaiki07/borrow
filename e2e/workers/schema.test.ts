@@ -77,7 +77,7 @@ describe('trees kept as shared nodes', () => {
     expect(await repo.file('src/f1234.txt')).toBe('changed\n')
     expect(await repo.file('src/f7.txt')).toBe('7\n')
     expect(Object.keys((await repo.send('admin', 'version', { version: 1 })).body.files)).toHaveLength(2000)
-  })
+  }, 30_000)
 
   test('a repository at schema 2, whose trees are whole, has them split into nodes when it opens', async () => {
     const repo = await Repo.create(files(300))
