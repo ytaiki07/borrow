@@ -179,6 +179,17 @@ pub fn Workdir.keep_rejected(w: Workdir, path: str, data: [u8]) needs { std.sys.
     write_file(p, data)?
 }
 
+// Keeps the local file `path` under .borrow/rejected/ as it is, without reading it into memory.
+pub fn Workdir.keep_rejected_file(w: Workdir, path: str) needs { std.sys.Fs } fails { Fail } {
+    let full = w.full(path)?
+    let p = "${w.root}/$META/rejected/$path"
+    let dir = try { std.path.parent(p)? } catch { _ => "${w.root}/$META/rejected" }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file(full, p)?
+    } catch { e => fail io_fail(e) }
+}
+
 // The copy keep_rejected made of `path`, if there is one.
 pub fn Workdir.rejected(w: Workdir, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read("${w.root}/$META/rejected/$path")?) } catch { _ => .None }

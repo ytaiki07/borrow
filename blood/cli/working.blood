@@ -159,6 +159,9 @@ pub fn cmd_pull(argv: [str]) -> u8
         say("already up to date (${w.state.pointer} at v$version)")
         return 0
     }
+    // Files the server added, for a hint when it deleted one you changed (it may have moved).
+    let added: Vec<str> = []
+    files.for_each { k, _v => if !w.state.files.contains(k) { added.push(k.clone()) } }
     let moved = checkout(w, r, files, w.state.files, true)?
     w.state.version = version
     w.state.files = files
@@ -209,6 +212,21 @@ pub fn cmd_pull(argv: [str]) -> u8
             }
         }
         say("    your version is in .borrow/rejected/$p; make those changes again and push")
+    }
+    for (p, why) in moved.replaced {
+        redo += 1
+        if why == "deleted" {
+            let few: Vec<str> = []
+            for a in added { if few.len() < 5 { few.push(a.clone()) } }
+            let hint = if few.len() > 0 { " The server also added ${std.text.join(few, ", ")}; if the file moved, make your change there." } else { "" }
+            say("  $p was deleted on the server, so it is gone here too; your version is in .borrow/rejected/$p.$hint")
+        } else if why == "you-deleted" {
+            say("  you deleted $p, but the server changed it, so it is back with their change; delete it again if you still mean to")
+        } else if why == "both-added" {
+            say("  $p was added here and on the server, so it has the server's version; yours is in .borrow/rejected/$p; put your content in again and push")
+        } else {
+            say("  $p changed here and on the server and cannot be merged (binary or over 32 MiB), so it has the server's version; yours is in .borrow/rejected/$p; make your change again and push")
+        }
     }
     if redo > 0 { 1 } else { 0 }
 }
@@ -278,9 +296,9 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
             if l.end == l.start + 1 { "$path line ${l.start + 1} (numbered as in v$base)" } else if l.end > l.start { "$path lines ${l.start + 1}-${l.end} (numbered as in v$base)" } else { "$path before line ${l.start + 1} (numbered as in v$base)" }
         } else { reg.clone() }
         if bcore.region_lines(reg).is_none() {
-            return oops("$place was changed on $pointer after v$base. A file over 1 MiB, a binary, added or deleted file is borrowed whole, so any change to it by someone else counts.\nrun `borrow pull`: a text file is merged with your changes, and it says which lines to make again.")
+            return oops("$place was changed on $pointer after v$base. A file over 1 MiB, a binary, added or deleted file is borrowed whole, so any change to it by someone else counts.\nrun `borrow pull`: a text file is merged with your changes; any other file gets the server's version, with yours saved under .borrow/rejected/. It says what to make again.")
         }
-        return oops("$place was changed on $pointer after v$base, so your edit and theirs touch the same lines.\nrun `borrow pull`: it keeps your other changes, saves your version under .borrow/rejected/, and says which lines to make again.")
+        return oops("$place was changed (or the file deleted) on $pointer after v$base, so your edit and theirs touch the same lines.\nrun `borrow pull`: it keeps your other changes, saves your version under .borrow/rejected/, and says which lines to make again.")
     }
     if reason == "frozen" { return oops("$pointer is frozen for ${jtext(detail, "region") ?? "these paths"}; try again after it is unfrozen") }
     if reason == "deadlock" {
