@@ -142,14 +142,20 @@ pub struct Moved {
     // Files changed both here and in the target that were merged: each with the lines (in the
     // merged file, 0-based, end excluded) where both changed and the target's lines were kept.
     merged: Vec<(str, Vec<bcore.Lines>)>,
+    // Files changed both here and in the target that could not be merged (binary, too large,
+    // added on both sides, or deleted on one side), with why: each now has the target's version
+    // (or is gone, when the target deleted it), and the local one is under .borrow/rejected/.
+    replaced: Vec<(str, str)>,
 }
 
 // Moves the working copy to `target`. A file counts as untouched when it still has the hash it
 // had in `reference`; only untouched files are rewritten. A file changed both here and in
-// `target` stops the whole update before anything is written, unless `merge` is set and both are
-// text files changed (not added or deleted): then it gets the target's version with each local
-// change to other lines, and where both changed the same lines the target's lines are kept and
-// the local file is saved under .borrow/rejected/.
+// `target` stops the whole update before anything is written, unless `merge` is set (pull). Then
+// a text file changed on both sides gets the target's version with each local change to other
+// lines, and where both changed the same lines the target's lines are kept; any other file
+// changed on both sides gets the target's version as it is (or is removed, when the target
+// deleted it). Either way the local file is saved under .borrow/rejected/ first, so pull never
+// stops part way and never loses an edit.
 pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, reference: std.OrderedMap<str, str>, merge: bool) -> Moved
     needs { std.sys.Fs, http.Client } fails { Fail } {
     let local = w.scan()?.files
@@ -180,15 +186,28 @@ pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, referen
         let done: Option<(Vec<u8>, bcore.Merged)> = if merge { w.merge_one(r, p, reference.get_cloned(p), target.get_cloned(p))? } else { .None }
         if done is .Some((mine, m)) { merges.push((p.clone(), mine, m)) } else { stuck.push(p.clone()) }
     }
-    if stuck.len() > 0 {
+    if stuck.len() > 0 && !merge {
         let m = "these files changed both here and on the server, so nothing was updated:"
         for c in stuck { m.push("\n  $c") }
-        if merge {
-            m.push("\nonly text files of up to 32 MiB changed on both sides can be merged. To take the server's version and make your change again, keep a copy of yours, run `borrow restore <path>` and `borrow pull`.")
-        } else {
-            m.push("\nrun `borrow pull` first: it keeps your changes to other lines.")
-        }
+        m.push("\nrun `borrow pull` first: it keeps your changes to other lines.")
         fail oops(m)
+    }
+    // What pull cannot merge takes the target's version, after the local file is kept aside.
+    let replaced: Vec<(str, str)> = []
+    for p in stuck {
+        let here = local.get_cloned(p)
+        let there = target.get_cloned(p)
+        if here.is_some() { w.keep_rejected_file(p)? }
+        if there.is_none() {
+            remove.push(p.clone())
+            replaced.push((p.clone(), "deleted"))
+        } else if here.is_none() {
+            write.push(p.clone())
+            replaced.push((p.clone(), "you-deleted"))
+        } else {
+            write.push(p.clone())
+            replaced.push((p.clone(), if reference.get_cloned(p).is_none() { "both-added" } else { "unmergeable" }))
+        }
     }
     let wanted: Vec<str> = []
     for p in write { wanted.push(target.get_cloned(p) ?? "") }
@@ -204,7 +223,7 @@ pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, referen
     target.for_each { _k, v => if !w.has_cached(v) && !missing.contains(v) { missing.push(v.clone()) } }
     let none: Vec<str> = []
     w.fetch_into(none.view_of(), missing.view_of(), r)?
-    Moved { written: write.len(), removed: remove.len(), merged }
+    Moved { written: write.len(), removed: remove.len(), merged, replaced }
 }
 
 priv fn empty_dir(dir: str) -> bool needs { std.sys.Fs } {

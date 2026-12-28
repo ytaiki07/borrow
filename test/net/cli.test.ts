@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, describe, expect, inject, test } from 'vitest'
 
@@ -98,7 +98,7 @@ describe('the client refuses what it cannot do', () => {
     await writeFile(join(wc, 'a.txt'), lines(3).replace('line 2', 'mine'))
     const r = await cli(wc, ['push'], agent)
     expect(r.code).toBe(1)
-    expect(r.output).toContain('a.txt line 2 (numbered as in v1) was changed on main after v1')
+    expect(r.output).toContain('a.txt line 2 (numbered as in v1) was changed (or the file deleted) on main after v1')
     expect(await repo.version()).toBe(2)
     expect(await readFile(join(wc, 'a.txt'), 'utf8')).toBe(lines(3).replace('line 2', 'mine'))
   })
@@ -115,7 +115,7 @@ describe('the client refuses what it cannot do', () => {
     expect(r.output).toContain('was changed on main after v1')
   })
 
-  test('pull refuses before writing anything when a file it cannot merge changed both here and on the server', async () => {
+  test('pull takes the server\'s version of a binary file both changed, keeps yours aside, and still brings in the rest', async () => {
     const repo = await Repo.create({ 'bin.dat': '\u0000a', 'b.txt': 'b\n' })
     const wc = await cloned(repo)
     await repo.task('a2', 't2')
@@ -127,9 +127,38 @@ describe('the client refuses what it cannot do', () => {
     await writeFile(join(wc, 'bin.dat'), '\u0000c')
     const r = await cli(wc, ['pull'], agent)
     expect(r.code).toBe(1)
-    expect(r.output).toContain('changed both here and on the server')
-    expect(await readFile(join(wc, 'b.txt'), 'utf8')).toBe('b\n')
-    expect((await cli(wc, ['status'], agent)).output).toContain('on main at v1')
+    expect(r.output).toContain('bin.dat changed here and on the server and cannot be merged (binary or over 32 MiB), so it has the server\'s version; yours is in .borrow/rejected/bin.dat')
+    expect(await readFile(join(wc, 'b.txt'), 'utf8')).toBe('B\n')
+    expect(await readFile(join(wc, 'bin.dat'), 'utf8')).toBe('\u0000b')
+    expect(await readFile(join(wc, '.borrow', 'rejected', 'bin.dat'), 'utf8')).toBe('\u0000c')
+    expect((await cli(wc, ['status'], agent)).output).toContain('on main at v2 (up to date)\nnothing changed')
+  })
+
+  test('pull settles files added on both sides, deleted on one side, or moved, and says what to redo', async () => {
+    const repo = await Repo.create({ 'gone.txt': 'g\n', 'mine-gone.txt': 'm\n' })
+    const wc = await cloned(repo)
+    await repo.task('a2', 't2')
+    await repo.borrow('a2', 't2', [
+      { pointer: 'main', region: 'gone.txt' },
+      { pointer: 'main', region: 'mine-gone.txt' },
+      { pointer: 'main', region: 'new.txt' },
+      { pointer: 'main', region: 'moved.txt' },
+    ])
+    await repo.integrate('a2', 't2', 1, { 'gone.txt': null, 'mine-gone.txt': 'theirs\n', 'new.txt': 'theirs\n', 'moved.txt': 'g\n' })
+    await writeFile(join(wc, 'gone.txt'), 'edited\n')
+    await rm(join(wc, 'mine-gone.txt'))
+    await writeFile(join(wc, 'new.txt'), 'mine\n')
+    const r = await cli(wc, ['pull'], agent)
+    expect(r.code).toBe(1)
+    expect(r.output).toContain('gone.txt was deleted on the server, so it is gone here too; your version is in .borrow/rejected/gone.txt. The server also added moved.txt')
+    expect(r.output).toContain('you deleted mine-gone.txt, but the server changed it, so it is back with their change')
+    expect(r.output).toContain('new.txt was added here and on the server, so it has the server\'s version; yours is in .borrow/rejected/new.txt')
+    await expect(readFile(join(wc, 'gone.txt'), 'utf8')).rejects.toThrow()
+    expect(await readFile(join(wc, '.borrow', 'rejected', 'gone.txt'), 'utf8')).toBe('edited\n')
+    expect(await readFile(join(wc, 'mine-gone.txt'), 'utf8')).toBe('theirs\n')
+    expect(await readFile(join(wc, 'new.txt'), 'utf8')).toBe('theirs\n')
+    expect(await readFile(join(wc, '.borrow', 'rejected', 'new.txt'), 'utf8')).toBe('mine\n')
+    expect((await cli(wc, ['status'], agent)).output).toContain('nothing changed')
   })
 
   test('pull keeps local changes to other lines of a file the server changed, and pushing them works', async () => {
