@@ -222,6 +222,9 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
             let path = bcore.region_path(reg) ?? reg.clone()
             if l.end == l.start + 1 { "$path line ${l.start + 1} (numbered as in v$base)" } else if l.end > l.start { "$path lines ${l.start + 1}-${l.end} (numbered as in v$base)" } else { "$path before line ${l.start + 1} (numbered as in v$base)" }
         } else { reg.clone() }
+        if bcore.region_lines(reg).is_none() {
+            return oops("$place was changed on $pointer after v$base. A file over 1 MiB, a binary, added or deleted file is borrowed whole, so any change to it by someone else counts.\nrun `borrow pull`: a text file is merged with your changes, and it says which lines to make again.")
+        }
         return oops("$place was changed on $pointer after v$base, so your edit and theirs touch the same lines.\nrun `borrow pull`: it keeps your other changes, saves your version under .borrow/rejected/, and says which lines to make again.")
     }
     if reason == "frozen" { return oops("$pointer is frozen for ${jtext(detail, "region") ?? "these paths"}; try again after it is unfrozen") }

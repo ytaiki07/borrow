@@ -184,7 +184,7 @@ pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, referen
         let m = "these files changed both here and on the server, so nothing was updated:"
         for c in stuck { m.push("\n  $c") }
         if merge {
-            m.push("\nonly text files changed on both sides are merged; run `borrow push` first, or `borrow restore <path>` to take the server's version.")
+            m.push("\nonly text files of up to 32 MiB changed on both sides can be merged. To take the server's version and make your change again, keep a copy of yours, run `borrow restore <path>` and `borrow pull`.")
         } else {
             m.push("\nrun `borrow pull` first: it keeps your changes to other lines.")
         }
