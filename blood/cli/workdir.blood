@@ -138,17 +138,27 @@ pub fn Workdir.cached_small(w: Workdir, hash: str) -> Option<Vec<u8>> needs { st
     w.cached(hash)
 }
 
+// The largest file `pull` merges: all three versions are read into memory to merge them.
+pub const MERGE_LIMIT: u64 = 33554432
+
 // Merges the local `path`, changed from `base`, with `theirs`, when all three are text files of
-// at most WHOLE_LIMIT: the local bytes and the merge, or nothing.
+// at most MERGE_LIMIT: the local bytes and the merge, or nothing. Files over 1 MiB, which the
+// server borrows only whole, are merged here like the rest.
 pub fn Workdir.merge_one(w: Workdir, r: Remote, path: str, base: Option<str>, theirs: Option<str>) -> Option<(Vec<u8>, bcore.Merged)> needs { std.sys.Fs, http.Client } fails { Fail } {
     let .Some(bh) = base else { return .None }
     let .Some(th) = theirs else { return .None }
     let .Some(size) = w.size(path)? else { return .None }
-    if size > bcore.WHOLE_LIMIT { return .None }
+    if size > MERGE_LIMIT { return .None }
+    let missing: Vec<str> = []
+    for h in [bh.clone(), th.clone()] { if !w.has_cached(h) { missing.push(h.clone()) } }
+    if missing.len() > 0 { w.fetch_into([], missing.view_of(), r)? }
+    for h in [bh.clone(), th.clone()] {
+        let n = try { std.sys.Fs.stat(w.object_path(h))?.len } catch { _ => return .None }
+        if n > MERGE_LIMIT { return .None }
+    }
     let .Some(mine) = w.read(path)? else { return .None }
-    let b = w.object(bh, r)?
-    let t = w.object(th, r)?
-    if b.len() > bcore.WHOLE_LIMIT || t.len() > bcore.WHOLE_LIMIT { return .None }
+    let .Some(b) = w.cached(bh) else { return .None }
+    let .Some(t) = w.cached(th) else { return .None }
     if !is_text(b.view_of()) || !is_text(t.view_of()) || !is_text(mine.view_of()) { return .None }
     let m = bcore.merge3(b.view_of(), mine.view_of(), t.view_of())
     .Some((mine, m))

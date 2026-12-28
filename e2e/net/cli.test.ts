@@ -361,6 +361,28 @@ describe('pushing', () => {
     expect(await ok(other, ['status'], 'a2')).toContain('nothing changed')
   })
 
+  test('two agents changing far-apart lines of a text file over 1 MiB: the second is refused, then pull merges and its push goes in', async () => {
+    const big = Array.from({ length: 60_000 }, (_, i) => `row ${i} ${'x'.repeat(20)}\n`).join('')
+    expect(big.length).toBeGreaterThan(1024 * 1024)
+    const repo = await Repo.create({ 'data.csv': big })
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    await writeFile(join(one, 'data.csv'), big.replace('row 10 ', 'row 10 first '))
+    await ok(one, ['push', '-m', 'first'], 'a1')
+    await writeFile(join(two, 'data.csv'), big.replace('row 59000 ', 'row 59000 second '))
+    const refused = await cli(two, ['push'], as('a2'))
+    expect(refused.code).toBe(1)
+    expect(refused.output).toContain('is borrowed whole')
+    const pulled = await cli(two, ['pull'], as('a2'))
+    expect(pulled.code, pulled.output).toBe(0)
+    expect(pulled.output).toContain('merged data.csv: your changes are on top of the server')
+    await ok(two, ['push', '-m', 'second'], 'a2')
+    const both = big.replace('row 10 ', 'row 10 first ').replace('row 59000 ', 'row 59000 second ')
+    expect(await read(two, 'data.csv')).toBe(both)
+    const three = await cloned(repo, 'a1')
+    expect(await read(three, 'data.csv')).toBe(both)
+  }, 60_000)
+
   test('a small edit to a file goes as its changes, and every clone reads the whole file', async () => {
     const original = Array.from({ length: 300 }, (_, i) => `line ${i} of a source file\n`).join('')
     const repo = await Repo.create({ 'src.txt': original })
