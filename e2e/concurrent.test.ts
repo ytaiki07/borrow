@@ -27,3 +27,22 @@ test('lines held in an older version can be integrated from a newer one when the
   expect(r.status, JSON.stringify(r.body)).toBe(200)
   expect(await repo.file('a.txt')).toBe(mine)
 })
+
+test('two tasks that append to the end of a file, or insert above its first line, both get in, the later one after', async () => {
+  const repo = await Repo.create({ 'CHANGELOG.md': '# changes\n- one\n', 'mod.txt': 'body\n' })
+  await repo.task('a1', 'x')
+  await repo.task('a2', 'y')
+  for (const [a, t] of [['a1', 'x'], ['a2', 'y']] as const) {
+    const r = await repo.borrow(a, t, [
+      { pointer: 'main', region: 'CHANGELOG.md#L3-2', base: 1 },
+      { pointer: 'main', region: 'mod.txt#L1-0', base: 1 },
+    ])
+    expect(r.status).toBe(200)
+  }
+  const entry = (n: string) => ({ 'CHANGELOG.md': `# changes\n- one\n- from ${n}\n`, 'mod.txt': `import ${n}\nbody\n` })
+  expect((await repo.integrate('a1', 'x', 1, entry('x'))).status).toBe(200)
+  const r = await repo.integrate('a2', 'y', 1, entry('y'))
+  expect(r.status, JSON.stringify(r.body)).toBe(200)
+  expect(await repo.file('CHANGELOG.md')).toBe('# changes\n- one\n- from x\n- from y\n')
+  expect(await repo.file('mod.txt')).toBe('import x\nimport y\nbody\n')
+})

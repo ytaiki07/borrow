@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
 
-import { lineRegion, normalizeRegion, overlaps, splice } from './core.ts'
+import { lineRegion, merge3, normalizeRegion, overlaps, splice } from './core.ts'
 
 describe('regions', () => {
   test.each(['/a', 'a/../b', 'a//b', './a', 'a/.', '#L1', 'a#L0', 'a#L5-3', 'a#X1', 'a#L1-', 'a#L-1', 'a#L1234567890', 'a#L1-2-3'])(
@@ -65,5 +65,48 @@ describe('splice', () => {
 
   test('an insertion point at the end of the file accepts appended lines', () => {
     expect(splice(base, `${base}6\n`, base, [5, 5])).toBe(`${base}6\n`)
+  })
+})
+
+describe('the three-way merge pull does', () => {
+  const base = '1\n2\n3\n4\n5\n'
+
+  test('changes to different lines both land, and the same line keeps theirs and is named', () => {
+    expect(merge3(base, 'one\n2\n3\n4\n5\n', '1\n2\n3\n4\nfive\n')).toEqual({ text: 'one\n2\n3\n4\nfive\n', conflicts: [] })
+    expect(merge3(base, '1\nmine\n3\n4\n5\n', '1\ntheirs\n3\n4\n5\n')).toEqual({ text: '1\ntheirs\n3\n4\n5\n', conflicts: [[1, 2]] })
+    expect(merge3(base, '1\n2\nmine\n4\n5\n', '1\n2\n4\n5\n')).toEqual({ text: '1\n2\n4\n5\n', conflicts: [[2, 2]] })
+  })
+
+  // Random edits of random lines, checked against what a merge must do whatever the edits are.
+  test('a side that changed nothing gives the other side, and a clean merge is the same either way round', () => {
+    let seed = 7
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648
+      return seed % n
+    }
+    const edit = (lines: string[], tag: string) => {
+      const out = [...lines]
+      for (let k = rand(3); k >= 0; k--) {
+        const at = rand(out.length + 1)
+        const what = rand(3)
+        if (what === 0 && at < out.length) out[at] = `${tag}${rand(100)}`
+        else if (what === 1 && at < out.length) out.splice(at, 1)
+        else out.splice(at, 0, `${tag}${rand(100)}`)
+      }
+      return out
+    }
+    const text = (l: string[]) => l.map((x) => `${x}\n`).join('')
+    for (let i = 0; i < 300; i++) {
+      const b = Array.from({ length: 2 + rand(8) }, (_, k) => `b${k}`)
+      const o = edit(b, 'o')
+      const t = edit(b, 't')
+      expect(merge3(text(b), text(o), text(b))).toEqual({ text: text(o), conflicts: [] })
+      expect(merge3(text(b), text(b), text(t))).toEqual({ text: text(t), conflicts: [] })
+      const m = merge3(text(b), text(o), text(t))
+      for (const [s, e] of m.conflicts) expect(s <= e && e <= m.text.split('\n').length).toBe(true)
+      // Inserts at the same place go in theirs first, so only the lines are the same either way round.
+      const sorted = (x: string) => x.split('\n').sort().join('\n')
+      if (m.conflicts.length === 0) expect(sorted(merge3(text(b), text(t), text(o)).text)).toBe(sorted(m.text))
+    }
   })
 })

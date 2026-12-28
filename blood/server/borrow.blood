@@ -240,10 +240,61 @@ priv fn held_near(task: str, rows: [Borrow]) -> Vec<Borrow> needs { bhost.Host }
     out
 }
 
+// The part of `a` and `b` that both take, when one covers the other or both are lines of one file.
+priv fn shared_part(a: str, b: str) -> Option<str> {
+    if bcore.covers(a, b) { return .Some(b.clone()) }
+    if bcore.covers(b, a) { return .Some(a.clone()) }
+    let .Some(x) = bcore.region_lines(a) else { return .None }
+    let .Some(y) = bcore.region_lines(b) else { return .None }
+    let .Some(p) = bcore.region_path(a) else { return .None }
+    let start = std.num.max<u64>(x.start, y.start)
+    let end = std.num.min<u64>(x.end, y.end)
+    if start >= end { return .None }
+    bcore.line_region(p, start, end)
+}
+
+// Whether the regions `own` together cover `reg`: one of them covers it, or lines of the same
+// file cover each of its lines.
+priv fn covered_by(reg: str, own: [str]) -> bool {
+    for o in own { if bcore.covers(o, reg) { return true } }
+    let .Some(want) = bcore.region_lines(reg) else { return false }
+    if want.start == want.end { return false }
+    let .Some(path) = bcore.region_path(reg) else { return false }
+    let at = want.start
+    let moved = true
+    while at < want.end && moved {
+        moved = false
+        for o in own {
+            if bcore.region_path(o) == .Some(path.clone()) {
+                if bcore.region_lines(o) is .Some(l) {
+                    if l.start <= at && at < l.end {
+                        at = l.end
+                        moved = true
+                    }
+                }
+            }
+        }
+    }
+    at >= want.end
+}
+
+// Whether all that `w` and `r` both take is held already by the regions `mine`.
+priv fn held_already(w: str, r: str, mine: [str]) -> bool {
+    if mine.len() == 0 { return false }
+    let .Some(part) = shared_part(w, r) else { return false }
+    covered_by(part, mine)
+}
+
 // Who stands in the way of `rows`: the `&mut` borrows other tasks hold, and the waits of other
-// tasks that came before (`earlier`).
+// tasks that came before (`earlier`). Only lines this task does not hold yet wait their turn: a
+// task widening its own borrow does not queue behind waits for what it already has
+// (Free in spec/Borrow.tla).
 priv fn blockers_of(task: str, rows: [Borrow], earlier: [Waiting]) -> Vec<Blocker> needs { bhost.Host } fails { Broken } {
     let out: Vec<Blocker> = []
+    let own: Vec<(str, str)> = []
+    if earlier.len() > 0 {
+        for b in borrows_of("SELECT * FROM borrows WHERE kind = 'mut' AND task = ?", [atext(task)])? { own.push((b.pointer.clone(), region_of(b))) }
+    }
     let held = held_near(task, rows)?
     let held_regions: Vec<str> = []
     for h in held { held_regions.push(region_of(h)) }
@@ -256,10 +307,13 @@ priv fn blockers_of(task: str, rows: [Borrow], earlier: [Waiting]) -> Vec<Blocke
                 out.push(Blocker { pointer: h.pointer.clone(), reg: region_of(h), task: h.task.clone(), agent: h.agent.clone(), waiting: false })
             }
         }
+        let mine: Vec<str> = []
+        for (p, reg) in own { if p == r.pointer { mine.push(reg.clone()) } }
         for e in earlier {
             if e.wait.task != task {
                 for w in e.rows {
-                    if w.pointer == r.pointer && bcore.overlaps(region_of(w), rg) {
+                    let wr = region_of(w)
+                    if w.pointer == r.pointer && bcore.overlaps(wr, rg) && !held_already(wr, rg, mine.view_of()) {
                         out.push(Blocker { pointer: w.pointer.clone(), reg: region_of(w), task: w.task.clone(), agent: w.agent.clone(), waiting: true })
                     }
                 }
@@ -370,6 +424,7 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
         if b.waiting { queued.push(copy) } else { holders.push(copy) }
     }
     if !wait {
+        tell_holders(holders.view_of(), graph.view_of(), .None)
         fail refuse_with(409, "busy", jo([("holders", blockers_json(holders.view_of())), ("waiting", blockers_json(queued.view_of()))]))
     }
     let from: Vec<str> = []
@@ -389,10 +444,43 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
         [aopt_text(req), atext(task), atext(caller.name), atext(ja(stored.view_of())), aint(now())],
     )?
     let id = last_id()?
+    tell_holders(holders.view_of(), graph.view_of(), .Some(rows.view_of()))
     let regions: Vec<str> = []
     for r in rows { regions.push(jq("${r.pointer}:${region_of(r)}")) }
     log("wait", jo([("task", jq(task)), ("wait", ji(id)), ("regions", ja(regions.view_of()))]))?
     (202, jo([("status", jq("waiting")), ("wait", ji(id)), ("req", jopt_q(req)), ("blockers", blockers_json(blockers.view_of()))]))
+}
+
+// Tells the agent of each borrow in `holders` that others want it: `waiting` counts the waits it
+// holds up (with `new`, the wait just made), and `since` is when the oldest of them began, or now
+// when only a refused borrow wanted it. The holder can then push, release, or let it be.
+priv fn tell_holders(holders: [Blocker], graph: [Waiting], new: Option<[Borrow]>) needs { bhost.Host } {
+    let told: Vec<str> = []
+    for h in holders {
+        let key = "${h.task}\n${h.pointer}\n${h.reg}"
+        if contains_str(told.view_of(), key) { continue }
+        told.push(key)
+        let n: i64 = 0
+        let since = now()
+        for e in graph {
+            if e.wait.task == h.task { continue }
+            let hit = false
+            for w in e.rows { if w.pointer == h.pointer && bcore.overlaps(region_of(w), h.reg) { hit = true } }
+            if hit {
+                n += 1
+                if e.wait.at < since { since = e.wait.at }
+            }
+        }
+        if new is .Some(_) { n += 1 }
+        notify(h.agent, jo([
+            ("event", jq("contended")),
+            ("task", jq(h.task)),
+            ("pointer", jq(h.pointer)),
+            ("region", jq(h.reg)),
+            ("waiting", ji(n)),
+            ("since", ji(since)),
+        ]))
+    }
 }
 
 // Gives every waiting borrow that has become free what it waited for, in the order they came; a

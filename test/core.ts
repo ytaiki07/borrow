@@ -21,6 +21,7 @@ interface Exports {
   bc_map_range(start: number, end: number, h: number, hn: number, own: number, out: number, outN: number): number
   bc_touches_inside(h: number, hn: number, start: number, end: number): number
   bc_splice(b: number, bn: number, o: number, on: number, t: number, tn: number, r: number, rn: number, out: number, outN: number): number
+  bc_merge3(b: number, bn: number, o: number, on: number, t: number, tn: number, out: number, outN: number, l: number, ln: number): number
 }
 
 const NONE = -1
@@ -248,6 +249,29 @@ export function splice(base: string, ours: string, theirs: string, ranges: numbe
     const n = e.bc_splice(bb.ptr, bb.count, oo.ptr, oo.count, tt.ptr, tt.count, rr.ptr, rr.count, out.ptr, out.count)
     if (n === SHORT) throw new Error('the spliced text did not fit')
     return n === NONE ? undefined : c.readText(out, n)
+  })
+}
+
+// The three-way merge `pull` does: the merged text, and the [start, end) lines of it where theirs
+// changed what ours changed too.
+export function merge3(base: string, ours: string, theirs: string): { text: string; conflicts: [number, number][] } {
+  const b = encoder.encode(base)
+  const o = encoder.encode(ours)
+  const t = encoder.encode(theirs)
+  const most = o.length + t.length + newlines(ours) + newlines(theirs) + 2
+  const ranges = 1 + 2 * (newlines(ours) + newlines(theirs) + 2)
+  return call((c) => {
+    const bb = c.bytes(b)
+    const oo = c.bytes(o)
+    const tt = c.bytes(t)
+    const out = c.out(most)
+    const ls = c.outU32(ranges)
+    const n = e.bc_merge3(bb.ptr, bb.count, oo.ptr, oo.count, tt.ptr, tt.count, out.ptr, out.count, ls.ptr, ls.count)
+    if (n === SHORT) throw new Error('the merged text did not fit')
+    const flat = c.readU32(ls, ranges)
+    const conflicts: [number, number][] = []
+    for (let i = 0; i < (flat[0] ?? 0); i++) conflicts.push([flat[1 + 2 * i] ?? 0, flat[2 + 2 * i] ?? 0])
+    return { text: c.readText(out, n), conflicts }
   })
 }
 
