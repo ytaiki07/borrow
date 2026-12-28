@@ -114,7 +114,7 @@ borrow push -m "use the new api"                    # ends both holds
 - A working copy keeps its state in `.borrow/`. `.git` and `.borrow` are not tracked. Paths with a `.git` or `.borrow` segment (any case) or a NUL are refused by the server with `bad-path` and never written by the command. Writing through a directory that is a symbolic link is refused too, so nothing is written outside the working copy. `.borrowignore` takes a simple form of `.gitignore` syntax (`*`, `**`, `?`, a trailing `/`, patterns with `/` anchored at the root, and `!` to take back what an earlier line left out). As in `.gitignore`, the last matching line decides, and nothing inside an ignored directory can be taken back. A working copy without `.borrowignore` reads `.gitignore` instead
 - `.borrow/index.json` remembers each file's size, times, inode and hash, as git's index does, so `status`, `diff` and `push` read only the files that changed
 - A `push` keeps the `op` it sent in `.borrow/push.json` until its outcome is known. If the answer is lost (a dropped connection, a stopped command), the next `push` asks the server what became of it first, so it never integrates twice
-- If `push` is refused because the same lines changed, keep a copy of your edit, run `borrow restore <path>` and `borrow pull`, and edit again. No merge markers are written
+- If `push` is refused because the same lines changed, run `borrow pull`. It merges each text file you changed with the server's version: your changes to other lines stay, and where both of you changed the same lines the server's lines are kept, your whole file is saved under `.borrow/rejected/`, and it names the lines to make again (it then exits with 1). No merge markers are written. Binary, added and deleted files changed on both sides still stop `pull` before anything is written
 
 ### Working with Git
 
@@ -312,7 +312,7 @@ A scope is fine too (`fix(cli): …`). The released command answers its version 
 - An integration looks up each new object in the bucket once. On Workers' free plan, which allows 1,000 requests to Cloudflare services per invocation, a push of about 1,000 new files or more may be refused; the paid plan allows 10,000 by default
 - Blood is still pre-alpha and its syntax will change before 1.0. `blood/workspace.blood` pins version 0.0.23
 - A file up to 1 MiB that the command changed a little goes as a delta from the version it had (as git's packfiles keep most objects), when that is less than half its size; the server rebuilds it, checks it against its name and keeps chains at most 16 deep. On this repository's own history, 300 edits take 220 KiB as deltas instead of 1,243 KiB gzip-compressed whole. Reading a file kept as a delta reads its bases too. A version's tree (path to hash) is split into nodes of about 64 files, ended where a path's hash says (as a prolly tree is), so versions share the nodes they did not change: with 8,000 files, a version that changes one file adds 17 KB rather than 725 KB, and reading a version takes 14 ms (measured on the tests' host)
-- The command's `push` does not help merge with someone who changed the same lines (it refuses and shows which lines). It does not track symbolic links or paths the server does not accept (such as ones containing `#`)
+- Where two agents changed the same lines, `pull` keeps the server's lines and leaves the other edit to be made again by hand; it does not merge them itself. The command does not track symbolic links or paths the server does not accept (such as ones containing `#`)
 
 ## License
 

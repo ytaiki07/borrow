@@ -139,12 +139,18 @@ pub fn fetch_pointer(r: Remote, pointer: str) -> (u64, std.OrderedMap<str, str>)
 pub struct Moved {
     written: u64,
     removed: u64,
+    // Files changed both here and in the target that were merged: each with the lines (in the
+    // merged file, 0-based, end excluded) where both changed and the target's lines were kept.
+    merged: Vec<(str, Vec<bcore.Lines>)>,
 }
 
 // Moves the working copy to `target`. A file counts as untouched when it still has the hash it
 // had in `reference`; only untouched files are rewritten. A file changed both here and in
-// `target` stops the whole update before anything is written.
-pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, reference: std.OrderedMap<str, str>) -> Moved
+// `target` stops the whole update before anything is written, unless `merge` is set and both are
+// text files changed (not added or deleted): then it gets the target's version with each local
+// change to other lines, and where both changed the same lines the target's lines are kept and
+// the local file is saved under .borrow/rejected/.
+pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, reference: std.OrderedMap<str, str>, merge: bool) -> Moved
     needs { std.sys.Fs, http.Client } fails { Fail } {
     let local = w.scan()?.files
     let paths: Vec<str> = []
@@ -166,22 +172,39 @@ pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, referen
             conflicts.push(p.clone())
         }
     }
-    if conflicts.len() > 0 {
+    // Merges are worked out before anything is written, so a file that cannot be merged still
+    // stops the whole update.
+    let merges: Vec<(str, Vec<u8>, bcore.Merged)> = []
+    let stuck: Vec<str> = []
+    for p in conflicts {
+        let done: Option<(Vec<u8>, bcore.Merged)> = if merge { w.merge_one(r, p, reference.get_cloned(p), target.get_cloned(p))? } else { .None }
+        if done is .Some((mine, m)) { merges.push((p.clone(), mine, m)) } else { stuck.push(p.clone()) }
+    }
+    if stuck.len() > 0 {
         let m = "these files changed both here and on the server, so nothing was updated:"
-        for c in conflicts { m.push("\n  $c") }
-        m.push("\nrun `borrow push` first: the server joins changes to different lines of a file.")
-        m.push("\nif the same lines changed, keep a copy of your edit, run `borrow restore <path>`, then `borrow pull` and edit again.")
+        for c in stuck { m.push("\n  $c") }
+        if merge {
+            m.push("\nonly text files changed on both sides are merged; run `borrow push` first, or `borrow restore <path>` to take the server's version.")
+        } else {
+            m.push("\nrun `borrow pull` first: it keeps your changes to other lines.")
+        }
         fail oops(m)
     }
     let wanted: Vec<str> = []
     for p in write { wanted.push(target.get_cloned(p) ?? "") }
     w.put_files(write.view_of(), wanted.view_of(), r)?
     for p in remove { w.remove(p)? }
+    let merged: Vec<(str, Vec<bcore.Lines>)> = []
+    for (p, mine, m) in merges {
+        if m.conflicts.len() > 0 { w.keep_rejected(p, mine.view_of())? }
+        w.write(p, m.text.view_of())?
+        merged.push((p.clone(), m.conflicts.clone()))
+    }
     let missing: Vec<str> = []
     target.for_each { _k, v => if !w.has_cached(v) && !missing.contains(v) { missing.push(v.clone()) } }
     let none: Vec<str> = []
     w.fetch_into(none.view_of(), missing.view_of(), r)?
-    Moved { written: write.len(), removed: remove.len() }
+    Moved { written: write.len(), removed: remove.len(), merged }
 }
 
 priv fn empty_dir(dir: str) -> bool needs { std.sys.Fs } {
@@ -204,7 +227,7 @@ pub fn cmd_clone(argv: [str]) -> u8
     try { std.sys.Fs.make_dir_all(name)? } catch { e => fail io_fail(e) }
     let dir = try { std.sys.Fs.resolve(name)? } catch { e => fail io_fail(e) }
     let w = Workdir.create(dir, State { url: r.address.url.clone(), pointer: pointer.clone(), version, files: std.OrderedMap.new<str, str>(), task: new_task()? })?
-    let _ = checkout(w, r, files, std.OrderedMap.new<str, str>())?
+    let _ = checkout(w, r, files, std.OrderedMap.new<str, str>(), false)?
     let count = files.len()
     w.state.files = files
     w.save()?

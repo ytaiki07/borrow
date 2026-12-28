@@ -138,6 +138,37 @@ pub fn Workdir.cached_small(w: Workdir, hash: str) -> Option<Vec<u8>> needs { st
     w.cached(hash)
 }
 
+// Merges the local `path`, changed from `base`, with `theirs`, when all three are text files of
+// at most WHOLE_LIMIT: the local bytes and the merge, or nothing.
+pub fn Workdir.merge_one(w: Workdir, r: Remote, path: str, base: Option<str>, theirs: Option<str>) -> Option<(Vec<u8>, bcore.Merged)> needs { std.sys.Fs, http.Client } fails { Fail } {
+    let .Some(bh) = base else { return .None }
+    let .Some(th) = theirs else { return .None }
+    let .Some(size) = w.size(path)? else { return .None }
+    if size > bcore.WHOLE_LIMIT { return .None }
+    let .Some(mine) = w.read(path)? else { return .None }
+    let b = w.object(bh, r)?
+    let t = w.object(th, r)?
+    if b.len() > bcore.WHOLE_LIMIT || t.len() > bcore.WHOLE_LIMIT { return .None }
+    if !is_text(b.view_of()) || !is_text(t.view_of()) || !is_text(mine.view_of()) { return .None }
+    let m = bcore.merge3(b.view_of(), mine.view_of(), t.view_of())
+    .Some((mine, m))
+}
+
+priv fn is_text(data: [u8]) -> bool {
+    let probe = if data.len() < 8000 { data.len() } else { 8000 }
+    for i in 0..probe { if data[i] == 0 { return false } }
+    std.bytes.is_valid_utf8(data)
+}
+
+// Keeps the local version of a file that a merge could not take whole, under .borrow/rejected/.
+pub fn Workdir.keep_rejected(w: Workdir, path: str, data: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let _ = w.full(path)?
+    let p = "${w.root}/$META/rejected/$path"
+    let dir = try { std.path.parent(p)? } catch { _ => "${w.root}/$META/rejected" }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_fail(e) }
+    write_file(p, data)?
+}
+
 // Whether the local copy of the objects has `hash`.
 pub fn Workdir.has_cached(w: Workdir, hash: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(w.object_path(hash))? } catch { _ => false }

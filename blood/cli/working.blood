@@ -121,12 +121,27 @@ pub fn cmd_pull(argv: [str]) -> u8
         say("already up to date (${w.state.pointer} at v$version)")
         return 0
     }
-    let moved = checkout(w, r, files, w.state.files)?
+    let moved = checkout(w, r, files, w.state.files, true)?
     w.state.version = version
     w.state.files = files
     w.save()?
     say("updated to v$version: ${moved.written} written, ${moved.removed} removed")
-    0
+    let redo: u64 = 0
+    for (p, lines) in moved.merged {
+        if lines.len() == 0 {
+            say("  merged $p: your changes are on top of the server's")
+            continue
+        }
+        redo += 1
+        let at = ""
+        for l in lines {
+            if at != "" { at.push(", ") }
+            at.push(if l.start == l.end { "before line ${l.start + 1}" } else if l.end == l.start + 1 { "line ${l.start + 1}" } else { "lines ${l.start + 1}-${l.end}" })
+        }
+        say("  merged $p, but the server changed the same lines too: $at keep the server's version")
+        say("    your version is in .borrow/rejected/$p; make those changes again and push")
+    }
+    if redo > 0 { 1 } else { 0 }
 }
 
 // The regions a push needs: the changed lines of a text file, measured in the base version, or
@@ -165,7 +180,7 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
     }
     if reason == "stale-base" {
         let reg = jtext(detail, "region") ?? "a region you changed"
-        return oops("$reg was changed on $pointer after v$base, so your edit and theirs touch the same lines.\nkeep a copy of your edit, run `borrow restore <path>`, `borrow pull`, and make it again.")
+        return oops("$reg was changed on $pointer after v$base, so your edit and theirs touch the same lines.\nrun `borrow pull`: it keeps your other changes, saves your version under .borrow/rejected/, and says which lines to make again.")
     }
     if reason == "frozen" { return oops("$pointer is frozen for ${jtext(detail, "region") ?? "these paths"}; try again after it is unfrozen") }
     if reason == "deadlock" { return oops("waiting would deadlock with another task; push again later") }
@@ -417,7 +432,7 @@ priv fn finish_push(mut w: Workdir, r: Remote, mut s: Session, pointer: str, bas
     let versions = jget(outcome, "versions") ?? std.json.Value.Null
     let version = jint(versions, pointer) ?? 0
     let files = version_files(mut s, version)?
-    let moved = checkout(w, r, files, pushed)?
+    let moved = checkout(w, r, files, pushed, false)?
     w.state.version = version
     w.state.files = files
     w.save()?
@@ -765,7 +780,7 @@ pub fn cmd_switch(argv: [str]) -> u8
     let r = Remote.of(w.state.url)?
     let pointer = a.args[0].clone()
     let (version, files) = fetch_pointer(r, pointer)?
-    let _ = checkout(w, r, files, w.state.files)?
+    let _ = checkout(w, r, files, w.state.files, false)?
     w.state.pointer = pointer.clone()
     w.state.version = version
     w.state.files = files
