@@ -514,7 +514,12 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
     need(caller, "agent")?
     let task = req_str(field(m, "task"), "task")?
     if kind == "open" { return ok(open_task(c, caller, task)?) }
-    if kind == "task" { return ok(task_info(caller.name, task)?.json) }
+    if kind == "task" {
+        // The task, and what its borrows hold up (only here, not on every heartbeat).
+        let info = task_info(caller.name, task)?.json
+        let body = info[0..info.len() - 1].clone()
+        return ok("$body,\"contended\":${contended_of(c, task)?}}")
+    }
     if kind == "heartbeat" {
         touch(c, caller, task)?
         return ok(task_info(caller.name, task)?.json)

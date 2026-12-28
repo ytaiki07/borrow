@@ -93,12 +93,14 @@ describe('a server that takes back idle borrows others wait for', () => {
     expect((await cli(wc, ['hold', '--background', 'a.txt#L1-1'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
     await repo.task('a2', 't2')
     expect((await repo.send('a2', 'borrow', { task: 't2', targets: [{ pointer: 'main', region: 'a.txt#L1-1' }], wait: true })).status).toBe(202)
+    const st = await cli(wc, ['status'], { BORROW_NAME: 'agent-1' })
+    expect(st.output).toMatch(/holding a\.txt#L1-1 on main \(a task waits for it; taken back in [12] s unless this working copy pushes, borrows or releases\)/)
     let log = ''
     for (let i = 0; i < 50 && !log.includes('nothing is held any more'); i++) {
       await new Promise((r) => setTimeout(r, 200))
       log = await readFile(join(wc, '.borrow', 'hold.log'), 'utf8')
     }
-    expect(log).toContain('a task waits for a.txt#L1-1')
+    expect(log).toMatch(/a task waits for a\.txt#L1-1; push or run `borrow release` when you can \(it is taken back in [12] s if this task does nothing but wait\)/)
     expect(log).toContain('a.txt#L1-1 was taken back (idle: others waited for it while this task only sent heartbeats)')
     expect(log).toContain('nothing is held any more')
   }, 60_000)

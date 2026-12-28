@@ -31,7 +31,14 @@ describe('a borrow others wait for while its task does nothing but heartbeats', 
     await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L1-1' }])
     const s = await repo.connection('a2')
     expect((await s.request(wait('t2', 'w1', 'a.txt#L1-1'))).status).toBe(202)
-    expect(await holder.next((e) => e.event === 'contended')).toMatchObject({ task: 't1', waiting: 1 })
+    const heard = await holder.next((e) => e.event === 'contended')
+    expect(heard).toMatchObject({ task: 't1', waiting: 1 })
+    // It says when the borrow may be taken back: CONTENDED_IDLE_MS after the wait began.
+    expect(heard.until).toBe(heard.since + 700)
+    expect(heard.in).toBeGreaterThan(500)
+    expect(heard.in).toBeLessThanOrEqual(700)
+    const task = (await repo.send('a1', 'task', { task: 't1' })).body
+    expect(task.contended).toEqual([{ pointer: 'main', region: 'a.txt#L1-1', waiting: 1, until: heard.until, in: expect.any(Number) }])
     await alive(repo, 400)
     await runDurableObjectAlarm(stub(repo))
     expect((await repo.send('a1', 'task', { task: 't1' })).body.borrows).toHaveLength(1)

@@ -431,7 +431,7 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
         if b.waiting { queued.push(copy) } else { holders.push(copy) }
     }
     if !wait {
-        tell_holders(holders.view_of(), graph.view_of(), .None)
+        tell_holders(c, holders.view_of(), graph.view_of(), .None)?
         fail refuse_with(409, "busy", jo([("holders", blockers_json(holders.view_of())), ("waiting", blockers_json(queued.view_of()))]))
     }
     let from: Vec<str> = []
@@ -446,12 +446,13 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
         let base = t.base ?? pointer_version(t.pointer)?
         stored.push(Resolved { pointer: t.pointer.clone(), reg: t.reg.clone(), base: .Some(base), follow: false }.to_json())
     }
+    let began = now()
     exec(
         "INSERT INTO waits (req, task, agent, targets, at) VALUES (?, ?, ?, ?, ?)",
-        [aopt_text(req), atext(task), atext(caller.name), atext(ja(stored.view_of())), aint(now())],
+        [aopt_text(req), atext(task), atext(caller.name), atext(ja(stored.view_of())), aint(began)],
     )?
     let id = last_id()?
-    tell_holders(holders.view_of(), graph.view_of(), .Some(rows.view_of()))
+    tell_holders(c, holders.view_of(), graph.view_of(), .Some(began))?
     let regions: Vec<str> = []
     for r in rows { regions.push(jq("${r.pointer}:${region_of(r)}")) }
     log("wait", jo([("task", jq(task)), ("wait", ji(id)), ("regions", ja(regions.view_of()))]))?
@@ -507,36 +508,91 @@ pub fn contended_idle(c: Ctx) -> Idle needs { bhost.Host } fails { Need, Broken 
     Idle { due, next }
 }
 
+// When the borrow of `reg` on `pointer` that `task` holds may be taken back under
+// CONTENDED_IDLE_MS, if a wait that began at `oldest` is held up by it (see contended_idle).
+priv fn idle_until(c: Ctx, task: str, pointer: str, reg: str, oldest: i64) -> Option<i64> needs { bhost.Host } fails { Broken } {
+    let ms = c.settings.contended_idle_ms
+    if ms == 0 { return .None }
+    let act = if one("SELECT active_at FROM tasks WHERE task = ?", [atext(task)])? is .Some(r) { r.int("active_at") } else { 0 }
+    let since = oldest
+    for b in borrows_of("SELECT * FROM borrows WHERE task = ? AND pointer = ?", [atext(task), atext(pointer)])? {
+        if region_of(b) == reg { since = b.since }
+    }
+    .Some(std.num.max<i64>(std.num.max<i64>(act, since), oldest) + ms)
+}
+
+// How many waits (in `graph`) overlap the borrow of `reg` on `pointer` that `task` holds, and
+// when the oldest of them began.
+priv fn waits_on(task: str, pointer: str, reg: str, graph: [Waiting]) -> (i64, Option<i64>) {
+    let n: i64 = 0
+    let oldest: Option<i64> = .None
+    for e in graph {
+        if e.wait.task == task { continue }
+        let hit = false
+        for w in e.rows { if w.pointer == pointer && bcore.overlaps(region_of(w), reg) { hit = true } }
+        if hit {
+            n += 1
+            oldest = if oldest is .Some(o) { .Some(std.num.min<i64>(o, e.wait.at)) } else { .Some(e.wait.at) }
+        }
+    }
+    (n, oldest)
+}
+
 // Tells the agent of each borrow in `holders` that others want it: `waiting` counts the waits it
 // holds up (with `new`, the wait just made), and `since` is when the oldest of them began, or now
-// when only a refused borrow wanted it. The holder can then push, release, or let it be.
-priv fn tell_holders(holders: [Blocker], graph: [Waiting], new: Option<[Borrow]>) needs { bhost.Host } {
+// when only a refused borrow wanted it. With CONTENDED_IDLE_MS set and a wait held up, `until` is
+// when the borrow may be taken back if its task does nothing but heartbeats. The holder can then
+// push, release, or let it be.
+priv fn tell_holders(c: Ctx, holders: [Blocker], graph: [Waiting], new: Option<i64>) needs { bhost.Host } fails { Broken } {
     let told: Vec<str> = []
     for h in holders {
         let key = "${h.task}\n${h.pointer}\n${h.reg}"
         if contains_str(told.view_of(), key) { continue }
         told.push(key)
-        let n: i64 = 0
-        let since = now()
-        for e in graph {
-            if e.wait.task == h.task { continue }
-            let hit = false
-            for w in e.rows { if w.pointer == h.pointer && bcore.overlaps(region_of(w), h.reg) { hit = true } }
-            if hit {
-                n += 1
-                if e.wait.at < since { since = e.wait.at }
-            }
+        let (found, oldest) = waits_on(h.task, h.pointer, h.reg, graph)
+        let n = if new is .Some(_) { found + 1 } else { found }
+        let since = match (oldest, new) {
+            (.Some(o), .Some(a)) => std.num.min<i64>(o, a),
+            (.Some(o), .None) => o,
+            (.None, .Some(a)) => a,
+            (.None, .None) => now(),
         }
-        if new is .Some(_) { n += 1 }
-        notify(h.agent, jo([
+        let fields: Vec<(str, str)> = [
             ("event", jq("contended")),
             ("task", jq(h.task)),
             ("pointer", jq(h.pointer)),
             ("region", jq(h.reg)),
             ("waiting", ji(n)),
             ("since", ji(since)),
-        ]))
+        ]
+        if n > 0 {
+            if idle_until(c, h.task, h.pointer, h.reg, since)? is .Some(u) {
+                fields.push(("until", ji(u)))
+                fields.push(("in", ji(std.num.max<i64>(0, u - now()))))
+            }
+        }
+        notify(h.agent, jo(fields.view_of()))
     }
+}
+
+// What this task's `&mut` borrows hold up: for each one that waits overlap, how many, and with
+// CONTENDED_IDLE_MS set, when it may be taken back (`until`) and how long that is from now (`in`).
+pub fn contended_of(c: Ctx, task: str) -> str needs { bhost.Host } fails { Need, Broken } {
+    if !exists("SELECT 1 FROM waits", [])? { return "[]" }
+    let graph = wait_graph()?
+    let out: Vec<str> = []
+    for b in borrows_of("SELECT * FROM borrows WHERE task = ? AND kind = 'mut'", [atext(task)])? {
+        let reg = region_of(b)
+        let (n, oldest) = waits_on(task, b.pointer, reg, graph.view_of())
+        let .Some(o) = oldest else { continue }
+        let fields: Vec<(str, str)> = [("pointer", jq(b.pointer)), ("region", jq(reg)), ("waiting", ji(n))]
+        if idle_until(c, task, b.pointer, reg, o)? is .Some(u) {
+            fields.push(("until", ji(u)))
+            fields.push(("in", ji(std.num.max<i64>(0, u - now()))))
+        }
+        out.push(jo(fields.view_of()))
+    }
+    ja(out.view_of())
 }
 
 // Gives every waiting borrow that has become free what it waited for, in the order they came; a
