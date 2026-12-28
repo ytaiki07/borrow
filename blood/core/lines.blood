@@ -388,8 +388,20 @@ priv fn clashes(a: Hunk, b: Hunk) -> bool {
 }
 
 pub fn merge3(base: [u8], ours: [u8], theirs: [u8]) -> Merged {
-    let our_hunks = hunks_of(base, ours)
     let their_hunks = hunks_of(base, theirs)
+    // A hunk of ours that rewrites lines one for one is split into single lines when it clashes
+    // with theirs, so that only the lines theirs changed too are set aside, not their neighbours.
+    let our_hunks: Vec<Hunk> = []
+    for h in hunks_of(base, ours) {
+        let n = h.a1 - h.a0
+        let hit = false
+        for x in their_hunks { if clashes(h, x) { hit = true } }
+        if hit && n > 1 && h.b1 - h.b0 == n {
+            for k in 0..n { our_hunks.push(Hunk { a0: h.a0 + k, a1: h.a0 + k + 1, b0: h.b0 + k, b1: h.b0 + k + 1 }) }
+        } else {
+            our_hunks.push(h)
+        }
+    }
     let o = split_lines(ours)
     // 0 ours, 1 theirs, 2 theirs where we changed the same lines.
     let t: Vec<Piece> = []
@@ -471,6 +483,9 @@ test "a three-way merge keeps changes to different lines and marks the same line
     assert both_add.text == b"1\n2\ntheirs\nmine\n3\n4\n5\n".to_vec() && both_add.conflicts.len() == 0
     let both_end = merge3(base, b"1\n2\n3\n4\n5\nmine\n", b"1\n2\n3\n4\n5\ntheirs\n")
     assert both_end.text == b"1\n2\n3\n4\n5\ntheirs\nmine\n".to_vec() && both_end.conflicts.len() == 0
+    let beside = merge3(base, b"1\nmine\nalso mine\n4\n5\n", b"1\ntheirs\n3\n4\n5\n")
+    assert beside.text == b"1\ntheirs\nalso mine\n4\n5\n".to_vec()
+    assert beside.conflicts.len() == 1 && beside.conflicts[0] == Lines { start: 1, end: 2 }
     let many = merge3(base, b"A\n2\nC\n4\nE\n", b"1\nB\n3\nD\n5\n")
     assert many.text == b"A\nB\nC\nD\nE\n".to_vec() && many.conflicts.len() == 0
 }
