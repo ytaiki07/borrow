@@ -376,11 +376,15 @@ pub fn receive(c: Ctx, caller: Caller, text: Option<str>) needs { bhost.Host } f
     let req: Option<str> = if msg is .Some(m) { as_str(field(m, "req")) } else { .None }
     let .Some(m) = msg else { return reply(req, 400, refusal_body(refuse(400, "bad-message"))) }
     if !is_object(m) { return reply(req, 400, refusal_body(refuse(400, "bad-message"))) }
-    sweep(c)?
+    let swept = sweep(c, false)?
+    let kind = as_str(field(m, "type")) ?? ""
     let answer: (u64, str) = try {
         let a = message(c, caller, m)?
-        grant()?
-        schedule(c)?
+        // A message that only reads changes nothing a wait or the alarm depends on.
+        if swept || !reads_only(kind) {
+            grant()?
+            schedule(c, false)?
+        }
         a
     } catch {
         Refusal { status, reason, detail } => return reply(req, status, refusal_body(Refusal { status, reason, detail })),
@@ -390,14 +394,18 @@ pub fn receive(c: Ctx, caller: Caller, text: Option<str>) needs { bhost.Host } f
 }
 
 pub fn alarm(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
-    sweep(c)?
+    let _ = sweep(c, true)?
     auto_gc(c)?
     drain()?
     try { grant()? } catch {
         Refusal { reason, .. } => fail Broken { message: "a wait could not be granted: $reason" },
         _ => ?,
     }
-    schedule(c)?
+    schedule(c, true)?
+}
+
+priv fn reads_only(kind: str) -> bool {
+    kind == "pointers" || kind == "pointer" || kind == "version" || kind == "tree" || kind == "log" || kind == "pending" || kind == "task" || kind == "outcome"
 }
 
 priv fn need(caller: Caller, role: str) fails { Refusal } {

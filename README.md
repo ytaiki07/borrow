@@ -35,7 +35,7 @@ Call `bw_init` inside one transaction. The SQLite schema has a version (`schema`
 - `main.ts`: passes HTTP requests to `bw_fetch` and forwards WebSocket requests to the repository
 - `durable.ts`: one repository. It holds the SQLite database, the connections and the alarm, and calls `bw_init`, `bw_admit`, `bw_message` and `bw_alarm`
 - A host should answer a client's WebSocket close frame (as `durable.ts` does in `webSocketClose`); the command waits up to 100 ms for that answer when it disconnects
-- `host.ts`: rerunning attempts (`drive`), fetching what was asked for (`fulfil`), and what to do afterwards. It keeps the objects it read or stored lately (up to 64 MiB) and answers `get` and `head` for them at once, without ending the attempt: an object's key is its content's hash, so a copy never goes out of date, and it is dropped when the object is deleted. With 20 agents this halved the time 200 tasks took, since every borrow and integration reads the file it changes
+- `host.ts`: rerunning attempts (`drive`), fetching what was asked for (`fulfil`), and what to do afterwards. It keeps the objects it read or stored lately (up to 16 MiB, so that it takes little of an isolate's memory) and answers `get` and `head` for them at once, without ending the attempt: an object's key is its content's hash, so a copy never goes out of date, and it is dropped when the object is deleted. With 20 agents this halved the time 200 tasks took, since every borrow and integration reads the file it changes
 
 Stop reading a request body one byte past `MAX_OBJECT_BYTES` and pass that on (`bodyUpTo` in `main.ts`). Reading a body without `Content-Length` whole can use up memory.
 

@@ -77,7 +77,7 @@ function attempt(): Attempt {
 // Objects read or stored lately, by key, as `get` and `head` answer them, up to CACHE_BYTES.
 // An object's key is its content's hash, so what is kept never goes out of date; it is dropped
 // when the object is deleted.
-const CACHE_BYTES = 64 * 1024 * 1024
+const CACHE_BYTES = 16 * 1024 * 1024
 const objectCache = new Map<string, { get: Uint8Array; head: Uint8Array }>()
 let cacheBytes = 0
 

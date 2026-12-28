@@ -71,18 +71,15 @@ priv fn Remote.fetch_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.
         }
         let results = http.Client.execute_all(reqs.view_of(), IN_FLIGHT)
         let before = got.len()
-        for k in 0..results.len() {
-            let resp = match results[k].clone() {
+        while results.len() > 0 {
+            // Each answer is let go once read, so a batch is not held twice.
+            let taken = try { results.pop()? } catch { _ => fail oops("could not download objects") }
+            let resp = match taken {
                 .Ok(x) => x,
                 .Err(e) => fail fetch_fail("could not download objects", e),
             }
             if resp.status != 200 { fail oops("could not download objects: HTTP ${resp.status}") }
-            let .Some(list) = read_frames(resp.body.view_of()) else { fail oops("the server sent a malformed batch of objects") }
-            for (hash, body) in list {
-                // A manifest is named by the file it joins into; get_all checks that file.
-                if sha256_hex(body.view_of()) != hash && !bcore.is_manifest(body.view_of()) { fail oops("the server sent content that does not match $hash") }
-                let _ = got.replace(hash.clone(), body.clone())
-            }
+            if !read_frames_into(resp.body.view_of(), mut got)? { fail oops("the server sent a malformed batch of objects") }
         }
         // The server leaves out what does not fit in one answer, and what it does not have.
         let rest: Vec<str> = []
@@ -90,26 +87,38 @@ priv fn Remote.fetch_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.
         if got.len() == before { fail oops("the server does not have ${rest[0][0..12]}") }
         todo = rest
     }
+    // Each object is handed over rather than copied, but for one asked for more than once.
+    let uses = std.Map.new<str, u64>()
+    for h in hashes { let _ = uses.replace(h.clone(), (uses.get_cloned(h) ?? 0) + 1) }
     let out: Vec<Vec<u8>> = []
-    for h in hashes { out.push(got.get_cloned(h) ?? []) }
+    for h in hashes {
+        let left = uses.get_cloned(h) ?? 1
+        let _ = uses.replace(h.clone(), left - 1)
+        if left > 1 { out.push(got.get_cloned(h) ?? []) } else { out.push(got.remove(h) ?? []) }
+    }
     out
 }
 
-priv fn read_frames(data: [u8]) -> Option<Vec<(str, Vec<u8>)>> {
-    let out: Vec<(str, Vec<u8>)> = []
+// Reads a batch of `<sha256> <size>\n<bytes>` frames into `got`, checking each against its name;
+// answers false when the batch is malformed.
+priv fn read_frames_into(data: [u8], mut got: std.Map<str, Vec<u8>>) -> bool fails { Fail } {
     let at: u64 = 0
     while at < data.len() {
         let nl = at
         while nl < data.len() && data[nl] != '\n' { nl += 1 }
-        if nl == data.len() || nl - at < 66 { return .None }
-        let head = try { std.bytes.to_str(data[at..nl])? } catch { _ => return .None }
-        let size = try { std.num.parse_u64(head[65..head.len()])? } catch { _ => return .None }
+        if nl == data.len() || nl - at < 66 { return false }
+        let head = try { std.bytes.to_str(data[at..nl])? } catch { _ => return false }
+        let size = try { std.num.parse_u64(head[65..head.len()])? } catch { _ => return false }
         let start = nl + 1
-        if size > data.len() - start { return .None }
-        out.push((head[0..64].clone(), data[start..start + size].to_vec()))
+        if size > data.len() - start { return false }
+        let body = data[start..start + size]
+        let hash = head[0..64].clone()
+        // A manifest is named by the file it joins into; get_all checks that file.
+        if sha256_hex(body) != hash && !bcore.is_manifest(body) { fail oops("the server sent content that does not match $hash") }
+        let _ = got.replace(hash, body.to_vec())
         at = start + size
     }
-    .Some(out)
+    true
 }
 
 // The contents of files, in the order asked: each one object, or for a large file the chunks its
@@ -132,12 +141,14 @@ pub fn Remote.get_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.Cli
     let next: u64 = 0
     for i in 0..tops.len() {
         match lists[i].clone() {
-            .None => out.push(tops[i].clone()),
+            .None => out.push(try { tops.take(i)? } catch { _ => [] }),
             .Some(chunks) => {
                 let whole: Vec<u8> = []
                 for c in chunks {
-                    if parts[next].len() != c.size { fail oops("chunk ${c.hash[0..12]} of ${hashes[i][0..12]} has the wrong size") }
-                    whole.push_bytes(parts[next].view_of())
+                    // Each chunk is let go once it is joined, so a large file is not held twice.
+                    let part = try { parts.take(next)? } catch { _ => [] }
+                    if part.len() != c.size { fail oops("chunk ${c.hash[0..12]} of ${hashes[i][0..12]} has the wrong size") }
+                    whole.push_bytes(part.view_of())
                     next += 1
                 }
                 if sha256_hex(whole.view_of()) != hashes[i] {
@@ -194,36 +205,40 @@ priv struct Piece {
     end: u64,
 }
 
-priv fn Remote.upload_all(r: Remote, files: [Vec<u8>], pieces: [Piece]) needs { http.Client } fails { Fail } {
-    let bodies: Vec<Vec<u8>> = []
+// Sends `pieces`, each a slice of one of `files` or, past their end, of `extra`, in batches. Only
+// IN_FLIGHT batches are built at a time, so what is sent is not copied whole into memory.
+priv fn Remote.upload_all(r: Remote, files: [Vec<u8>], extra: [Vec<u8>], pieces: [Piece]) needs { http.Client } fails { Fail } {
+    let reqs: Vec<http.ClientRequest> = []
     let cur: Vec<u8> = []
     let count: u64 = 0
     for p in pieces {
         let size = p.end - p.start
         if count > 0 && (count == OBJECT_BATCH || cur.len() + size > BATCH_BYTES) {
-            bodies.push(cur)
+            reqs.push(http.ClientRequest.post(r.batch_url("put")).with_bytes_body(move cur))
             cur = []
             count = 0
+            if reqs.len() == IN_FLIGHT {
+                send_puts(reqs.view_of())?
+                reqs = []
+            }
         }
         cur.push_bytes(std.bytes.of_str("${p.hash} $size\n").view_of())
-        cur.push_bytes(files[p.file].view_of()[p.start..p.end])
+        let src = if p.file < files.len() { files[p.file].view_of() } else { extra[p.file - files.len()].view_of() }
+        cur.push_bytes(src[p.start..p.end])
         count += 1
     }
-    if count > 0 { bodies.push(cur) }
-    let at: u64 = 0
-    while at < bodies.len() {
-        let upto = std.num.min<u64>(at + IN_FLIGHT, bodies.len())
-        let reqs: Vec<http.ClientRequest> = []
-        for i in at..upto { reqs.push(http.ClientRequest.post(r.batch_url("put")).with_bytes_body(bodies[i].clone())) }
-        for result in http.Client.execute_all(reqs.view_of(), IN_FLIGHT) {
-            let resp = match result {
-                .Ok(x) => x,
-                .Err(e) => fail fetch_fail("could not upload objects", e),
-            }
-            if resp.status == 413 { fail oops("a file is larger than the server accepts") }
-            if resp.status != 200 { fail oops("could not upload objects: HTTP ${resp.status}") }
+    if count > 0 { reqs.push(http.ClientRequest.post(r.batch_url("put")).with_bytes_body(move cur)) }
+    if reqs.len() > 0 { send_puts(reqs.view_of())? }
+}
+
+priv fn send_puts(reqs: [http.ClientRequest]) needs { http.Client } fails { Fail } {
+    for result in http.Client.execute_all(reqs, IN_FLIGHT) {
+        let resp = match result {
+            .Ok(x) => x,
+            .Err(e) => fail fetch_fail("could not upload objects", e),
         }
-        at = upto
+        if resp.status == 413 { fail oops("a file is larger than the server accepts") }
+        if resp.status != 200 { fail oops("could not upload objects: HTTP ${resp.status}") }
     }
 }
 
@@ -244,9 +259,8 @@ pub fn Remote.put_all_from(r: Remote, files: [Vec<u8>], bases: [Option<(str, Vec
     let manifests: Vec<Vec<u8>> = []
     let named: Vec<str> = []
     let seen = std.OrderedMap.new<str, bool>()
-    // Deltas come after the files in `all`, so a piece can point at either.
-    let all: Vec<Vec<u8>> = []
-    for f in files { all.push(f.clone()) }
+    // A piece past the end of `files` points into `deltas`.
+    let deltas: Vec<Vec<u8>> = []
     let delta_of_piece = std.Map.new<u64, (u64, str)>()
     for f in 0..files.len() {
         let data = files[f].view_of()
@@ -259,8 +273,8 @@ pub fn Remote.put_all_from(r: Remote, files: [Vec<u8>], bases: [Option<(str, Vec
                 if bh != id && bdata.len() <= bcore.WHOLE_LIMIT && data.len() >= 256 {
                     let d = bcore.delta_of(bdata.view_of(), bh, 1, data)
                     if d.len() * 2 < data.len() {
-                        let _ = delta_of_piece.replace(pieces.len(), (all.len(), bh.clone()))
-                        all.push(d)
+                        let _ = delta_of_piece.replace(pieces.len(), (files.len() + deltas.len(), bh.clone()))
+                        deltas.push(d)
                     }
                 }
             }
@@ -299,13 +313,13 @@ pub fn Remote.put_all_from(r: Remote, files: [Vec<u8>], bases: [Option<(str, Vec
         if known_files.contains(ids[p.file]) { continue }
         if delta_of_piece.get_cloned(i) is .Some((at, bh)) {
             if bases_there.contains(bh) {
-                send.push(Piece { hash: p.hash.clone(), file: at, start: 0, end: all[at].len() })
+                send.push(Piece { hash: p.hash.clone(), file: at, start: 0, end: deltas[at - files.len()].len() })
                 continue
             }
         }
         send.push(p.clone())
     }
-    r.upload_all(all.view_of(), send.view_of())?
+    r.upload_all(files, deltas.view_of(), send.view_of())?
     let last: Vec<Piece> = []
     let bodies: Vec<Vec<u8>> = []
     for m in 0..manifests.len() {
@@ -313,7 +327,8 @@ pub fn Remote.put_all_from(r: Remote, files: [Vec<u8>], bases: [Option<(str, Vec
         last.push(Piece { hash: named[m].clone(), file: bodies.len(), start: 0, end: manifests[m].len() })
         bodies.push(manifests[m].clone())
     }
-    r.upload_all(bodies.view_of(), last.view_of())?
+    let nothing: Vec<Vec<u8>> = []
+    r.upload_all(bodies.view_of(), nothing.view_of(), last.view_of())?
     ids
 }
 

@@ -20,7 +20,8 @@ async function keepAlive(repo: Repo, ms: number) {
   const until = Temporal.Now.instant().add({ milliseconds: ms })
   while (Temporal.Instant.compare(Temporal.Now.instant(), until) < 0) {
     await repo.send('a1', 'heartbeat', { task: 't1' })
-    await sleep(150)
+    // Well inside the 400 ms lease, so that a slow runner's pauses do not end the task.
+    await sleep(50)
   }
 }
 
