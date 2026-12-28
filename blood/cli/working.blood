@@ -175,7 +175,7 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
                 }
             }
         }
-        m.push("\nrun `borrow push --wait` to wait for it to be returned.")
+        m.push("\nrun `borrow push --wait` to wait for it to be returned. If they are pushing the same lines, the push is then refused and `borrow pull` brings their change in.")
         return oops(m)
     }
     if reason == "stale-base" {
@@ -242,6 +242,20 @@ priv fn give_back(mut s: Session, task: str) needs { std.sys.Net, std.sys.Poll, 
     let rel = std.json.object()
     rel.push("task", jstr(task))
     let _ = s.send("release", move rel)?
+}
+
+// The strings and lists of strings in a refusal's detail, as " (a, b)".
+priv fn detail_text(d: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if d is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i] is .Str { value } { parts.push(value.clone()) }
+            if values[i] is .List { items } {
+                for k in 0..items.len() { if items.get(k) is .Str { value } { parts.push(value.clone()) } }
+            }
+        }
+    }
+    if parts.len() == 0 { "" } else { " (${std.text.join(parts, ", ")})" }
 }
 
 priv fn reason_text(reason: str) -> str {
@@ -418,7 +432,7 @@ pub fn cmd_push(argv: [str]) -> u8
             let _ = s.send("release", move rel)?
         }
         let reason = jtext(outcome, "reason") ?? "unknown"
-        let detail = if jget(outcome, "detail") is .Some(d) { " ${jtext_of(d)}" } else { "" }
+        let detail = if jget(outcome, "detail") is .Some(d) { detail_text(d) } else { "" }
         fail oops("the push was refused: ${reason_text(reason)}$detail")
     }
     w.clear_push()
@@ -529,19 +543,8 @@ pub fn cmd_hold(argv: [str]) -> u8
     } else {
         say("holding $joined on ${w.state.pointer} (from v${w.state.version}); edit, then run `borrow push`. Ctrl-C gives them back.")
     }
+    let told: Vec<str> = []
     loop {
-        // Notices that arrive while holding.
-        let i: u64 = 0
-        while i < s.events.len() {
-            let e = s.events[i].clone()
-            if jtext(e, "task") == .Some(task.clone()) {
-                if jtext(e, "event") == .Some("revoked") { warn("${jtext(e, "region") ?? "?"} was taken back (${jtext(e, "why") ?? "?"})") }
-                if jtext(e, "event") == .Some("frozen") { warn("${jtext(e, "pointer") ?? "?"} was frozen") }
-                if jtext(e, "event") == .Some("changed") { warn("${jtext(e, "region") ?? "?"}, which you read, was changed by someone else; run `borrow pull` and check your work before pushing") }
-            }
-            i = i + 1
-        }
-        s.events.clear()
         for _ in 0..10 {
             if stopped(watch) {
                 give_back(mut s, task)?
@@ -553,6 +556,29 @@ pub fn cmd_hold(argv: [str]) -> u8
         let o = std.json.object()
         o.push("task", jstr(task))
         let r2 = s.send("heartbeat", move o)?
+        // Notices that arrived while holding, the heartbeat's included, so that a borrow taken
+        // back is explained before the hold ends.
+        for e in s.events {
+            if jtext(e, "task") != .Some(task.clone()) { continue }
+            let ev = jtext(e, "event") ?? ""
+            let reg = jtext(e, "region") ?? "?"
+            if ev == "revoked" { warn("$reg was taken back (${revoke_text(jtext(e, "why") ?? "?")})") }
+            if ev == "frozen" { warn("${jtext(e, "pointer") ?? "?"} was frozen") }
+            if ev == "changed" { warn("$reg, which you read, was changed by someone else; run `borrow pull` and check your work before pushing") }
+            if ev == "contended" {
+                let n = jint(e, "waiting") ?? 0
+                let key = "$reg $n"
+                if !told.contains(key) {
+                    told.push(key)
+                    if n > 0 {
+                        say("${if n == 1 { "a task waits" } else { "$n tasks wait" }} for $reg; push or run `borrow release` when you can")
+                    } else {
+                        say("someone tried to take $reg; push or run `borrow release` when you can")
+                    }
+                }
+            }
+        }
+        s.events.clear()
         if r2.status == 200 {
             if jget(r2.body, "borrows") is .Some(.List { items }) {
                 if items.len() == 0 {
@@ -562,6 +588,15 @@ pub fn cmd_hold(argv: [str]) -> u8
             }
         }
     }
+}
+
+// Why a borrow was taken back, in words.
+priv fn revoke_text(why: str) -> str {
+    if why == "expired" { return "expired: no heartbeat within the lease" }
+    if why == "stalled" { return "stalled: held longer than the server allows" }
+    if why == "idle" { return "idle: others waited for it while this task only sent heartbeats" }
+    if why == "overwritten" { return "overwritten: someone replaced the file" }
+    why.clone()
 }
 
 // Runs git in the working copy and answers what it printed, or fails with what it said.

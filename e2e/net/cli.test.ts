@@ -212,6 +212,13 @@ describe('pushing', () => {
     expect(out).toContain('holding a.txt#L2-2 on main (from v1)')
     await repo.task('a2', 't2')
     expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])).body.reason).toBe('busy')
+    // The holder hears that someone wanted what it holds.
+    let heard = ''
+    for (let i = 0; i < 25 && !heard.includes('someone tried to take'); i++) {
+      await new Promise((r) => setTimeout(r, 200))
+      heard = await readFile(join(one, '.borrow', 'hold.log'), 'utf8')
+    }
+    expect(heard).toContain('someone tried to take a.txt#L2-2')
     await writeFile(join(one, 'a.txt'), lines(4).replace('line 2', 'mine'))
     await ok(one, ['push'], 'a1')
     expect(await repo.file('a.txt')).toBe(lines(4).replace('line 2', 'mine'))
@@ -237,7 +244,8 @@ describe('pushing', () => {
     await writeFile(join(one, 'use.txt'), 'calls v1 more\n')
     const refused = await cli(one, ['push'], as('a1'))
     expect(refused.code).toBe(1)
-    expect(refused.output).toContain('a file you read was changed by someone else')
+    expect(refused.output).toContain('a file you read was changed by someone else; run `borrow pull` and push again (api.txt)')
+    expect(refused.output).not.toContain('{')
     await ok(one, ['release'], 'a1')
     await ok(one, ['pull'], 'a1')
     await ok(one, ['push'], 'a1')
