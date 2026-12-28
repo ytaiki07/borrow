@@ -251,10 +251,35 @@ pub fn cmd_init(argv: [str]) -> u8
         for sk in scan.skipped { warn("skipped $sk (not a regular file or not a path the server accepts)") }
         let paths: Vec<str> = []
         scan.files.for_each { k, _v => paths.push(k.clone()) }
-        for p in paths {
-            let data = w.read(p)? ?? []
-            let h = r.put(data.view_of())?
-            w.cache(h, data.view_of())?
+        // Small files go many to a request, a batch at a time so that memory stays bounded; a
+        // large one goes from disk a window at a time, as push sends them.
+        let batch_paths: Vec<str> = []
+        let batch: Vec<Vec<u8>> = []
+        let bytes: u64 = 0
+        let i: u64 = 0
+        while i <= paths.len() {
+            let last = i == paths.len()
+            if !last {
+                let p = paths[i]
+                if (w.size(p)? ?? 0) > bcore.WHOLE_LIMIT {
+                    let full = w.path_of(p)?
+                    let id = r.put_large(full)?
+                    w.cache_copy(id, full)?
+                } else {
+                    let data = w.read(p)? ?? []
+                    bytes += data.len()
+                    batch_paths.push(p.clone())
+                    batch.push(data)
+                }
+            }
+            if batch.len() > 0 && (last || batch.len() >= 512 || bytes >= 32 * 1048576) {
+                let ids = r.put_all(batch.view_of())?
+                for k in 0..batch.len() { w.cache(ids[k], batch[k].view_of())? }
+                batch_paths.clear()
+                batch.clear()
+                bytes = 0
+            }
+            i += 1
         }
         let o = std.json.object()
         o.push("pointer", jstr(pointer))
