@@ -115,10 +115,97 @@ pub fn Workdir.cached(w: Workdir, hash: str) -> Option<Vec<u8>> needs { std.sys.
 
 pub fn Workdir.cache(w: Workdir, hash: str, data: [u8]) needs { std.sys.Fs } fails { Fail } {
     let p = w.object_path(hash)
+    try { std.sys.Fs.make_dir_all("${w.root}/$META/objects/${hash[0..2]}")? } catch { e => fail io_fail(e) }
+    write_file("$p.tmp", data)?
+    try { std.sys.Fs.rename("$p.tmp", p)? } catch { e => fail io_fail(e) }
+}
+
+// Keeps a copy of the file at `from` (named `hash`) without reading it into memory.
+pub fn Workdir.cache_copy(w: Workdir, hash: str, from: str) needs { std.sys.Fs } fails { Fail } {
+    let p = w.object_path(hash)
     try {
         std.sys.Fs.make_dir_all("${w.root}/$META/objects/${hash[0..2]}")?
-        std.sys.Fs.write("$p.tmp", data.to_vec())?
+        let _ = std.sys.Fs.copy_file(from, "$p.tmp")?
         std.sys.Fs.rename("$p.tmp", p)?
+    } catch { e => fail io_fail(e) }
+}
+
+// The local copy of an object no larger than WHOLE_LIMIT, which a small edit can go as changes
+// from; a larger one is not read.
+pub fn Workdir.cached_small(w: Workdir, hash: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let size = try { std.sys.Fs.stat(w.object_path(hash))?.len } catch { _ => return .None }
+    if size > bcore.WHOLE_LIMIT { return .None }
+    w.cached(hash)
+}
+
+// Whether the local copy of the objects has `hash`.
+pub fn Workdir.has_cached(w: Workdir, hash: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(w.object_path(hash))? } catch { _ => false }
+}
+
+// The size of a file in the working copy, if it is there.
+pub fn Workdir.size(w: Workdir, path: str) -> Option<u64> needs { std.sys.Fs } fails { Fail } {
+    let full = w.full(path)?
+    try { .Some(std.sys.Fs.stat(full)?.len) } catch { _ => .None }
+}
+
+// Where a file of the working copy is on disk.
+pub fn Workdir.path_of(w: Workdir, path: str) -> str fails { Fail } {
+    w.full(path)?
+}
+
+// Puts the version's content `hash` at `path`: copied from the local copy of the objects when it
+// is there, otherwise fetched; a large file is written as its chunks arrive.
+pub fn Workdir.put_files(w: Workdir, paths: [str], hashes: [str], r: Remote) needs { std.sys.Fs, http.Client } fails { Fail } {
+    let fetch_paths: Vec<str> = []
+    let fetch: Vec<str> = []
+    for i in 0..paths.len() {
+        if w.has_cached(hashes[i]) {
+            w.place_copy(paths[i], w.object_path(hashes[i]))?
+        } else {
+            fetch_paths.push(paths[i].clone())
+            fetch.push(hashes[i].clone())
+        }
+    }
+    w.fetch_into(fetch_paths.view_of(), fetch.view_of(), r)?
+}
+
+// Fetches `hashes` into the local copy of the objects, and when `paths` names them, into the
+// working copy too.
+pub fn Workdir.fetch_into(w: Workdir, paths: [str], hashes: [str], r: Remote) needs { std.sys.Fs, http.Client } fails { Fail } {
+    let at: u64 = 0
+    while at < hashes.len() {
+        // Small files come a few hundred at a time; a large one is its manifest here.
+        let upto = std.num.min<u64>(at + 256, hashes.len())
+        let tops = r.fetch_all(hashes[at..upto])?
+        for k in 0..tops.len() {
+            let i = at + k
+            if bcore.is_manifest(tops[k].view_of()) {
+                let p = w.object_path(hashes[i])
+                try { std.sys.Fs.make_dir_all("${w.root}/$META/objects/${hashes[i][0..2]}")? } catch { e => fail io_fail(e) }
+                r.get_large_to(tops[k].view_of(), hashes[i], "$p.tmp")?
+                try { std.sys.Fs.rename("$p.tmp", p)? } catch { e => fail io_fail(e) }
+                if i < paths.len() { w.place_copy(paths[i], p)? }
+            } else {
+                if sha256_hex(tops[k].view_of()) != hashes[i] { fail oops("the server sent content that does not match ${hashes[i]}") }
+                w.cache(hashes[i], tops[k].view_of())?
+                if i < paths.len() { w.write(paths[i], tops[k].view_of())? }
+            }
+        }
+        at = upto
+    }
+}
+
+// Copies the file at `from` to `path` in the working copy, as `write` writes.
+priv fn Workdir.place_copy(w: Workdir, path: str, from: str) needs { std.sys.Fs } fails { Fail } {
+    let full = w.full(path)?
+    w.no_links(path)?
+    w.no_links("$path.borrow-tmp")?
+    let dir = try { std.path.parent(full)? } catch { _ => w.root.clone() }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file(from, "$full.borrow-tmp")?
+        std.sys.Fs.rename("$full.borrow-tmp", full)?
     } catch { e => fail io_fail(e) }
 }
 
@@ -184,11 +271,9 @@ pub fn Workdir.write(w: Workdir, path: str, data: [u8]) needs { std.sys.Fs } fai
     w.no_links(path)?
     w.no_links("$path.borrow-tmp")?
     let dir = try { std.path.parent(full)? } catch { _ => w.root.clone() }
-    try {
-        std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.write("$full.borrow-tmp", data.to_vec())?
-        std.sys.Fs.rename("$full.borrow-tmp", full)?
-    } catch { e => fail io_fail(e) }
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_fail(e) }
+    write_file("$full.borrow-tmp", data)?
+    try { std.sys.Fs.rename("$full.borrow-tmp", full)? } catch { e => fail io_fail(e) }
 }
 
 pub fn Workdir.remove(w: Workdir, path: str) needs { std.sys.Fs } fails { Fail } {
@@ -365,8 +450,10 @@ pub fn Workdir.scan(w: Workdir) -> Scan needs { std.sys.Fs } fails { Fail } {
                     let full = "${w.root}/$path"
                     let st = try { std.sys.Fs.stat(full)? } catch { err => fail io_fail(err) }
                     let hash = if remembered(index, written, path, st) is .Some(h) { h } else {
-                        let data = try { std.sys.Fs.read(full)? } catch { err => fail io_fail(err) }
-                        bcore.file_id(data.view_of())
+                        if st.len > bcore.WHOLE_LIMIT { file_id_at(full)? } else {
+                            let data = try { std.sys.Fs.read(full)? } catch { err => fail io_fail(err) }
+                            bcore.file_id(data.view_of())
+                        }
                     }
                     seen.insert(path.clone(), "${stamp(st)} $hash")
                     found.push((path, hash))

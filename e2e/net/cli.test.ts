@@ -343,6 +343,13 @@ describe('pushing', () => {
     expect((await count()) - before).toBeLessThanOrEqual(3)
     await ok(other, ['pull'], 'a2')
     expect(new Uint8Array(await readFile(join(other, 'big.bin')))).toEqual(big)
+    // A local change to it is thrown away from the local copy of the objects.
+    const edited = big.slice()
+    edited[100] = edited[100]! ^ 1
+    await writeFile(join(other, 'big.bin'), edited)
+    await ok(other, ['restore', 'big.bin'], 'a2')
+    expect(new Uint8Array(await readFile(join(other, 'big.bin')))).toEqual(big)
+    expect(await ok(other, ['status'], 'a2')).toContain('nothing changed')
   })
 
   test('a small edit to a file goes as its changes, and every clone reads the whole file', async () => {

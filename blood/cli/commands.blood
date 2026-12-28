@@ -175,12 +175,12 @@ pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, referen
     }
     let wanted: Vec<str> = []
     for p in write { wanted.push(target.get_cloned(p) ?? "") }
-    let contents = w.objects(wanted.view_of(), r)?
-    for i in 0..write.len() { w.write(write[i], contents[i].view_of())? }
+    w.put_files(write.view_of(), wanted.view_of(), r)?
     for p in remove { w.remove(p)? }
     let missing: Vec<str> = []
-    target.for_each { _k, v => if w.cached(v).is_none() && !missing.contains(v) { missing.push(v.clone()) } }
-    let _ = w.objects(missing.view_of(), r)?
+    target.for_each { _k, v => if !w.has_cached(v) && !missing.contains(v) { missing.push(v.clone()) } }
+    let none: Vec<str> = []
+    w.fetch_into(none.view_of(), missing.view_of(), r)?
     Moved { written: write.len(), removed: remove.len() }
 }
 

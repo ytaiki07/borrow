@@ -134,6 +134,8 @@ pub fn cmd_pull(argv: [str]) -> u8
 priv fn regions_for(w: Workdir, r: Remote, c: Change) -> Vec<str> needs { std.sys.Fs, http.Client } fails { Fail } {
     let whole: Vec<str> = [c.path.clone()]
     if c.kind != Kind.Modified { return whole }
+    // The server borrows a file over WHOLE_LIMIT only whole, so it is not read here.
+    if (w.size(c.path)? ?? 0) > bcore.WHOLE_LIMIT { return whole }
     let before = w.object(c.before ?? "", r)?
     let .Some(now) = w.read(c.path)? else { return whole }
     if text_or_none(before.view_of()).is_none() || text_or_none(now.view_of()).is_none() { return whole }
@@ -320,6 +322,7 @@ pub fn cmd_push(argv: [str]) -> u8
     }
     let edits = std.json.object()
     let sent: Vec<str> = []
+    let large: Vec<str> = []
     let datas: Vec<Vec<u8>> = []
     // The version each changed file had, from the local copy of the objects, so that a small
     // edit goes as its changes.
@@ -330,13 +333,25 @@ pub fn cmd_push(argv: [str]) -> u8
             pushed.remove(c.path)
             continue
         }
+        // A large file goes from disk a window at a time.
+        if (w.size(c.path)? ?? 0) > bcore.WHOLE_LIMIT {
+            large.push(c.path.clone())
+            continue
+        }
         let .Some(data) = w.read(c.path)? else { fail oops("${c.path} disappeared while pushing") }
         sent.push(c.path.clone())
         datas.push(data)
         let base: Option<(str, Vec<u8>)> = if w.state.files.get_cloned(c.path) is .Some(bh) {
-            if w.cached(bh) is .Some(bd) { .Some((bh, bd)) } else { .None }
+            if w.cached_small(bh) is .Some(bd) { .Some((bh, bd)) } else { .None }
         } else { .None }
         bases.push(base)
+    }
+    for p in large {
+        let full = w.path_of(p)?
+        let id = r.put_large(full)?
+        w.cache_copy(id, full)?
+        edits.push(p, jstr(id))
+        pushed.insert(p.clone(), id.clone())
     }
     let ids = r.put_all_from(datas.view_of(), bases.view_of())?
     for i in 0..sent.len() {
@@ -645,9 +660,9 @@ pub fn cmd_restore(argv: [str]) -> u8
             warn("left ${c.path} alone: it is not in v${w.state.version}")
             continue
         }
-        let h = c.before ?? ""
-        let data = if w.cached(h) is .Some(d) { d } else { w.object(h, Remote.of(w.state.url)?)? }
-        w.write(c.path, data.view_of())?
+        let paths: Vec<str> = [c.path.clone()]
+        let hashes: Vec<str> = [(c.before ?? "").clone()]
+        w.put_files(paths.view_of(), hashes.view_of(), Remote.of(w.state.url)?)?
         n = n + 1
     }
     say("restored $n file(s) to v${w.state.version}")
