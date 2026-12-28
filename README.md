@@ -208,6 +208,7 @@ Notices (with `event` instead of `type`):
 
 - `granted`: a waiting borrow was granted (`borrows` lists what is now held)
 - `refused`: a waiting borrow can no longer be granted, for instance because the lines it asked for were rewritten (`stale-base`)
+- `contended`: someone else wants a borrow you hold, sent when they start waiting for it or are refused as `busy`. `{ task, pointer, region, waiting, since }`, where `waiting` counts the waits it holds up and `since` is when the oldest of them began. An agent that holds lines while it thinks can push early or release
 - `changed`: something read with `&` changed
 - `revoked`: a borrow was revoked (`why` is `expired`, `stalled` or `overwritten`)
 - `settled`: the outcome of a waiting integration
@@ -217,7 +218,7 @@ Notices (with `event` instead of `type`):
 Rules for waiting:
 
 - A waiting borrow holds nothing and takes everything at once when all of it is free; nothing is held while waiting
-- First come, first served. A region that overlaps a waiting borrow is not given to later borrows (waiting or not). As long as holders give back or their leases run out, waiting borrows are eventually granted
+- First come, first served. A region that overlaps a waiting borrow is not given to later borrows (waiting or not). Only the lines a task does not hold yet take part: a task widening its own borrow (holding `L1-1`, asking for `L1-2`) is not queued behind waits for `L1-1`, which cannot go before it anyway. As long as holders give back or their leases run out, waiting borrows are eventually granted
 - If waiting would make a cycle (tasks waiting on what each other holds or is queued for), the borrow is refused with `deadlock`, and existing borrows stay
 - A task can wait for one borrow at a time, and cannot ask for others while it waits (`waiting`)
 - A wait is granted in the pointer's version at that moment (`base` is that version). Line ranges are given in the line numbers of the version when waiting began and follow the diff to it; lines rewritten inside them in between widen the range to what replaced them, since the agent has not edited yet and reads that version first. A whole file is granted as it is now. Only a file deleted in between makes the wait `refused`
@@ -260,7 +261,7 @@ The tree and contents of an integration that failed its checks go in the next `g
 | --- | --- |
 | `blood/server/` | The server (HTTP and settings, the object store, versions, trees and pointers, borrows and waits, integration, freezes) |
 | `blood/core/` | Region rules and line diffs, shared by the server and the command |
-| `blood/host/`, `blood/wasm/` | What the module asks of its host (imports) and what it offers (`bw_*`, and `bc_*` for tests) |
+| `blood/host/`, `blood/wasm/` | What the module asks of its host (imports) and what it offers (`bw_*`, and `bc_*`: the core's line and region calculations, including `bc_merge3`, the merge `pull` does, for hosts and clients that cannot run the command) |
 | `blood/cli/` | The local command |
 | `proofs/` | Lean 4 proofs |
 | `spec/` | TLA+ specifications |
@@ -306,7 +307,7 @@ A scope is fine too (`fix(cli): …`). The released command answers its version 
 
 - borrow is young: the first commit was on 2026-12-25, and it has been written by one person with Claude. Blood, the language it is written in, was first released on 2026-12-22 and keeps no compatibility before 1.0, and its TLS and cryptography have not been audited. Until this changes, use it where a mistake costs little
 - Running tests before integration is the job of an outside `checker`; the server only records results. Testing in batches and splitting a failing batch in half is not there yet (the trees worked out ahead let a checker test the queue at once, one tree per integration)
-- No special handling yet for appended files (CHANGELOG) or generated files, no `lend` (lending part of a borrow), and no `&` taken in fragments
+- Two tasks that append to the end of the same file (a CHANGELOG entry) or insert above the same line (an import) both get in, where git refuses with a conflict: each borrows an insertion position (`CHANGELOG.md#L3-2`), positions share no line, and the later one goes after the earlier. What is missing is choosing the order of such entries, noticing appends that conflict in meaning (two entries for the same release), and special handling for generated files. There is no `lend` (lending part of a borrow), and no `&` taken in fragments
 - The TLA+ spec has no line-number mapping and treats lines as "cells". The implementation's log is checked not by TLC but by `test/trace.ts`, against the spec's safety properties (see "Verification")
 - Line diffs are Myers diffs in `blood/core/lines.blood` (after removing the common head and tail and the lines only one side has, as git's xdiff does), falling back to patience diff's unique lines when they differ in more than 1,024 places, and may cut hunks differently from git. The server and the command share the implementation, so they never disagree with each other
 - An integration looks up each new object in the bucket once. On Workers' free plan, which allows 1,000 requests to Cloudflare services per invocation, a push of about 1,000 new files or more may be refused; the paid plan allows 10,000 by default

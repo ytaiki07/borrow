@@ -50,6 +50,50 @@ describe('waiting for borrows on the connection', () => {
     expect(behind.body.detail.waiting).toEqual([{ pointer: 'main', region: 'a.txt#L3-4', task: 't3', agent: 'agent-1', waiting: true }])
   })
 
+  test('a holder hears when others want its borrow, with how many waits it holds up', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(4) })
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L1-2' }])
+    const holder = await repo.connection('a1')
+    const s = await repo.connection('a2')
+    await repo.task('a2', 't2')
+    await s.request(wait('t2', 'w1', [{ pointer: 'main', region: 'a.txt#L2-3' }]))
+    const first = await holder.next((e) => e.event === 'contended')
+    expect(first).toMatchObject({ task: 't1', pointer: 'main', region: 'a.txt#L1-2', waiting: 1 })
+    await repo.task('a2', 't3')
+    await repo.send('a2', 'borrow', { task: 't3', targets: [{ pointer: 'main', region: 'a.txt#L1-1' }], wait: true })
+    const second = await holder.next((e) => e.event === 'contended' && e.waiting === 2)
+    expect(second.since).toBe(first.since)
+    await repo.task('a2', 't4')
+    expect((await repo.borrow('a2', 't4', [{ pointer: 'main', region: 'a.txt#L2-2' }])).body.reason).toBe('busy')
+    expect(await holder.next((e) => e.event === 'contended' && e.waiting === 2 && e !== second)).toMatchObject({ task: 't1' })
+  })
+
+  test('a task widening its own borrow is not queued behind tasks that wait for what it already holds', async () => {
+    const repo = await Repo.create({ 'f.txt': lines(5) })
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'f.txt#L1-1' }])
+    for (const t of ['t2', 't3']) {
+      await repo.task('a2', t)
+      expect((await repo.send('a2', 'borrow', { task: t, targets: [{ pointer: 'main', region: 'f.txt#L1-1' }], wait: true })).status).toBe(202)
+    }
+    const wider = await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'f.txt#L1-2' }])
+    expect(wider.status).toBe(200)
+    // A wait that does not overlap what t1 holds still goes first.
+    await repo.task('a2', 't5')
+    await repo.borrow('a2', 't5', [{ pointer: 'main', region: 'f.txt#L4-4' }])
+    await repo.task('a2', 't4')
+    expect((await repo.send('a2', 'borrow', { task: 't4', targets: [{ pointer: 'main', region: 'f.txt#L3-4' }], wait: true })).status).toBe(202)
+    const past = await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'f.txt#L3-3' }])
+    expect(past.body.reason).toBe('busy')
+    expect(past.body.detail.waiting).toEqual([{ pointer: 'main', region: 'f.txt#L3-4', task: 't4', agent: 'agent-2', waiting: true }])
+    // Lines that a wait asks for and t1 does not hold still go to the wait first, even when the
+    // wait also asks for lines t1 holds.
+    await repo.task('a2', 't6')
+    expect((await repo.send('a2', 'borrow', { task: 't6', targets: [{ pointer: 'main', region: 'f.txt#L2-5' }], wait: true })).status).toBe(202)
+    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'f.txt#L1-2' }, { pointer: 'main', region: 'f.txt#L5-5' }])).body.reason).toBe('busy')
+  })
+
   test('a wait for several regions takes nothing until all of them are free, then takes them together', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     await repo.task('a1', 't1')

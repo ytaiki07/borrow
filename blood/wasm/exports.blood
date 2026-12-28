@@ -1,7 +1,8 @@
 namespace bcore_wasm
 
 // The module's exports. `bw_*` is the server (its host calls them; see README); `bc_*` is the core's
-// region and line calculations on their own, for the tests that hold them against the Lean model.
+// region and line calculations on their own, for the tests that hold them against the Lean model
+// and for hosts and clients that want to work with lines as the server and the command do.
 //
 // bc_*: text goes in as UTF-8 bytes and comes back in `out`; numbers go in and out as u32. Each
 // function returns the number of bytes or numbers written, NONE when the answer is none, or SHORT
@@ -146,6 +147,23 @@ pub fn bc_splice(base: [u8], ours: [u8], theirs: [u8], ranges: [u32], mut out: [
     }
     let .Some(merged) = bcore.splice(base, ours, theirs, rs.view_of()) else { return NONE }
     put_bytes(merged.view_of(), mut out)
+}
+
+// The three-way merge `pull` does (bcore.merge3): the merged text in `out`, and in `lines` the
+// number of conflicts followed by each one's start and end (0-based lines of the merged text,
+// end excluded; an empty range where theirs only deleted). SHORT when either buffer is too small.
+@export("bc_merge3")
+pub fn bc_merge3(base: [u8], ours: [u8], theirs: [u8], mut out: [u8], mut lines: [u32]) -> i32 {
+    let m = bcore.merge3(base, ours, theirs)
+    if 1 + m.conflicts.len() * 2 > lines.len() { return SHORT }
+    let n = put_bytes(m.text.view_of(), mut out)
+    if n < 0 { return n }
+    lines[0] = m.conflicts.len().to_u32()
+    for i in 0..m.conflicts.len() {
+        lines[1 + i * 2] = m.conflicts[i].start.to_u32()
+        lines[2 + i * 2] = m.conflicts[i].end.to_u32()
+    }
+    n
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -46,7 +46,9 @@ Reach(S, k) == IF k = 0 THEN S ELSE Reach(S \cup {u \in Tasks : \E s \in S : Blo
 
 Cycle == \E t \in Tasks : t \in Reach({u \in Tasks : Blocks(t, u)}, Cardinality(Tasks))
 
-Free(t, S) == \A u \in Tasks \ {t} : held[u] \cap S = {} /\ waiting[u] \cap S = {}
+\* Only the part of S that t does not hold yet waits its turn behind earlier waits: a task can widen
+\* what it holds past tasks that wait for what it already has.
+Free(t, S) == \A u \in Tasks \ {t} : held[u] \cap S = {} /\ waiting[u] \cap (S \ held[t]) = {}
 
 Open(t) ==
   /\ t \notin alive

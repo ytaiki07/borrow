@@ -1,0 +1,41 @@
+files 2000: clone 0 11 MiB, push of 200 changed 0 11 MiB
+reasons: {"busy":16,"stale-base":49}
+
+spread (any of 10 files): 8 tasks per agent, 300 ms each
+mode           agents   wall  speed  redone  wait/task
+line-at-push     1     2.8 s    0.9x     0       0 ms
+line-at-push     5     3.4 s    3.5x     3       0 ms
+line-at-push    10     3.5 s    6.8x    10       0 ms
+line-at-push    20     4.0 s   11.9x    40       0 ms
+line-ahead       1     2.5 s    1.0x     0       1 ms
+line-ahead       5     2.9 s    4.2x     0      17 ms
+line-ahead      10     3.2 s    7.6x     1      25 ms
+line-ahead      20     3.9 s   12.4x     2      51 ms
+file-ahead       1     2.5 s    1.0x     0       1 ms
+file-ahead       5     3.5 s    3.4x     0      56 ms
+file-ahead      10     4.5 s    5.3x     3     200 ms
+file-ahead      20     7.1 s    6.8x     6     411 ms
+repo-ahead       1     2.5 s    1.0x     0       1 ms
+repo-ahead       5    12.4 s    1.0x     0    1156 ms
+repo-ahead      10    24.8 s    1.0x     0    2617 ms
+repo-ahead      20    50.1 s    1.0x     0    5576 ms
+reasons: {"busy":26,"stale-base":62}
+
+hot (half the tasks in 2 of 10 files): 8 tasks per agent, 300 ms each
+mode           agents   wall  speed  redone  wait/task
+line-at-push     1     2.5 s    1.0x     0       0 ms
+line-at-push     5     3.2 s    3.8x     4       0 ms
+line-at-push    10     3.9 s    6.2x    15       0 ms
+line-at-push    20     4.8 s   10.0x    63       0 ms
+line-ahead       1     2.5 s    1.0x     0       1 ms
+line-ahead       5     2.9 s    4.1x     0      18 ms
+line-ahead      10     3.3 s    7.2x     0      36 ms
+line-ahead      20     4.3 s   11.1x     2      91 ms
+file-ahead       1     2.5 s    1.0x     0       1 ms
+file-ahead       5     4.1 s    2.9x     1     117 ms
+file-ahead      10     7.0 s    3.4x     1     412 ms
+file-ahead      20    13.6 s    3.5x     2    1098 ms
+repo-ahead       1     2.5 s    1.0x     0       1 ms
+repo-ahead       5    12.3 s    1.0x     0    1154 ms
+repo-ahead      10    24.8 s    1.0x     0    2612 ms
+repo-ahead      20    50.0 s    1.0x     0    5566 ms
