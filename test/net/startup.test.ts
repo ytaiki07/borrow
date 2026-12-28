@@ -2,7 +2,9 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 
 import { netTarget } from '../targets/net.ts'
-import { buildServer, start, tempDir } from './server.ts'
+import { buildServer, cli, start, tempDir } from './server.ts'
+import { Repo } from '../client.ts'
+import { readFile } from 'node:fs/promises'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => {
@@ -78,4 +80,26 @@ describe('a server that does not allow destroy', () => {
     expect([r.status, r.body.reason]).toEqual([403, 'destroy-disabled'])
     expect((await ask(s.url, '/repos/p', admin, { type: 'pointer', pointer: 'main' })).status).toBe(200)
   })
+})
+
+describe('a server that takes back idle borrows others wait for', () => {
+  test('a hold in the background says that others wait, and why its borrow was taken back', async () => {
+    const data = await dir()
+    const s = await server(data, { server: await built({ CONTENDED_IDLE_MS: '1500' }) })
+    const repo = await Repo.create({ 'a.txt': 'a\nb\n' }, 'main', netTarget(s.url, data))
+    const parent = await dir()
+    expect((await cli(parent, ['clone', `${s.url}${repo.path}`, 'wc'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
+    const wc = join(parent, 'wc')
+    expect((await cli(wc, ['hold', '--background', 'a.txt#L1-1'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
+    await repo.task('a2', 't2')
+    expect((await repo.send('a2', 'borrow', { task: 't2', targets: [{ pointer: 'main', region: 'a.txt#L1-1' }], wait: true })).status).toBe(202)
+    let log = ''
+    for (let i = 0; i < 50 && !log.includes('nothing is held any more'); i++) {
+      await new Promise((r) => setTimeout(r, 200))
+      log = await readFile(join(wc, '.borrow', 'hold.log'), 'utf8')
+    }
+    expect(log).toContain('a task waits for a.txt#L1-1')
+    expect(log).toContain('a.txt#L1-1 was taken back (idle: others waited for it while this task only sent heartbeats)')
+    expect(log).toContain('nothing is held any more')
+  }, 60_000)
 })
