@@ -653,7 +653,7 @@ pub fn sweep(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
         exec("DELETE FROM tasks WHERE task = ?", [atext(task)])?
         log("expire", jo([("task", jq(task))]))?
     }
-    for b in borrows_of("SELECT * FROM borrows", [])? {
+    for b in borrows_of("SELECT * FROM borrows WHERE since + frozen_ms < ?", [aint(t - c.settings.max_borrow_ms)])? {
         if !contains_str(frozen_pointers.view_of(), b.pointer) && t - b.since - b.frozen_ms > c.settings.max_borrow_ms {
             drop_borrow(b, "stalled", true)?
         }

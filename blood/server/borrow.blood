@@ -51,9 +51,14 @@ priv fn hunks(a: [u8], b: [u8]) -> Vec<bcore.Hunk> {
 // Where a line range of `before` is in `after`, or .None when the lines inside it changed.
 pub fn moved_range(before: [u8], after: [u8], start: i64, end: i64) -> Option<(i64, i64)> {
     let hs = hunks(before, after)
+    moved_in(hs.view_of(), start, end)
+}
+
+// The same, given the diff (`hs`) from before to after.
+pub fn moved_in(hs: [bcore.Hunk], start: i64, end: i64) -> Option<(i64, i64)> {
     let r = bcore.Lines { start: start.to_u64(), end: end.to_u64() }
-    if bcore.any_touches_inside(hs.view_of(), r) { return .None }
-    let .Some(m) = bcore.map_range(r, hs.view_of(), false) else { return .None }
+    if bcore.any_touches_inside(hs, r) { return .None }
+    let .Some(m) = bcore.map_range(r, hs, false) else { return .None }
     .Some((m.start.to_i64(), m.end.to_i64()))
 }
 
@@ -207,11 +212,39 @@ priv fn wait_graph() -> Vec<Waiting> needs { bhost.Host } fails { Need, Broken }
     out
 }
 
+// The `&mut` borrows of other tasks that can overlap `rows`: on the same pointer, on a row's path,
+// one of its parents, or under it. For a borrow of many regions, every one of them, as asking for
+// each would cost more than reading them all.
+priv fn held_near(task: str, rows: [Borrow]) -> Vec<Borrow> needs { bhost.Host } fails { Broken } {
+    if rows.len() > 32 { return borrows_of("SELECT * FROM borrows WHERE kind = 'mut' AND task != ?", [atext(task)])? }
+    let out: Vec<Borrow> = []
+    let ids = std.Map.new<i64, bool>()
+    for r in rows {
+        let found = borrows_on(r.pointer, covering_paths(r.path).view_of(), .Some(task.clone()), true)?
+        if r.path == "" {
+            found = borrows_of("SELECT * FROM borrows WHERE kind = 'mut' AND task != ? AND pointer = ?", [atext(task), atext(r.pointer)])?
+        } else {
+            let under = "${r.path}/"
+            for b in borrows_of(
+                "SELECT * FROM borrows WHERE kind = 'mut' AND task != ? AND pointer = ? AND substr(path, 1, ?) = ?",
+                [atext(task), atext(r.pointer), aint(under.len().to_i64()), atext(under)],
+            )? { found.push(b.clone()) }
+        }
+        for b in found {
+            if ids.get_cloned(b.id).is_none() {
+                let _ = ids.replace(b.id, true)
+                out.push(b.clone())
+            }
+        }
+    }
+    out
+}
+
 // Who stands in the way of `rows`: the `&mut` borrows other tasks hold, and the waits of other
 // tasks that came before (`earlier`).
 priv fn blockers_of(task: str, rows: [Borrow], earlier: [Waiting]) -> Vec<Blocker> needs { bhost.Host } fails { Broken } {
     let out: Vec<Blocker> = []
-    let held = borrows_of("SELECT * FROM borrows WHERE kind = 'mut' AND task != ?", [atext(task)])?
+    let held = held_near(task, rows)?
     let held_regions: Vec<str> = []
     for h in held { held_regions.push(region_of(h)) }
     let ix = bcore.RegionIndex.of(held_regions.view_of())
