@@ -223,6 +223,10 @@ pub fn checkout(w: Workdir, r: Remote, target: std.OrderedMap<str, str>, referen
     target.for_each { _k, v => if !w.has_cached(v) && !missing.contains(v) { missing.push(v.clone()) } }
     let none: Vec<str> = []
     w.fetch_into(none.view_of(), missing.view_of(), r)?
+    // Executable bits follow .borrow-exec as it now is.
+    let tracked: Vec<str> = []
+    target.for_each { k, _v => tracked.push(k.clone()) }
+    w.apply_exec(tracked.view_of())?
     Moved { written: write.len(), removed: remove.len(), merged, replaced }
 }
 

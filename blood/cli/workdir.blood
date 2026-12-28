@@ -486,8 +486,56 @@ priv fn Workdir.save_index(w: Workdir, index: std.OrderedMap<str, str>) needs { 
     } catch { _ => {} }
 }
 
+// The tracked file that lists the paths that are executable, one to a line, so that the bit
+// travels with the repository: scan keeps it up to date from the files' modes, and checkout
+// sets the modes from it.
+pub const EXEC_FILE: str = ".borrow-exec"
+
+priv fn is_exec_mode(st: std.sys.Stat) -> bool {
+    (st.mode.to_u32() & 64) != 0
+}
+
+// The paths that .borrow-exec in the working copy lists.
+pub fn Workdir.exec_listed(w: Workdir) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let data = try { std.sys.Fs.read("${w.root}/$EXEC_FILE")? } catch { _ => return out }
+    let text = std.text.from_utf8_lossy(data.view_of())
+    for line in text.split("\n") {
+        let p = line.trim()
+        if p != "" { out.push(p.clone()) }
+    }
+    out
+}
+
+// Rewrites a file of the working copy with the executable bit set or cleared.
+pub fn Workdir.set_exec(w: Workdir, path: str, on: bool) needs { std.sys.Fs } fails { Fail } {
+    let full = w.full(path)?
+    let tmp = "$full.borrow-tmp"
+    let data = try { std.sys.Fs.read(full)? } catch { e => fail io_fail(e) }
+    try { std.sys.Fs.remove(tmp)? } catch { _ => {} }
+    let mode: u32 = if on { 493 } else { 420 }
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.ReadWriteCreateTrunc, mode)? } catch { e => fail io_fail(e) }
+    let wrote: Option<Fail> = try { write_part(fd, data.view_of())?; .None } catch { e => .Some(e) }
+    close_fd(move fd)?
+    if wrote is .Some(e) { fail e }
+    try { std.sys.Fs.rename(tmp, full)? } catch { e => fail io_fail(e) }
+}
+
+// Gives each of `paths` the executable bit that .borrow-exec says it has.
+pub fn Workdir.apply_exec(w: Workdir, paths: [str]) needs { std.sys.Fs } fails { Fail } {
+    let listed = w.exec_listed()
+    for p in paths {
+        if p == EXEC_FILE { continue }
+        let full = w.full(p)?
+        let st = try { std.sys.Fs.stat(full)? } catch { _ => continue }
+        let want = listed.contains(p)
+        if is_exec_mode(st) != want { w.set_exec(p, want)? }
+    }
+}
+
 pub fn Workdir.scan(w: Workdir) -> Scan needs { std.sys.Fs } fails { Fail } {
     let rules = w.rules()
+    let exec: Vec<str> = []
     let (index, written) = w.load_index()
     let seen = std.OrderedMap.new<str, str>()
     let found: Vec<(str, str)> = []
@@ -518,12 +566,29 @@ pub fn Workdir.scan(w: Workdir) -> Scan needs { std.sys.Fs } fails { Fail } {
                         }
                     }
                     seen.insert(path.clone(), "${stamp(st)} $hash")
+                    if path != EXEC_FILE && is_exec_mode(st) { exec.push(path.clone()) }
                     found.push((path, hash))
                 }
             } else {
                 skipped.push(path)
             }
         }
+    }
+    // .borrow-exec follows the files' modes: written when they differ from what it lists.
+    exec.sort()
+    let had: Option<Vec<u8>> = try { .Some(std.sys.Fs.read("${w.root}/$EXEC_FILE")?) } catch { _ => .None }
+    let want = std.bytes.Bytes.new()
+    for p in exec { want.push_bytes(std.bytes.of_str(p).view_of()); want.push_byte('\n') }
+    let wanted = std.bytes.Bytes.into_vec(move want)
+    let differs = if had is .Some(h) { h != wanted } else { exec.len() > 0 }
+    if differs {
+        write_file("${w.root}/$EXEC_FILE", wanted.view_of())?
+        let id = bcore.file_id(wanted.view_of())
+        let kept: Vec<(str, str)> = []
+        for f in move found { if f.0 != EXEC_FILE { kept.push(f) } }
+        kept.push((EXEC_FILE.clone(), id))
+        found = kept
+        seen.remove(EXEC_FILE)
     }
     w.save_index(seen)
     found.sort_by { a, b => a.0.cmp(b.0) }
