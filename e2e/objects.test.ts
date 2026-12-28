@@ -129,6 +129,33 @@ describe('large files as chunks', () => {
     expect((await repo.send('admin', 'gc', { graceMs: 0 })).body).toMatchObject({ deleted: 0, kept: 3 })
   })
 
+  test('a manifest whose chunks do not join into its name is refused, alone or in a batch, and stores nothing', async () => {
+    const repo = new Repo()
+    const [a, b] = [bytes(3000, 11), bytes(5000, 12)]
+    for (const c of [a, b]) await objects(repo.path, 'PUT', await hashOf(c), c)
+    const m = await manifest(a, b)
+    // Named after the chunks the other way round: the same chunks, but not this file.
+    const other = await hashOf(joined(b, a))
+    const r = await objects(repo.path, 'PUT', other, m)
+    expect([r.status, ((await r.json()) as { reason: string }).reason]).toEqual([400, 'manifest-mismatch'])
+    expect((await objects(repo.path, 'HEAD', other)).status).toBe(404)
+    // A manifest that gives a chunk the wrong size is refused too, even when the bytes join right.
+    const lying = `${MAGIC}${await hashOf(a)} ${a.length + 1}\n${await hashOf(b)} ${b.length - 1}\n`
+    const sized = await objects(repo.path, 'PUT', await hashOf(joined(a, b)), lying)
+    expect([sized.status, ((await sized.json()) as { reason: string }).reason]).toEqual([400, 'manifest-mismatch'])
+    // In a batch with its chunks.
+    const [c, d] = [bytes(4000, 13), bytes(4000, 14)]
+    const enc = new TextEncoder()
+    const wrong = await hashOf(joined(d, c))
+    const parts: Uint8Array[] = []
+    for (const [h, body] of [[await hashOf(c), c], [await hashOf(d), d], [wrong, enc.encode(await manifest(c, d))]] as const) parts.push(enc.encode(`${h} ${body.length}\n`), body)
+    const batch = await repo.target.request(`${repo.path}/objects/put`, { method: 'POST', body: joined(...parts) })
+    expect([batch.status, ((await batch.json()) as { reason: string }).reason]).toEqual([400, 'manifest-mismatch'])
+    expect((await objects(repo.path, 'HEAD', wrong)).status).toBe(404)
+    // The right name is taken.
+    expect((await objects(repo.path, 'PUT', await hashOf(joined(a, b)), m)).status).toBe(200)
+  })
+
   test('a manifest that does not list chunks properly, or lists one larger than 256 KiB, is refused', async () => {
     const repo = new Repo()
     const a = bytes(100, 3)

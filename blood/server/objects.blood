@@ -103,6 +103,47 @@ pub fn Store.put(s: Store, data: [u8], hash: Option<str>) -> str needs { bhost.H
     h
 }
 
+pub enum Joined {
+    // The SHA-256 of the objects joined in order, and each one's size.
+    Got { sha256: str, sizes: Vec<u64> },
+    // One is kept in a form only this module reads (a delta).
+    Unreadable { hash: str },
+    Missing,
+}
+
+// What `hashes` join into, as the host reads them as a stream, so that a large file is never
+// held whole.
+pub fn Store.joined(s: Store, hashes: [str]) -> Joined needs { bhost.Host } fails { Need, Broken } {
+    let keys: Vec<str> = []
+    for h in hashes { keys.push(jq(s.key(h))) }
+    let .Some(raw) = io(jo([("op", jq("digest")), ("keys", ja(keys.view_of()))]))? else { return .Missing }
+    let text = try { std.bytes.to_str(raw.view_of())? } catch { _ => fail Broken { message: "the host answered a digest with something that is not text" } }
+    let .Some(v) = parse_json(std.bytes.of_str(text).view_of()) else { fail Broken { message: "the host answered a digest with something that is not JSON" } }
+    if as_str(field(v, "unreadable")) is .Some(k) { return .Unreadable { hash: k[s.prefix().len()..k.len()].clone() } }
+    let .Some(sha) = as_str(field(v, "sha256")) else { fail Broken { message: "the host's digest has no sha256" } }
+    let sizes: Vec<u64> = []
+    if field(v, "sizes") is .Some(.List { items }) {
+        for i in 0..items.len() { sizes.push((as_int(.Some(items.get(i).clone())) ?? -1).to_u64()) }
+    }
+    .Got { sha256: sha, sizes }
+}
+
+// Whether the chunks a manifest names join into `hash`, each the size it says: nothing, or why
+// not.
+pub fn Store.check_manifest(s: Store, chunks: [bcore.Chunk], hash: str) -> Option<str> needs { bhost.Host } fails { Need, Broken } {
+    let names: Vec<str> = []
+    for c in chunks { names.push(c.hash.clone()) }
+    match s.joined(names.view_of())? {
+        .Missing => .Some("missing-chunk"),
+        .Unreadable { .. } => .Some("unverifiable-chunk"),
+        .Got { sha256, sizes } => {
+            if sha256 != hash || sizes.len() != chunks.len() { return .Some("manifest-mismatch") }
+            for i in 0..chunks.len() { if sizes[i] != chunks[i].size { return .Some("manifest-mismatch") } }
+            .None
+        },
+    }
+}
+
 // Keeps a manifest as it is, marked so that `gc` knows to keep its chunks.
 pub fn Store.put_manifest(s: Store, data: [u8], hash: str) needs { bhost.Host } fails { Need } {
     if s.has(hash)? { return }
