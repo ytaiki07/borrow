@@ -24,6 +24,30 @@ pub fn cmd_status(argv: [str]) -> u8
         say("  $mark ${c.path}")
     }
     for s in scan.skipped { say("  ! $s (cannot be tracked)") }
+    // What this working copy holds or waits for (by `hold`), when the server can say.
+    let held: Vec<str> = try {
+        let r = Remote.of(w.state.url)?
+        let s = Session.open(r)?
+        defer Session.close(move s)
+        let o = std.json.object()
+        o.push("task", jstr(w.state.task))
+        let reply = s.send("task", move o)?
+        let out: Vec<str> = []
+        if reply.status == 200 {
+            if jget(reply.body, "borrows") is .Some(.List { items }) {
+                for k in 0..items.len() {
+                    let b = items.get(k)
+                    let how = if jtext(b, "kind") == .Some("shared") { "reading" } else { "holding" }
+                    out.push("$how ${jtext(b, "region") ?? "?"} on ${jtext(b, "pointer") ?? "?"}")
+                }
+            }
+            if jget(reply.body, "waits") is .Some(.List { items }) {
+                if items.len() > 0 { out.push("waiting for a borrow (`borrow release` stops it)") }
+            }
+        }
+        out
+    } catch { Fail { .. } => [] }
+    for h in held { say("  $h") }
     0
 }
 
@@ -125,7 +149,8 @@ pub fn cmd_pull(argv: [str]) -> u8
     w.state.version = version
     w.state.files = files
     w.save()?
-    say("updated to v$version: ${moved.written} written, ${moved.removed} removed")
+    let merged_note = if moved.merged.len() > 0 { " (${moved.merged.len()} merged with your changes)" } else { "" }
+    say("updated to v$version: ${moved.written + moved.merged.len()} written$merged_note, ${moved.removed} removed")
     let redo: u64 = 0
     for (p, lines) in moved.merged {
         if lines.len() == 0 {
@@ -133,12 +158,25 @@ pub fn cmd_pull(argv: [str]) -> u8
             continue
         }
         redo += 1
-        let at = ""
+        say("  merged $p; where the server changed the same lines, its version was kept:")
+        let text = w.read(p)? ?? []
+        let spans = bcore.split_lines(text.view_of())
         for l in lines {
-            if at != "" { at.push(", ") }
-            at.push(if l.start == l.end { "before line ${l.start + 1}" } else if l.end == l.start + 1 { "line ${l.start + 1}" } else { "lines ${l.start + 1}-${l.end}" })
+            if l.start == l.end {
+                say("    before line ${l.start + 1}: the server deleted lines you changed")
+                continue
+            }
+            let shown: u64 = 0
+            for k in l.start..l.end {
+                if shown == 5 {
+                    say("    ... through line ${l.end}")
+                    break
+                }
+                let line = if k < spans.len() { std.text.from_utf8_lossy(text.view_of()[spans[k].start..spans[k].end]).trim_end().clone() } else { "" }
+                say("    line ${k + 1}: $line")
+                shown += 1
+            }
         }
-        say("  merged $p, but the server changed the same lines too: $at keep the server's version")
         say("    your version is in .borrow/rejected/$p; make those changes again and push")
     }
     if redo > 0 { 1 } else { 0 }
@@ -180,7 +218,11 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
     }
     if reason == "stale-base" {
         let reg = jtext(detail, "region") ?? "a region you changed"
-        return oops("$reg was changed on $pointer after v$base, so your edit and theirs touch the same lines.\nrun `borrow pull`: it keeps your other changes, saves your version under .borrow/rejected/, and says which lines to make again.")
+        let place = if bcore.region_lines(reg) is .Some(l) {
+            let path = bcore.region_path(reg) ?? reg.clone()
+            if l.end == l.start + 1 { "$path line ${l.start + 1} (numbered as in v$base)" } else if l.end > l.start { "$path lines ${l.start + 1}-${l.end} (numbered as in v$base)" } else { "$path before line ${l.start + 1} (numbered as in v$base)" }
+        } else { reg.clone() }
+        return oops("$place was changed on $pointer after v$base, so your edit and theirs touch the same lines.\nrun `borrow pull`: it keeps your other changes, saves your version under .borrow/rejected/, and says which lines to make again.")
     }
     if reason == "frozen" { return oops("$pointer is frozen for ${jtext(detail, "region") ?? "these paths"}; try again after it is unfrozen") }
     if reason == "deadlock" { return oops("waiting would deadlock with another task; push again later") }
@@ -450,6 +492,7 @@ priv fn finish_push(mut w: Workdir, r: Remote, mut s: Session, pointer: str, bas
     w.state.version = version
     w.state.files = files
     w.save()?
+    pushed.for_each { p, _h => w.drop_rejected(p) }
     if note != "" { say(note) }
     say("pushed $count file(s) to $pointer: v$base -> v$version")
     if moved.written + moved.removed > 0 { say("also brought in ${moved.written + moved.removed} file(s) that others had changed") }

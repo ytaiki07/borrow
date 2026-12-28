@@ -97,9 +97,9 @@ borrow push -m "use the new api"                    # ends both holds
 | --- | --- |
 | `borrow init <repo-url> [-p <pointer>]` | Create a new repository from the current directory and make it a working copy |
 | `borrow clone <repo-url> [<dir>] [-p <pointer>]` | Fetch a pointer's current version into a new directory |
-| `borrow status` | Changes since your version (M, A, D), and whether the pointer has moved on |
+| `borrow status` | Changes since your version (M, A, D), whether the pointer has moved on, and what this working copy holds |
 | `borrow diff [<path>...]` | The changed lines |
-| `borrow pull` | Bring the working copy to the pointer's latest version. If a file changed both here and on the server, it refuses and writes nothing |
+| `borrow pull` | Bring the working copy to the pointer's latest version. A text file changed both here and on the server is merged, and lines both changed keep the server's version (see below); a binary, added or deleted file changed on both sides stops it before anything is written |
 | `borrow push [-m <message>] [--wait]` | Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files; integrate; give the borrows back. Refused if another task holds them (with `--wait`, wait) |
 | `borrow hold <region>... [--read] [--wait] [--background]` | Borrow regions before editing and keep them. `--read` borrows `&` (others may still write; your `push` is refused with `dependency-changed` if they do). `--background` keeps them from a process in the background and returns once they are held, writing what it reports to `.borrow/hold.log` (Unix only). A `push` from the same working copy ends the hold; Ctrl-C gives them back at once |
 | `borrow release` | Give back everything this working copy holds, and stop a hold in the background |
@@ -115,7 +115,7 @@ borrow push -m "use the new api"                    # ends both holds
 - A working copy keeps its state in `.borrow/`. `.git` and `.borrow` are not tracked. Paths with a `.git` or `.borrow` segment (any case) or a NUL are refused by the server with `bad-path` and never written by the command. Writing through a directory that is a symbolic link is refused too, so nothing is written outside the working copy. `.borrowignore` takes a simple form of `.gitignore` syntax (`*`, `**`, `?`, a trailing `/`, patterns with `/` anchored at the root, and `!` to take back what an earlier line left out). As in `.gitignore`, the last matching line decides, and nothing inside an ignored directory can be taken back. A working copy without `.borrowignore` reads `.gitignore` instead
 - `.borrow/index.json` remembers each file's size, times, inode and hash, as git's index does, so `status`, `diff` and `push` read only the files that changed
 - A `push` keeps the `op` it sent in `.borrow/push.json` until its outcome is known. If the answer is lost (a dropped connection, a stopped command), the next `push` asks the server what became of it first, so it never integrates twice
-- If `push` is refused because the same lines changed, run `borrow pull`. It merges each text file you changed with the server's version: your changes to other lines stay, and where both of you changed the same lines the server's lines are kept, your whole file is saved under `.borrow/rejected/`, and it names the lines to make again (it then exits with 1). No merge markers are written. Binary, added and deleted files changed on both sides still stop `pull` before anything is written
+- If `push` is refused because the same lines changed, run `borrow pull`. It merges each text file you changed with the server's version: your changes to other lines stay, and where both of you changed the same lines the server's lines are kept, your whole file is saved under `.borrow/rejected/` (dropped once a push has the file), and it shows the lines to make again (it then exits with 1). No merge markers are written. Binary, added and deleted files changed on both sides still stop `pull` before anything is written
 
 ### Working with Git
 

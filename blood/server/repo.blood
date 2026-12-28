@@ -430,7 +430,7 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
     if kind == "init" {
         need_admin(caller)?
         let pointer = req_str(field(m, "pointer"), "pointer")?
-        return ok(init(pointer, parse_files(field(m, "files"))?)?)
+        return ok(init(pointer, parse_files(field(m, "files"))?, caller.name)?)
     }
     if kind == "pointers" {
         let tag: Option<str> = if field(m, "tag").is_none() { .None } else { .Some(req_str(field(m, "tag"), "tag")?) }

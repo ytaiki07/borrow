@@ -126,7 +126,7 @@ describe('pushing', () => {
     expect(await repo.file('old.txt')).toBeUndefined()
     const log = await ok(wc, ['log'])
     expect(log).toMatch(/\* v2 .* agent-1 {2}second line/)
-    expect(log).toContain('v1 ')
+    expect(log).toMatch(/ v1 .* admin {2}\(initial version\)/)
     expect(await ok(wc, ['status'])).toContain('nothing changed')
     expect(await ok(wc, ['push'])).toContain('nothing to push')
   })
@@ -210,6 +210,7 @@ describe('pushing', () => {
     const one = await cloned(repo, 'a1')
     const out = await ok(one, ['hold', '--background', 'a.txt#L2-2'], 'a1')
     expect(out).toContain('holding a.txt#L2-2 on main (from v1)')
+    expect(await ok(one, ['status'], 'a1')).toContain('  holding a.txt#L2-2 on main')
     await repo.task('a2', 't2')
     expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])).body.reason).toBe('busy')
     // The holder hears that someone wanted what it holds.

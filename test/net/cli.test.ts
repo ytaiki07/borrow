@@ -98,7 +98,7 @@ describe('the client refuses what it cannot do', () => {
     await writeFile(join(wc, 'a.txt'), lines(3).replace('line 2', 'mine'))
     const r = await cli(wc, ['push'], agent)
     expect(r.code).toBe(1)
-    expect(r.output).toContain('a.txt#L2-2 was changed on main after v1')
+    expect(r.output).toContain('a.txt line 2 (numbered as in v1) was changed on main after v1')
     expect(await repo.version()).toBe(2)
     expect(await readFile(join(wc, 'a.txt'), 'utf8')).toBe(lines(3).replace('line 2', 'mine'))
   })
@@ -161,7 +161,8 @@ describe('the client refuses what it cannot do', () => {
     expect(refused.output).toContain('run `borrow pull`')
     const r = await cli(wc, ['pull'], agent)
     expect(r.code).toBe(1)
-    expect(r.output).toContain("line 2 keep the server's version")
+    expect(r.output).toContain("where the server changed the same lines, its version was kept:\n    line 2: theirs\n")
+    expect(r.output).toContain('updated to v2: 1 written (1 merged with your changes), 0 removed')
     expect(r.output).toContain('.borrow/rejected/a.txt')
     expect(await readFile(join(wc, 'a.txt'), 'utf8')).toBe(lines(5).replace('line 2', 'theirs').replace('line 4', 'also mine'))
     expect(await readFile(join(wc, '.borrow', 'rejected', 'a.txt'), 'utf8')).toBe(mine)
@@ -169,6 +170,8 @@ describe('the client refuses what it cannot do', () => {
     await writeFile(join(wc, 'a.txt'), lines(5).replace('line 2', 'theirs and mine').replace('line 4', 'also mine'))
     expect((await cli(wc, ['push', '-m', 'redo'], agent)).code).toBe(0)
     expect(await repo.version()).toBe(3)
+    // The copy is dropped once the push has the file.
+    await expect(readFile(join(wc, '.borrow', 'rejected', 'a.txt'), 'utf8')).rejects.toThrow()
   })
 
   test('switch refuses while there are local changes', async () => {
