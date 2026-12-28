@@ -12,9 +12,10 @@ import { cliPath } from '../test/net/server.ts'
 const say = (...p: unknown[]) => appendFileSync(process.env.SIM_OUT ?? 'sim/results.txt', p.join(' ') + '\n')
 
 function peak(cwd: string, args: string[]) {
+  const t0 = performance.now()
   const out = execFileSync('python3', ['-c', 'import resource,subprocess,sys; r=subprocess.run(sys.argv[1:]); print(r.returncode, resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)', cliPath(), ...args], { cwd, env: { ...process.env, BORROW_NAME: 'agent-1' }, encoding: 'utf8' })
   const [code, kb] = out.trim().split('\n').pop()!.split(' ')
-  return { code: Number(code), mib: Number(kb) / 1024 }
+  return { code: Number(code), mib: Number(kb) / 1024, s: (performance.now() - t0) / 1000 }
 }
 
 test('peak memory of clone and push', { timeout: 600_000 }, async () => {
@@ -33,7 +34,7 @@ test('peak memory of clone and push', { timeout: 600_000 }, async () => {
       await writeFile(join(wc, 'big.bin'), big)
       const bp = peak(wc, ['push', '-m', 'big'])
       const bc = peak(d, ['clone', `${inject('borrowUrl')}${repo.path}`, 'wc2'])
-      say(`a ${big.length} B file: push ${bp.code} ${bp.mib.toFixed(0)} MiB, clone with it ${bc.code} ${bc.mib.toFixed(0)} MiB`)
+      say(`a ${big.length} B file: push ${bp.code} ${bp.mib.toFixed(0)} MiB ${bp.s.toFixed(1)} s, clone with it ${bc.code} ${bc.mib.toFixed(0)} MiB ${bc.s.toFixed(1)} s`)
     }
     say(`files ${n}${process.env.SIM_BIG ? ` + ${process.env.SIM_BIG} B file` : ''}: clone ${c.code} ${c.mib.toFixed(0)} MiB, push of ${n / 10} changed ${p.code} ${p.mib.toFixed(0)} MiB`)
   }

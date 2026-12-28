@@ -57,7 +57,7 @@ priv fn hash_body(hashes: [str]) -> Vec<u8> {
 }
 
 // Downloads objects, checked against their hashes, in the order asked.
-priv fn Remote.fetch_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.Client } fails { Fail } {
+pub fn Remote.fetch_all(r: Remote, hashes: [str]) -> Vec<Vec<u8>> needs { http.Client } fails { Fail } {
     let got = std.Map.new<str, Vec<u8>>()
     let todo: Vec<str> = []
     for h in hashes { if !got.contains(h) && !todo.contains(h) { todo.push(h.clone()) } }
@@ -168,7 +168,7 @@ pub fn Remote.get(r: Remote, hash: str) -> Vec<u8> needs { http.Client } fails {
 }
 
 // Which of `hashes` the server already has.
-priv fn Remote.have_all(r: Remote, hashes: [str]) -> Vec<bool> needs { http.Client } fails { Fail } {
+pub fn Remote.have_all(r: Remote, hashes: [str]) -> Vec<bool> needs { http.Client } fails { Fail } {
     let reqs: Vec<http.ClientRequest> = []
     let at: u64 = 0
     while at < hashes.len() {
@@ -198,7 +198,7 @@ priv fn Remote.have_all(r: Remote, hashes: [str]) -> Vec<bool> needs { http.Clie
 }
 
 // One object to send: its hash and where its bytes are among the files being sent.
-priv struct Piece {
+pub struct Piece {
     hash: str,
     file: u64,
     start: u64,
@@ -207,7 +207,7 @@ priv struct Piece {
 
 // Sends `pieces`, each a slice of one of `files` or, past their end, of `extra`, in batches. Only
 // IN_FLIGHT batches are built at a time, so what is sent is not copied whole into memory.
-priv fn Remote.upload_all(r: Remote, files: [Vec<u8>], extra: [Vec<u8>], pieces: [Piece]) needs { http.Client } fails { Fail } {
+pub fn Remote.upload_all(r: Remote, files: [Vec<u8>], extra: [Vec<u8>], pieces: [Piece]) needs { http.Client } fails { Fail } {
     let reqs: Vec<http.ClientRequest> = []
     let cur: Vec<u8> = []
     let count: u64 = 0

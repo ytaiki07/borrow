@@ -1,0 +1,175 @@
+namespace bcli
+
+// Files over bcore.WHOLE_LIMIT go to and from the server a window at a time, so that the command
+// holds a few MiB of one, not the whole file and its copies.
+
+priv const WINDOW: u64 = 4194304
+// How much of a large file is sent or fetched in one go.
+priv const STREAM_BATCH: u64 = 8388608
+
+// File operations that fail as the command's own failures.
+priv fn open_as(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.open(path, how)? } catch { e => fail io_fail(e) }
+}
+
+priv fn size_of(fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.stat_fd(fd)?.len } catch { e => fail io_fail(e) }
+}
+
+priv fn read_part(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.read_exact_at(fd, at, len)? } catch { e => fail io_fail(e) }
+}
+
+priv fn write_part(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail io_fail(e) }
+}
+
+priv fn close_fd(move fd: std.os.Fd) needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.close(move fd)? } catch { e => fail io_fail(e) }
+}
+
+priv fn hex_of(move h: std.crypto.Sha256) -> str {
+    let digest = h.finish()
+    std.enc.hex_32(digest)
+}
+
+// The name of the file at `path` (the SHA-256 of its bytes), read a window at a time.
+pub fn file_id_at(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let fd = open_as(path, std.sys.OpenHow.Read)?
+    let got: Result<str, Fail> = try { .Ok(hash_fd(fd)?) } catch { e => .Err(e) }
+    close_fd(move fd)?
+    match got { .Ok(id) => id, .Err(e) => fail e }
+}
+
+priv fn hash_fd(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { Fail } {
+    let h = std.crypto.Sha256.new()
+    let size = size_of(fd)?
+    let at: u64 = 0
+    while at < size {
+        let part = read_part(fd, at, std.num.min<u64>(WINDOW, size - at))?
+        if part.len() == 0 { break }
+        h.update(part.view_of())
+        at += part.len()
+    }
+    hex_of(move h)
+}
+
+// Sends the large file at `path` as its chunks and its manifest, reading it a window at a time,
+// and answers its name. Chunks the server has are not sent again, and nothing is when the server
+// has the file already.
+pub fn Remote.put_large(r: Remote, path: str) -> str needs { std.sys.Fs, http.Client } fails { Fail } {
+    let id = file_id_at(path)?
+    let one: Vec<str> = [id.clone()]
+    if r.have_all(one.view_of())?[0] { return id }
+    let fd = open_as(path, std.sys.OpenHow.Read)?
+    let got: Result<(str, Vec<bcore.Chunk>), Fail> = try { .Ok(r.send_chunks_from(fd)?) } catch { e => .Err(e) }
+    close_fd(move fd)?
+    let (sent, chunks) = match got { .Ok(x) => x, .Err(e) => fail e }
+    if sent != id { fail oops("$path changed while it was being pushed; push again") }
+    let manifest: Vec<Vec<u8>> = [bcore.manifest_of(chunks.view_of())]
+    let last: Vec<Piece> = [Piece { hash: id.clone(), file: 0, start: 0, end: manifest[0].len() }]
+    let nothing: Vec<Vec<u8>> = []
+    r.upload_all(manifest.view_of(), nothing.view_of(), last.view_of())?
+    id
+}
+
+// Cuts the file open at `fd` into chunks a window at a time and sends those the server lacks;
+// answers the file's name, as read, and its chunks.
+priv fn Remote.send_chunks_from(r: Remote, fd: std.os.Fd) -> (str, Vec<bcore.Chunk>) needs { std.sys.Fs, http.Client } fails { Fail } {
+    let h = std.crypto.Sha256.new()
+    let chunks: Vec<bcore.Chunk> = []
+    let seen = Set.new<str>()
+    let pending: Vec<Vec<u8>> = []
+    let names: Vec<str> = []
+    let pending_bytes: u64 = 0
+    let size = size_of(fd)?
+    let carry: Vec<u8> = []
+    let at: u64 = 0
+    let done = false
+    while !done {
+        let part = read_part(fd, at, std.num.min<u64>(WINDOW, size - at))?
+        at += part.len()
+        h.update(part.view_of())
+        carry.push_bytes(part.view_of())
+        done = at >= size || part.len() == 0
+        // A chunk ends where its own bytes say, so every chunk but the last of a window is the
+        // same as chunking the whole file would give; the last waits for more bytes.
+        let cut = bcore.chunks_of(carry.view_of())
+        let keep = if done { cut.len() } else if cut.len() > 0 { cut.len() - 1 } else { 0 }
+        let off: u64 = 0
+        for k in 0..keep {
+            let c = cut[k]
+            if !seen.contains(c.hash) {
+                let _ = seen.insert(c.hash.clone())
+                pending.push(carry.view_of()[off..off + c.size].to_vec())
+                names.push(c.hash.clone())
+                pending_bytes += c.size
+            }
+            chunks.push(c.clone())
+            off += c.size
+        }
+        carry = carry.view_of()[off..carry.len()].to_vec()
+        if pending_bytes >= STREAM_BATCH || done {
+            r.put_chunks(pending.view_of(), names.view_of())?
+            pending = []
+            names = []
+            pending_bytes = 0
+        }
+    }
+    (hex_of(move h), chunks)
+}
+
+// Sends the chunks the server does not have yet.
+priv fn Remote.put_chunks(r: Remote, bodies: [Vec<u8>], names: [str]) needs { http.Client } fails { Fail } {
+    if names.len() == 0 { return }
+    let have = r.have_all(names)?
+    let send: Vec<Piece> = []
+    for i in 0..names.len() {
+        if !have[i] { send.push(Piece { hash: names[i].clone(), file: i, start: 0, end: bodies[i].len() }) }
+    }
+    let nothing: Vec<Vec<u8>> = []
+    r.upload_all(bodies, nothing.view_of(), send.view_of())?
+}
+
+// Writes the file a manifest names to `dest`, fetching its chunks a batch at a time, and checks
+// that they join into `hash`.
+pub fn Remote.get_large_to(r: Remote, manifest: [u8], hash: str, dest: str) needs { std.sys.Fs, http.Client } fails { Fail } {
+    let .Some(chunks) = bcore.parse_manifest(manifest) else { fail oops("the server sent a malformed manifest for ${hash[0..12]}") }
+    let fd = open_as(dest, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    let got: Result<str, Fail> = try { .Ok(r.write_chunks_to(fd, chunks.view_of(), hash)?) } catch { e => .Err(e) }
+    close_fd(move fd)?
+    let joined = match got { .Ok(x) => x, .Err(e) => fail e }
+    if joined != hash { fail oops("the chunks of ${hash[0..12]} do not join into it") }
+}
+
+// Fetches `chunks` a batch at a time and writes them in order to `fd`; answers the name of what
+// was written.
+priv fn Remote.write_chunks_to(r: Remote, fd: std.os.Fd, chunks: [bcore.Chunk], hash: str) -> str needs { std.sys.Fs, http.Client } fails { Fail } {
+    let h = std.crypto.Sha256.new()
+    let at: u64 = 0
+    while at < chunks.len() {
+        let names: Vec<str> = []
+        let bytes: u64 = 0
+        let first = at
+        while at < chunks.len() && (names.len() == 0 || bytes + chunks[at].size <= STREAM_BATCH) {
+            names.push(chunks[at].hash.clone())
+            bytes += chunks[at].size
+            at += 1
+        }
+        let parts = r.fetch_all(names.view_of())?
+        for k in 0..parts.len() {
+            if parts[k].len() != chunks[first + k].size { fail oops("chunk ${names[k][0..12]} of ${hash[0..12]} has the wrong size") }
+            h.update(parts[k].view_of())
+            write_part(fd, parts[k].view_of())?
+        }
+    }
+    hex_of(move h)
+}
+
+// Writes `bytes` to `path` without first copying them.
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let fd = open_as(path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    let wrote: Option<Fail> = try { write_part(fd, bytes)?; .None } catch { e => .Some(e) }
+    close_fd(move fd)?
+    if wrote is .Some(e) { fail e }
+}
