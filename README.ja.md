@@ -209,7 +209,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 
 - `granted`：待っていた借用が取れた（`borrows` に今持っている借用）
 - `refused`：待っている間に、借りようとした行が書き換えられた（`stale-base`）などで、取れなくなった
-- `contended`：持っている借用をほかの人が欲しがっている。相手が待ち始めたときと、`busy` で断られたときに届く。`{ task, pointer, region, waiting, since }` で、`waiting` はこの借用が止めている待ちの数、`since` はそのうち最も古い待ちが始まった時刻。考えている間も行を持っているエージェントは、早めに push するか返すかを選べる
+- `contended`：持っている借用をほかの人が欲しがっている。相手が待ち始めたときと、`busy` で断られたときに届く。`{ task, pointer, region, waiting, since, until, in }` で、`waiting` はこの借用が止めている待ちの数、`since` はそのうち最も古い待ちが始まった時刻。`CONTENDED_IDLE_MS` を設定していて待ちを止めているときは、`until` にタスクがハートビートしか送らなければ取り上げる時刻、`in` に今からの長さ（ミリ秒）が入る。考えている間も行を持っているエージェントは、早めに push するか返すかを選べる。`task` メッセージも、タスクの借用ごとに同じものを `contended` に入れて返し、`borrow status` はそれを表示する
 - `changed`：`&` で読んだものが変わった
 - `revoked`：借用が取り消された（`why` は `expired`・`stalled`・`idle`・`overwritten`）
 - `settled`：待っていた統合の結果

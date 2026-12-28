@@ -38,7 +38,21 @@ pub fn cmd_status(argv: [str]) -> u8
                 for k in 0..items.len() {
                     let b = items.get(k)
                     let how = if jtext(b, "kind") == .Some("shared") { "reading" } else { "holding" }
-                    out.push("$how ${jtext(b, "region") ?? "?"} on ${jtext(b, "pointer") ?? "?"}")
+                    let reg = jtext(b, "region") ?? "?"
+                    let ptr = jtext(b, "pointer") ?? "?"
+                    let note = ""
+                    if jget(reply.body, "contended") is .Some(.List { items: cs }) {
+                        for j in 0..cs.len() {
+                            let c = cs.get(j)
+                            if jtext(c, "region") == .Some(reg.clone()) && jtext(c, "pointer") == .Some(ptr.clone()) {
+                                let n = jint(c, "waiting") ?? 0
+                                note = " (${if n == 1 { "a task waits" } else { "$n tasks wait" }} for it"
+                                if jint(c, "in") is .Some(ms) { note.push("; taken back in ${seconds(ms)} unless this working copy pushes, borrows or releases") }
+                                note.push(")")
+                            }
+                        }
+                    }
+                    out.push("$how $reg on $ptr$note")
                 }
             }
             if jget(reply.body, "waits") is .Some(.List { items }) {
@@ -180,6 +194,11 @@ pub fn cmd_pull(argv: [str]) -> u8
         say("    your version is in .borrow/rejected/$p; make those changes again and push")
     }
     if redo > 0 { 1 } else { 0 }
+}
+
+// A duration in milliseconds, in whole seconds rounded up ("15 s").
+priv fn seconds(ms: u64) -> str {
+    "${(ms + 999) / 1000} s"
 }
 
 // The regions a push needs: the changed lines of a text file, measured in the base version, or
@@ -617,7 +636,8 @@ pub fn cmd_hold(argv: [str]) -> u8
                 if !told.contains(key) {
                     told.push(key)
                     if n > 0 {
-                        say("${if n == 1 { "a task waits" } else { "$n tasks wait" }} for $reg; push or run `borrow release` when you can")
+                        let left = if jint(e, "in") is .Some(ms) { " (it is taken back in ${seconds(ms)} if this task does nothing but wait)" } else { "" }
+                        say("${if n == 1 { "a task waits" } else { "$n tasks wait" }} for $reg; push or run `borrow release` when you can$left")
                     } else {
                         say("someone tried to take $reg; push or run `borrow release` when you can")
                     }

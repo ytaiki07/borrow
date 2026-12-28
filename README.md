@@ -209,7 +209,7 @@ Notices (with `event` instead of `type`):
 
 - `granted`: a waiting borrow was granted (`borrows` lists what is now held)
 - `refused`: a waiting borrow can no longer be granted, for instance because the lines it asked for were rewritten (`stale-base`)
-- `contended`: someone else wants a borrow you hold, sent when they start waiting for it or are refused as `busy`. `{ task, pointer, region, waiting, since }`, where `waiting` counts the waits it holds up and `since` is when the oldest of them began. An agent that holds lines while it thinks can push early or release
+- `contended`: someone else wants a borrow you hold, sent when they start waiting for it or are refused as `busy`. `{ task, pointer, region, waiting, since, until, in }`, where `waiting` counts the waits it holds up and `since` is when the oldest of them began. With `CONTENDED_IDLE_MS` set and a wait held up, `until` is when the borrow is taken back if the task does nothing but heartbeats, and `in` is how long that is from now (milliseconds). An agent that holds lines while it thinks can push early or release. The `task` message answers the same for each of the task's borrows under `contended`, and `borrow status` shows it
 - `changed`: something read with `&` changed
 - `revoked`: a borrow was revoked (`why` is `expired`, `stalled`, `idle` or `overwritten`)
 - `settled`: the outcome of a waiting integration
