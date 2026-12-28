@@ -169,6 +169,11 @@ pub fn Workdir.keep_rejected(w: Workdir, path: str, data: [u8]) needs { std.sys.
     write_file(p, data)?
 }
 
+// Drops the copy keep_rejected made of `path`, once a push has the file.
+pub fn Workdir.drop_rejected(w: Workdir, path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.remove("${w.root}/$META/rejected/$path")? } catch { _ => {} }
+}
+
 // Whether the local copy of the objects has `hash`.
 pub fn Workdir.has_cached(w: Workdir, hash: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(w.object_path(hash))? } catch { _ => false }

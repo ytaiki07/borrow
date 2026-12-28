@@ -159,13 +159,13 @@ pub fn text_of(hash: Option<str>) -> Option<Vec<u8>> needs { bhost.Host } fails 
     if as_text(data.view_of()) { .Some(data) } else { .None }
 }
 
-pub fn init(pointer: str, files: Files) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
+pub fn init(pointer: str, files: Files, agent: str) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
     if exists("SELECT 1 FROM versions LIMIT 1", [])? { fail refuse(409, "already-initialized") }
     let hashes: Vec<str> = []
     for i in 0..files.len() { hashes.push(files.hash(i)) }
     require_objects(hashes.view_of())?
     let tree = store_tree(files)?
-    exec("INSERT INTO versions (parent, tree, at) VALUES (NULL, ?, ?)", [atext(tree), aint(now())])?
+    exec("INSERT INTO versions (parent, tree, agent, at) VALUES (NULL, ?, ?, ?)", [atext(tree), atext(agent), aint(now())])?
     let id = last_id()?
     exec("INSERT INTO pointers (name, version) VALUES (?, ?)", [atext(pointer), aint(id)])?
     log("init", jo([("pointer", jq(pointer)), ("version", ji(id)), ("tree", jq(tree))]))?
