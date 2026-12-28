@@ -4,6 +4,8 @@ English | [日本語](README.ja.md)
 
 A borrow-based version control system for many agents changing the same repository in parallel. Instead of resolving conflicts at merge time, it prevents them before editing, the way Rust's borrows do.
 
+**This is a research project.** Breaking changes are made at any time, and compatibility is not kept: a new version may not read repositories, working copies or messages of an older one.
+
 The server is `dist/borrow.wasm` (a single WebAssembly module), written entirely in [Blood](https://github.com/anomalyco/blood). It carries no deployment setup: whoever uses it runs it in their own environment.
 
 ## Ideas
@@ -311,3 +313,7 @@ A scope is fine too (`fix(cli): …`). The released command answers its version 
 - Blood is still pre-alpha and its syntax will change before 1.0. `blood/workspace.blood` pins version 0.0.23
 - A file up to 1 MiB that the command changed a little goes as a delta from the version it had (as git's packfiles keep most objects), when that is less than half its size; the server rebuilds it, checks it against its name and keeps chains at most 16 deep. On this repository's own history, 300 edits take 220 KiB as deltas instead of 1,243 KiB gzip-compressed whole. Reading a file kept as a delta reads its bases too. A version's tree (path to hash) is split into nodes of about 64 files, ended where a path's hash says (as a prolly tree is), so versions share the nodes they did not change: with 8,000 files, a version that changes one file adds 17 KB rather than 725 KB, and reading a version takes 14 ms (measured on the tests' host)
 - The command's `push` does not help merge with someone who changed the same lines (it refuses and shows which lines). It does not track symbolic links or paths the server does not accept (such as ones containing `#`)
+
+## License
+
+[MIT](LICENSE). borrow is a research project, so breaking changes are made at any time and compatibility is not kept (see the top of this file).
