@@ -669,7 +669,36 @@ pub fn cmd_hold(argv: [str]) -> u8
         }
         let o = std.json.object()
         o.push("task", jstr(task))
-        let r2 = s.send("heartbeat", move o)?
+        let sent: Result<Reply, Fail> = try { .Ok(s.send("heartbeat", move o)?) } catch { e => .Err(e) }
+        let r2 = match sent {
+            .Ok(reply) => reply,
+            .Err(_) => {
+                // The connection dropped (a server restart, a network blip). The borrows stay
+                // while the task's lease lasts, so connect again and see what is still held.
+                warn("the connection to the server dropped; connecting again...")
+                let back = false
+                for attempt in 0..60 {
+                    if stopped(watch) { return STOPPED }
+                    let ok: bool = try { s.reconnect(r)?; true } catch { _ => false }
+                    if ok { back = true; break }
+                    std.time.sleep(std.time.millis(if attempt < 5 { 500 } else { 2000 }))
+                }
+                if !back {
+                    warn("could not reach the server again; $joined may be taken back when the task's lease ends, so your edits are not protected")
+                    return 1
+                }
+                let again = std.json.object()
+                again.push("task", jstr(task))
+                let reply = s.send("heartbeat", move again)?
+                let still = if reply.status == 200 { if jget(reply.body, "borrows") is .Some(.List { items }) { items.len() > 0 } else { false } } else { false }
+                if !still {
+                    warn("connected again, but nothing is held any more: the task's lease ran out while the connection was down, so your edits are not protected. Run `borrow hold` again before you go on")
+                    return 1
+                }
+                say("connected again; still holding $joined")
+                reply
+            },
+        }
         // Notices that arrived while holding, the heartbeat's included, so that a borrow taken
         // back is explained before the hold ends.
         for e in s.events {
