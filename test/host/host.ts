@@ -49,7 +49,7 @@ interface Attempt {
   sql?: SqlStorage
   answered: Map<string, Uint8Array | null>
   stored: Set<string>
-  asked: Map<string, { op: string; key?: string; prefix?: string }>
+  asked: Map<string, { op: string; key?: string; prefix?: string; keys?: string[] }>
   puts: Map<string, { encoding: string; data: Uint8Array }>
   effects: Effect[]
   last: Uint8Array
@@ -141,7 +141,7 @@ const imports = {
         const got = a.answered.get(req)
         return got ? answer(a, got) : -2
       }
-      const q = JSON.parse(req) as { op: string; key?: string; prefix?: string }
+      const q = JSON.parse(req) as { op: string; key?: string; prefix?: string; keys?: string[] }
       // Objects are named by their content, so one read before is still right: answered at once,
       // without ending the attempt.
       const known = q.key === undefined ? undefined : cached(q.key)
@@ -256,6 +256,8 @@ async function fulfil(io: Io, a: Attempt) {
           cursor = page.truncated ? page.cursor : undefined
         } while (cursor)
         got = utf8(JSON.stringify(all))
+      } else if (q.op === 'digest') {
+        got = await digest(bucket!, q.keys ?? [])
       } else if (q.op === 'body') {
         if (!io.body) throw new Error('the server asked for a body outside a request')
         got = await io.body()
@@ -263,6 +265,38 @@ async function fulfil(io: Io, a: Attempt) {
       a.answered.set(req, got)
     }),
   )
+}
+
+// The SHA-256 of the objects `keys` joined in order, and each one's size, read as a stream so
+// that a large file is never held whole: `{ sha256, sizes }`, or `{ unreadable: key }` for one kept
+// in a form only the module can read (a delta), or null when one is missing.
+async function digest(bucket: R2Bucket, keys: string[]): Promise<Uint8Array | null> {
+  const hash = new crypto.DigestStream('SHA-256')
+  const writer = hash.getWriter()
+  const sizes: number[] = []
+  for (const key of keys) {
+    const o = await bucket.get(key)
+    if (!o) {
+      await writer.abort()
+      return null
+    }
+    const encoding = o.customMetadata?.encoding ?? ''
+    if (encoding !== '' && encoding !== 'gzip') {
+      await o.body.cancel()
+      await writer.abort()
+      return utf8(JSON.stringify({ unreadable: key }))
+    }
+    const body = encoding === 'gzip' ? o.body.pipeThrough(new DecompressionStream('gzip')) : o.body
+    let size = 0
+    for await (const part of body as unknown as AsyncIterable<Uint8Array>) {
+      size += part.length
+      await writer.write(part)
+    }
+    sizes.push(size)
+  }
+  await writer.close()
+  const sha256 = [...new Uint8Array(await hash.digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
+  return utf8(JSON.stringify({ sha256, sizes }))
 }
 
 // Runs one call into the module until it is done, fetching what it asks for in between, and

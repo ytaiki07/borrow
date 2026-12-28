@@ -137,9 +137,8 @@ priv fn objects(method: str, content_length: str, store: Store, hash: str, max_b
         let data = io(jo([("op", jq("body"))]))? ?? []
         if data.len().to_i64() > max_bytes { return respond_json(413, reason("too-large")) }
         let own = sha256_hex(data.view_of()) == hash
-        // A large file sent as chunks: its manifest goes under the file's name, never its own. The
-        // server holds one object at a time, so it cannot join the chunks to check that name;
-        // whoever reads the file checks it, and the first object stored under a name keeps it.
+        // A large file sent as chunks: its manifest goes under the file's name, never its own, and
+        // is taken only when its chunks join into that name (the host hashes them as a stream).
         // A delta, like a manifest, goes under the name of the file it rebuilds.
         if own == (bcore.is_manifest(data.view_of()) || bcore.is_delta(data.view_of())) { return respond_json(400, reason("hash-mismatch")) }
         if bcore.is_delta(data.view_of()) {
@@ -161,6 +160,8 @@ priv fn objects(method: str, content_length: str, store: Store, hash: str, max_b
             }
             let gone = store.missing(names.view_of())?
             if gone.len() > 0 { return respond_json(409, jo([("reason", jq("missing-chunk")), ("hash", jq(gone[0]))])) }
+            if store.has(hash)? { return respond_json(200, jo([("hash", jq(hash))])) }
+            if store.check_manifest(chunks.view_of(), hash)? is .Some(why) { return respond_json(if why == "manifest-mismatch" { 400 } else { 409 }, jo([("reason", jq(why)), ("hash", jq(hash))])) }
             store.put_manifest(data.view_of(), hash)?
             return respond_json(200, jo([("hash", jq(hash))]))
         }
@@ -305,14 +306,36 @@ priv fn batch(op: str, content_length: str, store: Store, max_bytes: i64) needs 
         for k in 0..list.len() {
             if taken[k] is .Some(.Refused { status, reason: why }) { return respond_json(status, jo([("reason", jq(why)), ("hash", jq(list[k].0))])) }
         }
+        // Everything but the manifests goes in first, so that a manifest's chunks are there to be
+        // joined and checked; a manifest goes in only once they join into its name.
+        let manifests: Vec<u64> = []
         for k in 0..list.len() {
             let (hash, f) = list[k]
-            if !absent.remove(hash) { continue }
+            if !absent.contains(hash) { continue }
+            if bcore.is_manifest(data.view_of()[f.start..f.end]) {
+                manifests.push(k)
+                continue
+            }
+            let _ = absent.remove(hash)
             match taken[k].clone() {
                 .Some(.Delta(d)) => store.put_delta(d.view_of(), hash),
                 .Some(.Whole(w)) => store.put_new(w.view_of(), hash),
                 _ => store.put_new(data.view_of()[f.start..f.end], hash),
             }
+        }
+        let wrong: Option<(str, str)> = .None
+        let need_more = false
+        for k in manifests {
+            let (hash, f) = list[k]
+            let .Some(chunks) = bcore.parse_manifest(data.view_of()[f.start..f.end]) else { continue }
+            let why: Option<str> = try { store.check_manifest(chunks.view_of(), hash)? } catch { Need {} => { need_more = true; .None }, _ => ? }
+            if why is .Some(w) { if wrong.is_none() { wrong = .Some((hash.clone(), w)) } }
+        }
+        if need_more { fail Need {} }
+        if wrong is .Some((h, why)) { return respond_json(if why == "manifest-mismatch" { 400 } else { 409 }, jo([("reason", jq(why)), ("hash", jq(h))])) }
+        for k in manifests {
+            let (hash, f) = list[k]
+            if absent.remove(hash) { store.put_new(data.view_of()[f.start..f.end], hash) }
         }
         return respond_json(200, jo([("stored", ji(names.len().to_i64()))]))
     }
