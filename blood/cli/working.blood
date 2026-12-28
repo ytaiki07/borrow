@@ -161,25 +161,61 @@ pub fn cmd_pull(argv: [str]) -> u8
         say("  merged $p; where the server changed the same lines, its version was kept:")
         let text = w.read(p)? ?? []
         let spans = bcore.split_lines(text.view_of())
+        // Your lines there, from the copy pull saved.
+        let mine = w.rejected(p) ?? []
+        let mine_spans = bcore.split_lines(mine.view_of())
+        let hunks = bcore.hunks_of(text.view_of(), mine.view_of())
         for l in lines {
             if l.start == l.end {
                 say("    before line ${l.start + 1}: the server deleted lines you changed")
-                continue
+            } else {
+                let shown: u64 = 0
+                for k in l.start..l.end {
+                    if shown == 5 {
+                        say("    ... through line ${l.end}")
+                        break
+                    }
+                    say("    line ${k + 1}: ${line_at(text.view_of(), spans.view_of(), k)}")
+                    shown += 1
+                }
             }
-            let shown: u64 = 0
-            for k in l.start..l.end {
-                if shown == 5 {
-                    say("    ... through line ${l.end}")
+            let yours: Vec<str> = []
+            for h in hunks {
+                let touches = if l.start == l.end { h.a0 <= l.start && l.start <= h.a1 } else if h.a0 == h.a1 { l.start <= h.a0 && h.a0 <= l.end } else { h.a0 < l.end && l.start < h.a1 }
+                if !touches { continue }
+                if h.b0 == h.b1 { yours.push("(you deleted these lines)") }
+                for k in h.b0..h.b1 { yours.push(line_at(mine.view_of(), mine_spans.view_of(), k)) }
+            }
+            for i in 0..yours.len() {
+                if i == 5 {
+                    say("      yours: ... (${yours.len() - 5} more)")
                     break
                 }
-                let line = if k < spans.len() { std.text.from_utf8_lossy(text.view_of()[spans[k].start..spans[k].end]).trim_end().clone() } else { "" }
-                say("    line ${k + 1}: $line")
-                shown += 1
+                say("      yours: ${yours[i]}")
             }
         }
         say("    your version is in .borrow/rejected/$p; make those changes again and push")
     }
     if redo > 0 { 1 } else { 0 }
+}
+
+priv fn line_at(text: [u8], spans: [bcore.Span], k: u64) -> str {
+    if k >= spans.len() { return "" }
+    std.text.from_utf8_lossy(text[spans[k].start..spans[k].end]).trim_end().clone()
+}
+
+// What a task's borrows were, in words ("holding a.txt#L1-2", "reading b.txt"), on `pointer`.
+priv fn held_words(info: std.json.Value, pointer: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if jget(info, "borrows") is .Some(.List { items }) {
+        for k in 0..items.len() {
+            let b = items.get(k)
+            if jtext(b, "pointer") != .Some(pointer.clone()) { continue }
+            let how = if jtext(b, "kind") == .Some("shared") { "reading" } else { "holding" }
+            out.push("$how ${jtext(b, "region") ?? "?"}")
+        }
+    }
+    out
 }
 
 // The regions a push needs: the changed lines of a text file, measured in the base version, or
@@ -228,7 +264,18 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
         return oops("$place was changed on $pointer after v$base, so your edit and theirs touch the same lines.\nrun `borrow pull`: it keeps your other changes, saves your version under .borrow/rejected/, and says which lines to make again.")
     }
     if reason == "frozen" { return oops("$pointer is frozen for ${jtext(detail, "region") ?? "these paths"}; try again after it is unfrozen") }
-    if reason == "deadlock" { return oops("waiting would deadlock with another task; push again later") }
+    if reason == "deadlock" {
+        let who: Vec<str> = []
+        if jget(detail, "blockers") is .Some(.List { items }) {
+            for k in 0..items.len() {
+                let b = items.get(k)
+                let one = "${jtext(b, "region") ?? "?"} (${jtext(b, "agent") ?? "?"})"
+                if !who.contains(one) { who.push(one) }
+            }
+        }
+        let them = if who.len() > 0 { std.text.join(who, ", ") } else { "what you need" }
+        return oops("waiting for $them would deadlock: its holder waits for something this working copy holds.\nrun `borrow release` (or push what you hold first) so that both can go on, then push again; `borrow status` lists what you hold.")
+    }
     if reason == "waiting" { return oops("this working copy already waits for a borrow (is `borrow hold --wait` running?)") }
     refusal("borrow", Reply { status, body: body.clone() })
 }
@@ -478,7 +525,9 @@ pub fn cmd_push(argv: [str]) -> u8
         }
         let reason = jtext(outcome, "reason") ?? "unknown"
         let detail = if jget(outcome, "detail") is .Some(d) { detail_text(d) } else { "" }
-        fail oops("the push was refused: ${reason_text(reason)}$detail")
+        let ended = if borrowed { held_words(info, pointer) } else { [] }
+        let note = if ended.len() > 0 { "\nthis also gave back what `borrow hold` held (${std.text.join(ended, ", ")}); hold it again if you still need it." } else { "" }
+        fail oops("the push was refused: ${reason_text(reason)}$detail$note")
     }
     w.clear_push()
     finish_push(mut w, r, mut s, pointer, base, outcome, pushed, ch.len(), "")?
