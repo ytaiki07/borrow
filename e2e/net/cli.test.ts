@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
 import { connect } from 'node:net'
@@ -484,6 +484,28 @@ describe('pushing', () => {
 })
 
 describe('creating a repository from a directory', () => {
+  test('the executable bit travels in .borrow-exec: clone keeps it, and a chmod pushed by one reaches another on pull', async () => {
+    const src = await dir()
+    await writeFile(join(src, 'run.sh'), '#!/bin/sh\necho hi\n')
+    await chmod(join(src, 'run.sh'), 0o755)
+    await writeFile(join(src, 'a.txt'), 'a\n')
+    const repo = new Repo()
+    await ok(src, ['init', url(repo)], 'admin')
+    expect(await read(src, '.borrow-exec')).toBe('run.sh\n')
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    expect((await stat(join(one, 'run.sh'))).mode & 0o100).toBe(0o100)
+    expect((await stat(join(one, 'a.txt'))).mode & 0o100).toBe(0)
+    await chmod(join(one, 'a.txt'), 0o755)
+    await chmod(join(one, 'run.sh'), 0o644)
+    expect(await ok(one, ['status'], 'a1')).toContain('M .borrow-exec')
+    await ok(one, ['push', '-m', 'modes'], 'a1')
+    await ok(two, ['pull'], 'a2')
+    expect((await stat(join(two, 'a.txt'))).mode & 0o100).toBe(0o100)
+    expect((await stat(join(two, 'run.sh'))).mode & 0o100).toBe(0)
+    expect(await ok(two, ['status'], 'a2')).toContain('nothing changed')
+  })
+
   test('init sends many small files in batches and a large file from disk, and a clone has them all', async () => {
     const src = await dir()
     for (let d = 0; d < 6; d++) {
