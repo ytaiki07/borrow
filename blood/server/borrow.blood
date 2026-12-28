@@ -431,7 +431,7 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
         if b.waiting { queued.push(copy) } else { holders.push(copy) }
     }
     if !wait {
-        tell_holders(c, holders.view_of(), graph.view_of(), false)?
+        tell_holders(c, holders.view_of(), graph.view_of(), .None)?
         fail refuse_with(409, "busy", jo([("holders", blockers_json(holders.view_of())), ("waiting", blockers_json(queued.view_of()))]))
     }
     let from: Vec<str> = []
@@ -446,12 +446,13 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
         let base = t.base ?? pointer_version(t.pointer)?
         stored.push(Resolved { pointer: t.pointer.clone(), reg: t.reg.clone(), base: .Some(base), follow: false }.to_json())
     }
+    let began = now()
     exec(
         "INSERT INTO waits (req, task, agent, targets, at) VALUES (?, ?, ?, ?, ?)",
-        [aopt_text(req), atext(task), atext(caller.name), atext(ja(stored.view_of())), aint(now())],
+        [aopt_text(req), atext(task), atext(caller.name), atext(ja(stored.view_of())), aint(began)],
     )?
     let id = last_id()?
-    tell_holders(c, holders.view_of(), graph.view_of(), true)?
+    tell_holders(c, holders.view_of(), graph.view_of(), .Some(began))?
     let regions: Vec<str> = []
     for r in rows { regions.push(jq("${r.pointer}:${region_of(r)}")) }
     log("wait", jo([("task", jq(task)), ("wait", ji(id)), ("regions", ja(regions.view_of()))]))?
@@ -542,15 +543,20 @@ priv fn waits_on(task: str, pointer: str, reg: str, graph: [Waiting]) -> (i64, O
 // when only a refused borrow wanted it. With CONTENDED_IDLE_MS set and a wait held up, `until` is
 // when the borrow may be taken back if its task does nothing but heartbeats. The holder can then
 // push, release, or let it be.
-priv fn tell_holders(c: Ctx, holders: [Blocker], graph: [Waiting], new: bool) needs { bhost.Host } fails { Broken } {
+priv fn tell_holders(c: Ctx, holders: [Blocker], graph: [Waiting], new: Option<i64>) needs { bhost.Host } fails { Broken } {
     let told: Vec<str> = []
     for h in holders {
         let key = "${h.task}\n${h.pointer}\n${h.reg}"
         if contains_str(told.view_of(), key) { continue }
         told.push(key)
         let (found, oldest) = waits_on(h.task, h.pointer, h.reg, graph)
-        let n = if new { found + 1 } else { found }
-        let since = oldest ?? now()
+        let n = if new is .Some(_) { found + 1 } else { found }
+        let since = match (oldest, new) {
+            (.Some(o), .Some(a)) => std.num.min<i64>(o, a),
+            (.Some(o), .None) => o,
+            (.None, .Some(a)) => a,
+            (.None, .None) => now(),
+        }
         let fields: Vec<(str, str)> = [
             ("event", jq("contended")),
             ("task", jq(h.task)),

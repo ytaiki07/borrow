@@ -161,7 +161,7 @@ describe('the client refuses what it cannot do', () => {
     expect(refused.output).toContain('run `borrow pull`')
     const r = await cli(wc, ['pull'], agent)
     expect(r.code).toBe(1)
-    expect(r.output).toContain("where the server changed the same lines, its version was kept:\n    line 2: theirs\n")
+    expect(r.output).toContain("where the server changed the same lines, its version was kept:\n    line 2: theirs\n      yours: mine\n")
     expect(r.output).toContain('updated to v2: 1 written (1 merged with your changes), 0 removed')
     expect(r.output).toContain('.borrow/rejected/a.txt')
     expect(await readFile(join(wc, 'a.txt'), 'utf8')).toBe(lines(5).replace('line 2', 'theirs').replace('line 4', 'also mine'))
