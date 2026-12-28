@@ -629,17 +629,30 @@ pub fn destroy() -> str needs { bhost.Host } fails { Need, Broken } {
 }
 
 // Lifts freezes whose time has come, and takes back what dead tasks and stalled borrows hold.
-pub fn sweep(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
+// Answers whether it changed anything. The alarm is set for the first of these times, so before
+// it nothing is due and, unless `always`, nothing is read.
+pub fn sweep(c: Ctx, always: bool) -> bool needs { bhost.Host } fails { Need, Broken } {
     let t = now()
+    if !always {
+        if one("SELECT value FROM meta WHERE key = 'alarm'", [])? is .Some(r) {
+            let v = r.text("value")
+            if v == "null" { return false }
+            let at = try { std.num.parse_i64(v)? } catch { _ => 0 }
+            if at > t { return false }
+        }
+    }
+    let changed = false
     for r in sql("SELECT * FROM freezes WHERE until IS NOT NULL AND until <= ?", [aint(t)])? {
         thaw(Freeze.from_row(r))?
         drain()?
+        changed = true
     }
     let dead: Vec<str> = []
     for r in sql("SELECT task FROM tasks WHERE lease_until < ?", [aint(t)])? { dead.push(r.text("task")) }
     let frozen_pointers: Vec<str> = []
     for r in sql("SELECT pointer FROM freezes", [])? { frozen_pointers.push(r.text("pointer")) }
     for task in dead {
+        changed = true
         for b in borrows_of("SELECT * FROM borrows WHERE task = ?", [atext(task)])? { drop_borrow(b, "expired", true)? }
         for p in pendings_of("SELECT * FROM pending WHERE task = ?", [atext(task)])? {
             exec("DELETE FROM pending WHERE id = ?", [aint(p.id)])?
@@ -656,8 +669,10 @@ pub fn sweep(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
     for b in borrows_of("SELECT * FROM borrows WHERE since + frozen_ms < ?", [aint(t - c.settings.max_borrow_ms)])? {
         if !contains_str(frozen_pointers.view_of(), b.pointer) && t - b.since - b.frozen_ms > c.settings.max_borrow_ms {
             drop_borrow(b, "stalled", true)?
+            changed = true
         }
     }
+    changed
 }
 
 // When the repository next runs `gc` by itself, counting from the last `gc` (or from the first
@@ -684,8 +699,9 @@ pub fn auto_gc(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
     }
 }
 
-// Sets the alarm for the next lease, freeze end, stall or `gc`.
-pub fn schedule(c: Ctx) needs { bhost.Host } fails { Broken } {
+// Sets the alarm for the next lease, freeze end, stall or `gc`, when that time has changed since
+// it was last set (`always` sets it anyway, as when the alarm has just gone off).
+pub fn schedule(c: Ctx, always: bool) needs { bhost.Host } fails { Broken } {
     let best: Option<i64> = .None
     if next_gc(c)? is .Some(v) { best = earliest(best, v) }
     if one("SELECT MIN(lease_until) AS t FROM tasks", [])? is .Some(r) {
@@ -697,7 +713,11 @@ pub fn schedule(c: Ctx) needs { bhost.Host } fails { Broken } {
     if one("SELECT MIN(since + frozen_ms) AS t FROM borrows WHERE pointer NOT IN (SELECT pointer FROM freezes)", [])? is .Some(r) {
         if r.opt_int("t") is .Some(v) { best = earliest(best, v + c.settings.max_borrow_ms + 1) }
     }
-    effect(jo([("t", jq("alarm")), ("at", jopt_i(best))]))
+    let at = jopt_i(best)
+    let last = one("SELECT value FROM meta WHERE key = 'alarm'", [])?
+    if !always && last is .Some(r) { if r.text("value") == at { return } }
+    exec("INSERT INTO meta (key, value) VALUES ('alarm', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [atext(at.clone())])?
+    effect(jo([("t", jq("alarm")), ("at", at)]))
 }
 
 priv fn earliest(a: Option<i64>, b: i64) -> Option<i64> {
