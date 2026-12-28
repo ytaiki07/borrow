@@ -5,6 +5,7 @@ import { netTarget } from '../targets/net.ts'
 import { buildServer, cli, start, tempDir } from './server.ts'
 import { Repo } from '../client.ts'
 import { readFile } from 'node:fs/promises'
+import { createServer, type AddressInfo } from 'node:net'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => {
@@ -104,4 +105,58 @@ describe('a server that takes back idle borrows others wait for', () => {
     expect(log).toContain('a.txt#L1-1 was taken back (idle: others waited for it while this task only sent heartbeats)')
     expect(log).toContain('nothing is held any more')
   }, 60_000)
+})
+
+describe('a hold in the background when the connection drops', () => {
+  const freePort = () =>
+    new Promise<number>((ok) => {
+      const srv = createServer()
+      srv.listen(0, '127.0.0.1', () => {
+        const port = (srv.address() as AddressInfo).port
+        srv.close(() => ok(port))
+      })
+    })
+
+  async function holdLog(wc: string, until: string) {
+    let log = ''
+    for (let i = 0; i < 100 && !log.includes(until); i++) {
+      await new Promise((r) => setTimeout(r, 200))
+      log = await readFile(join(wc, '.borrow', 'hold.log'), 'utf8')
+    }
+    return log
+  }
+
+  async function holding(server?: string) {
+    const data = await dir()
+    const port = await freePort()
+    const first = await start(data, { port, server })
+    const repo = await Repo.create({ 'a.txt': 'a\n' }, 'main', netTarget(first.url, data))
+    const parent = await dir()
+    expect((await cli(parent, ['clone', `${first.url}${repo.path}`, 'wc'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
+    const wc = join(parent, 'wc')
+    expect((await cli(wc, ['hold', '--background', 'a.txt'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
+    return { data, port, first, wc }
+  }
+
+  test('connects again after the server restarts, and says it still holds the region', async () => {
+    const { data, port, first, wc } = await holding()
+    await first.stop('SIGKILL')
+    await new Promise((r) => setTimeout(r, 1500))
+    const again = await server(data, { port })
+    const log = await holdLog(wc, 'connected again')
+    expect(log).toContain('the connection to the server dropped; connecting again...')
+    expect(log).toContain('connected again; still holding a.txt')
+    expect((await cli(wc, ['status'], { BORROW_NAME: 'agent-1' })).output).toContain('holding a.txt on main')
+    expect((await cli(wc, ['release'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
+    void again
+  }, 60_000)
+
+  test('says plainly that nothing is held when the lease ran out while the server was away', async () => {
+    const { data, port, first, wc } = await holding(await built({ LEASE_MS: '1000' }))
+    await first.stop('SIGKILL')
+    await new Promise((r) => setTimeout(r, 2500))
+    await server(data, { port, server: await built({ LEASE_MS: '1000' }) })
+    const log = await holdLog(wc, 'nothing is held any more')
+    expect(log).toContain('connected again, but nothing is held any more')
+  }, 90_000)
 })

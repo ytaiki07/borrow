@@ -384,6 +384,16 @@ pub fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll, std.sys
     http.WsConn.close(move conn, http.WsClose.normal(), 100)
 }
 
+// Opens a new connection in place of a lost one; notices kept so far stay.
+pub fn Session.reconnect(mut s: Session, r: Remote)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fail } {
+    let fresh = Session.open(r)?
+    let Session { conn, next: _, prefix, events: _ } = move fresh
+    let old = std.mem.replace(mut s.conn, move conn)
+    http.WsConn.abort(move old)
+    s.prefix = prefix
+}
+
 // The next message from the server, or none when `ms` pass first.
 priv fn Session.read(mut s: Session, ms: u64) -> Option<std.json.Value>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {

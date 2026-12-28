@@ -85,6 +85,8 @@ export interface Server {
 export interface StartOptions {
   // Another build of the server (see buildServer).
   server?: string
+  // A port of choice, to start a server again where its clients expect it.
+  port?: number
 }
 
 // Starts the server on a data directory (the Durable Objects' SQLite files and the bucket), on a
@@ -92,7 +94,7 @@ export interface StartOptions {
 export function start(data: string, opts: StartOptions = {}): Promise<Server> {
   const child = spawn(
     opts.server ?? SERVER,
-    ['--experimental', '-d', `borrow-do-storage=${data}`, '-d', `borrow-r2-storage=${data}`, '-d', `borrow-cache=${data}`, '-s', 'http=127.0.0.1:0'],
+    ['--experimental', '-d', `borrow-do-storage=${data}`, '-d', `borrow-r2-storage=${data}`, '-d', `borrow-cache=${data}`, '-s', `http=127.0.0.1:${opts.port ?? 0}`],
     { env: { PATH: process.env.PATH!, HOME: process.env.HOME! } },
   )
   let output = ''
