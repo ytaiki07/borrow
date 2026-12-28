@@ -484,6 +484,23 @@ describe('pushing', () => {
 })
 
 describe('creating a repository from a directory', () => {
+  test('init sends many small files in batches and a large file from disk, and a clone has them all', async () => {
+    const src = await dir()
+    for (let d = 0; d < 6; d++) {
+      await mkdir(join(src, `pkg${d}`))
+      for (let f = 0; f < 120; f++) await writeFile(join(src, `pkg${d}`, `f${f}.txt`), `module ${d}/${f}\n`)
+    }
+    const big = Buffer.alloc(3 * 1024 * 1024)
+    for (let i = 0; i < big.length; i++) big[i] = (i * 2654435761) >>> 24
+    await writeFile(join(src, 'big.bin'), big)
+    const repo = new Repo()
+    expect(await ok(src, ['init', url(repo)], 'admin')).toContain('with 721 files on main at v1')
+    const wc = await cloned(repo, 'a2')
+    expect(await read(wc, 'pkg5/f119.txt')).toBe('module 5/119\n')
+    expect(createHash('sha256').update(await readFile(join(wc, 'big.bin'))).digest('hex')).toBe(createHash('sha256').update(big).digest('hex'))
+    expect(await ok(wc, ['verify'], 'admin')).toContain('nothing is missing')
+  }, 60_000)
+
   test('init uploads the directory except what .borrowignore leaves out (and ! takes back), and others can clone it', async () => {
     const src = await dir()
     await writeFile(join(src, 'a.txt'), 'a\n')
