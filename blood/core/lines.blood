@@ -369,6 +369,110 @@ pub fn splice(base: [u8], ours: [u8], theirs: [u8], ranges: [Lines]) -> Option<V
     .Some(std.bytes.Bytes.into_vec(move out))
 }
 
+// What a three-way merge of `ours` and `theirs` (both changed from `base`) comes to: `theirs`
+// with each of our changes that touches no line `theirs` changed, and `conflicts`, the lines of
+// `text` (0-based, end excluded) where `theirs` changed what we changed too, kept as `theirs` has
+// them. A conflict where `theirs` only deleted lines is an empty range at that place.
+pub struct Merged {
+    text: Vec<u8>,
+    conflicts: Vec<Lines>,
+}
+
+// Whether two hunks of the same base change the same lines, or insert at the same place.
+priv fn clashes(a: Hunk, b: Hunk) -> bool {
+    let ra = Lines { start: a.a0, end: a.a1 }
+    let rb = Lines { start: b.a0, end: b.a1 }
+    if a.a0 == a.a1 && b.a0 == b.a1 { return a.a0 == b.a0 }
+    touches_inside(b, ra) || touches_inside(a, rb)
+}
+
+pub fn merge3(base: [u8], ours: [u8], theirs: [u8]) -> Merged {
+    let our_hunks = hunks_of(base, ours)
+    let their_hunks = hunks_of(base, theirs)
+    let o = split_lines(ours)
+    // 0 ours, 1 theirs, 2 theirs where we changed the same lines.
+    let t: Vec<Piece> = []
+    for sp in split_lines(theirs) { t.push(Piece { from: 1, span: sp }) }
+    // Empty conflicts, where theirs only deleted, as positions in t; kept apart from the pieces.
+    let marks: Vec<u64> = []
+    let i = our_hunks.len()
+    while i > 0 {
+        i = i - 1
+        let h = our_hunks[i]
+        let hit = false
+        for x in their_hunks { if clashes(h, x) { hit = true } }
+        let dst = map_range(Lines { start: h.a0, end: h.a1 }, their_hunks.view_of(), false)
+        if !hit && dst.is_some() {
+            let .Some(d) = dst else { continue }
+            let next: Vec<Piece> = []
+            for k in 0..d.start { next.push(t[k]) }
+            for k in h.b0..h.b1 { next.push(Piece { from: 0, span: o[k] }) }
+            for k in d.end..t.len() { next.push(t[k]) }
+            let grew = (h.b1 - h.b0).to_i64() - (d.end - d.start).to_i64()
+            for m in 0..marks.len() { if marks[m] >= d.end { marks[m] = (marks[m].to_i64() + grew).to_u64() } }
+            t = next
+            continue
+        }
+        // Theirs stays; the lines theirs wrote where we changed too are marked.
+        let any = false
+        for x in their_hunks {
+            if clashes(h, x) {
+                for k in x.b0..x.b1 {
+                    if k < t.len() && t[k].from == 1 { t[k] = Piece { from: 2, span: t[k].span } }
+                }
+                if x.b0 == x.b1 { marks.push(x.b0) }
+                any = true
+            }
+        }
+        if !any {
+            if map_pos(h.a0, their_hunks.view_of(), false) is .Some(at) { marks.push(at) }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let conflicts: Vec<Lines> = []
+    let k: u64 = 0
+    while k < t.len() {
+        let p = t[k]
+        let text: [u8] = if p.from == 0 { ours } else { theirs }
+        out.push_bytes(text[p.span.start..p.span.end])
+        if k + 1 < t.len() && text[p.span.end - 1] != '\n' { out.push_byte('\n') }
+        if p.from == 2 {
+            let n = conflicts.len()
+            if n > 0 && conflicts[n - 1].end == k {
+                conflicts[n - 1] = Lines { start: conflicts[n - 1].start, end: k + 1 }
+            } else {
+                conflicts.push(Lines { start: k, end: k + 1 })
+            }
+        }
+        k += 1
+    }
+    for m in marks { conflicts.push(Lines { start: m, end: m }) }
+    conflicts.sort_by { (x: Lines, y: Lines) -> std.Ordering => if x.start != y.start { x.start.cmp(y.start) } else { x.end.cmp(y.end) } }
+    Merged { text: std.bytes.Bytes.into_vec(move out), conflicts }
+}
+
+test "a three-way merge keeps changes to different lines and marks the same lines" {
+    let base = b"1\n2\n3\n4\n5\n"
+    let clean = merge3(base, b"one\n2\n3\n4\n5\n", b"1\n2\n3\n4\nfive\n")
+    assert clean.text == b"one\n2\n3\n4\nfive\n".to_vec() && clean.conflicts.len() == 0
+    let same = merge3(base, b"1\nmine\n3\n4\nmy5\n", b"1\ntheirs\n3\n4\n5\n")
+    assert same.text == b"1\ntheirs\n3\n4\nmy5\n".to_vec()
+    assert same.conflicts.len() == 1 && same.conflicts[0] == Lines { start: 1, end: 2 }
+    let grown = merge3(base, b"a\nb\n1\n2\nmine\n4\n5\n", b"1\n2\ntheirs\n4\n5\n")
+    assert grown.text == b"a\nb\n1\n2\ntheirs\n4\n5\n".to_vec()
+    assert grown.conflicts.len() == 1 && grown.conflicts[0] == Lines { start: 4, end: 5 }
+    let gone = merge3(base, b"1\n2\nmine\n4\n5\n", b"1\n2\n4\n5\n")
+    assert gone.text == b"1\n2\n4\n5\n".to_vec()
+    assert gone.conflicts.len() == 1 && gone.conflicts[0] == Lines { start: 2, end: 2 }
+    let next_to = merge3(base, b"1\nmine\n3\n4\n5\n", b"1\n2\ntheirs\n4\n5\n")
+    assert next_to.text == b"1\nmine\ntheirs\n4\n5\n".to_vec() && next_to.conflicts.len() == 0
+    let both_add = merge3(base, b"1\n2\nmine\n3\n4\n5\n", b"1\n2\ntheirs\n3\n4\n5\n")
+    assert both_add.text == b"1\n2\ntheirs\n3\n4\n5\n".to_vec()
+    assert both_add.conflicts.len() == 1 && both_add.conflicts[0] == Lines { start: 2, end: 3 }
+    let many = merge3(base, b"A\n2\nC\n4\nE\n", b"1\nB\n3\nD\n5\n")
+    assert many.text == b"A\nB\nC\nD\nE\n".to_vec() && many.conflicts.len() == 0
+}
+
 test "the hunks of small edits" {
     assert hunks_of(b"1\n2\n3\n", b"1\n2\n3\n").len() == 0
     let h = hunks_of(b"1\n2\n3\n", b"1\nX\n3\n")

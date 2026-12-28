@@ -115,21 +115,60 @@ describe('the client refuses what it cannot do', () => {
     expect(r.output).toContain('was changed on main after v1')
   })
 
-  test('pull refuses before writing anything when a file changed both here and on the server', async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+  test('pull refuses before writing anything when a file it cannot merge changed both here and on the server', async () => {
+    const repo = await Repo.create({ 'bin.dat': '\u0000a', 'b.txt': 'b\n' })
     const wc = await cloned(repo)
     await repo.task('a2', 't2')
     await repo.borrow('a2', 't2', [
-      { pointer: 'main', region: 'a.txt' },
+      { pointer: 'main', region: 'bin.dat' },
       { pointer: 'main', region: 'b.txt' },
     ])
-    await repo.integrate('a2', 't2', 1, { 'a.txt': 'A\n', 'b.txt': 'B\n' })
-    await writeFile(join(wc, 'a.txt'), 'mine\n')
+    await repo.integrate('a2', 't2', 1, { 'bin.dat': '\u0000b', 'b.txt': 'B\n' })
+    await writeFile(join(wc, 'bin.dat'), '\u0000c')
     const r = await cli(wc, ['pull'], agent)
     expect(r.code).toBe(1)
     expect(r.output).toContain('changed both here and on the server')
     expect(await readFile(join(wc, 'b.txt'), 'utf8')).toBe('b\n')
     expect((await cli(wc, ['status'], agent)).output).toContain('on main at v1')
+  })
+
+  test('pull keeps local changes to other lines of a file the server changed, and pushing them works', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(5) })
+    const wc = await cloned(repo)
+    await repo.task('a2', 't2')
+    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L5-5' }])
+    await repo.integrate('a2', 't2', 1, { 'a.txt': lines(5).replace('line 5', 'theirs') })
+    await writeFile(join(wc, 'a.txt'), lines(5).replace('line 1', 'mine'))
+    const r = await cli(wc, ['pull'], agent)
+    expect(r.code).toBe(0)
+    expect(r.output).toContain('merged a.txt')
+    const both = lines(5).replace('line 1', 'mine').replace('line 5', 'theirs')
+    expect(await readFile(join(wc, 'a.txt'), 'utf8')).toBe(both)
+    expect((await cli(wc, ['push', '-m', 'mine'], agent)).code).toBe(0)
+    expect(await repo.version()).toBe(3)
+  })
+
+  test('after a push is refused for the same lines, pull says which lines to redo and keeps the refused version', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(5) })
+    const wc = await cloned(repo)
+    await repo.task('a2', 't2')
+    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])
+    await repo.integrate('a2', 't2', 1, { 'a.txt': lines(5).replace('line 2', 'theirs') })
+    const mine = lines(5).replace('line 2', 'mine').replace('line 4', 'also mine')
+    await writeFile(join(wc, 'a.txt'), mine)
+    const refused = await cli(wc, ['push'], agent)
+    expect(refused.code).toBe(1)
+    expect(refused.output).toContain('run `borrow pull`')
+    const r = await cli(wc, ['pull'], agent)
+    expect(r.code).toBe(1)
+    expect(r.output).toContain("line 2 keep the server's version")
+    expect(r.output).toContain('.borrow/rejected/a.txt')
+    expect(await readFile(join(wc, 'a.txt'), 'utf8')).toBe(lines(5).replace('line 2', 'theirs').replace('line 4', 'also mine'))
+    expect(await readFile(join(wc, '.borrow', 'rejected', 'a.txt'), 'utf8')).toBe(mine)
+    expect((await cli(wc, ['status'], agent)).output).toContain('on main at v2')
+    await writeFile(join(wc, 'a.txt'), lines(5).replace('line 2', 'theirs and mine').replace('line 4', 'also mine'))
+    expect((await cli(wc, ['push', '-m', 'redo'], agent)).code).toBe(0)
+    expect(await repo.version()).toBe(3)
   })
 
   test('switch refuses while there are local changes', async () => {
