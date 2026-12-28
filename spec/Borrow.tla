@@ -96,7 +96,8 @@ Release(t, P) ==
   /\ held' = [held EXCEPT ![t] = {r \in @ : r[1] \notin P}]
   /\ UNCHANGED <<alive, frozen, owner, queue, waiting, order>>
 
-\* A borrow held too long is taken back on its own, unless its pointer is frozen.
+\* A borrow held too long is taken back on its own, unless its pointer is frozen. This also stands
+\* for CONTENDED_IDLE_MS, which takes back an unfrozen borrow that a wait is held up by.
 Stall(t, r) ==
   /\ r \in held[t]
   /\ r[1] \notin frozen

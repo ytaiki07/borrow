@@ -64,6 +64,7 @@ The host passes these to `bw_fetch` and the rest. Empty means the default; an in
 | `MAX_OBJECT_BYTES` | `8388608`     | Largest object (a chunk, a manifest, a file up to 1 MiB); larger is `413` |
 | `GC_INTERVAL_MS`   | `86400000`    | How often a repository runs `gc` by itself (`0` turns it off) |
 | `ALLOW_DESTROY`    | `false`       | Accept `destroy` only when `true` (otherwise `403` `destroy-disabled`) |
+| `CONTENDED_IDLE_MS` | `0`          | How long a borrow others wait for may sit while its task only sends heartbeats, before it is revoked with `idle` (`0` turns it off) |
 
 ## Using the command (like git)
 
@@ -210,7 +211,7 @@ Notices (with `event` instead of `type`):
 - `refused`: a waiting borrow can no longer be granted, for instance because the lines it asked for were rewritten (`stale-base`)
 - `contended`: someone else wants a borrow you hold, sent when they start waiting for it or are refused as `busy`. `{ task, pointer, region, waiting, since }`, where `waiting` counts the waits it holds up and `since` is when the oldest of them began. An agent that holds lines while it thinks can push early or release
 - `changed`: something read with `&` changed
-- `revoked`: a borrow was revoked (`why` is `expired`, `stalled` or `overwritten`)
+- `revoked`: a borrow was revoked (`why` is `expired`, `stalled`, `idle` or `overwritten`)
 - `settled`: the outcome of a waiting integration
 - `frozen`, `unfrozen`: a pointer you hold borrows on was frozen or unfrozen
 - `checks-needed` (to every `checker` connection): an integration started waiting for checks, or its trees changed because another integration landed first. `{ pending, task, trees, needs, ahead, needsAhead }`, where `needs` lists the missing checks per pointer and `ahead` the trees it will have once the integrations waiting before it go in. A checker can start its jobs from this instead of polling `pending`
@@ -239,7 +240,7 @@ Rules for waiting:
 
 - While `sys:freeze` is set, integrations that touch the frozen regions are not refused but wait, in order, and run in order once it is lifted. Approved integrations (`approve`) and those outside the regions still go through during a freeze
 - With `borrow: 'reject'`, new `&mut` borrows of the frozen regions are refused too
-- Time during a freeze does not count toward `MAX_BORROW_MS`. Reclaiming after missed heartbeats goes on
+- Time during a freeze does not count toward `MAX_BORROW_MS`, and borrows on a frozen pointer are not revoked as `idle`. Reclaiming after missed heartbeats goes on
 
 ### Cleaning up
 
@@ -253,7 +254,8 @@ The tree and contents of an integration that failed its checks go in the next `g
 
 - A task whose heartbeats stop for `LEASE_MS` (a dropped connection alone does not count) loses all its borrows, and its waiting integration is refused with `expired`
 - A borrow held past `MAX_BORROW_MS` is revoked with `stalled`
-- Both happen the next time anyone touches the repository, or by alarm
+- With `CONTENDED_IDLE_MS` set, a borrow that a wait is held up by is revoked with `idle` once its task has sent nothing but heartbeats for that long. The time counts from the latest of the task's last `borrow`, `integrate` or `release`, the borrow's start, and the start of the oldest wait it holds up, so the holder always has the whole time after hearing `contended`. Heartbeats keep an agent's task alive while it thinks; this keeps a stuck one from holding others up until `MAX_BORROW_MS`. An agent that thinks longer than this while holding lines others want loses them, so set it well above how long your agents usually take
+- All of these happen the next time anyone touches the repository, or by alarm
 
 ## Development
 

@@ -15,10 +15,13 @@ pub struct Settings {
     // Whether `destroy` may run at all. Roles are only claimed, so it is off unless the
     // deployer turns it on (ALLOW_DESTROY).
     allow_destroy: bool,
+    // How long a borrow that others wait for may sit with no borrow, integrate or release from
+    // its task (heartbeats do not count) before it is taken back; 0 turns that off.
+    contended_idle_ms: i64,
 }
 
 pub fn Settings.defaults() -> Settings {
-    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 8388608, gc_interval_ms: 86400000, allow_destroy: false }
+    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 8388608, gc_interval_ms: 86400000, allow_destroy: false, contended_idle_ms: 0 }
 }
 
 pub struct SettingsError {
@@ -64,6 +67,7 @@ pub fn read_settings(env: std.json.Value) -> Settings fails { SettingsError } {
         max_object_bytes: whole(as_str(field(env, "MAX_OBJECT_BYTES")), "MAX_OBJECT_BYTES", d.max_object_bytes, 1, 2147483647)?,
         gc_interval_ms: whole(as_str(field(env, "GC_INTERVAL_MS")), "GC_INTERVAL_MS", d.gc_interval_ms, 0, MAX_SAFE_INTEGER)?,
         allow_destroy: flag(as_str(field(env, "ALLOW_DESTROY")), "ALLOW_DESTROY", d.allow_destroy)?,
+        contended_idle_ms: whole(as_str(field(env, "CONTENDED_IDLE_MS")), "CONTENDED_IDLE_MS", d.contended_idle_ms, 0, MAX_SAFE_INTEGER)?,
     }
 }
 
@@ -75,6 +79,7 @@ pub fn Settings.to_json(s: Settings) -> str {
         ("maxObjectBytes", ji(s.max_object_bytes)),
         ("gcIntervalMs", ji(s.gc_interval_ms)),
         ("allowDestroy", if s.allow_destroy { "true" } else { "false" }),
+        ("contendedIdleMs", ji(s.contended_idle_ms)),
     ])
 }
 

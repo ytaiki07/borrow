@@ -18,7 +18,7 @@ pub fn schema() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS freezes (pointer TEXT PRIMARY KEY, paths TEXT NOT NULL, borrow TEXT NOT NULL, until INTEGER, since INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS conditions (target TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (target, name))",
         "CREATE TABLE IF NOT EXISTS checks (tree TEXT NOT NULL, name TEXT NOT NULL, passed INTEGER NOT NULL, PRIMARY KEY (tree, name))",
-        "CREATE TABLE IF NOT EXISTS tasks (task TEXT PRIMARY KEY, agent TEXT NOT NULL, lease_until INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS tasks (task TEXT PRIMARY KEY, agent TEXT NOT NULL, lease_until INTEGER NOT NULL, active_at INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS borrows (id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, start INTEGER, \"end\" INTEGER, base INTEGER NOT NULL, bstart INTEGER, bend INTEGER, blob TEXT, since INTEGER NOT NULL, frozen_ms INTEGER NOT NULL DEFAULT 0, stale INTEGER NOT NULL DEFAULT 0)",
         "CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL UNIQUE, task TEXT NOT NULL, agent TEXT NOT NULL, parts TEXT NOT NULL, reason TEXT NOT NULL, trees TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0, ahead TEXT NOT NULL DEFAULT '{}', announced TEXT NOT NULL DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS ops (op TEXT PRIMARY KEY, outcome TEXT NOT NULL)",
@@ -43,7 +43,7 @@ priv fn tables() -> Vec<str> {
 // run, in order, in the same attempt (so it happens whole or not at all). A database whose
 // version is newer than SCHEMA was written by a newer borrow; this one refuses it rather than
 // guess at tables it does not know.
-pub const SCHEMA: i64 = 4
+pub const SCHEMA: i64 = 5
 
 priv fn column_exists(table: str, column: str) -> bool needs { bhost.Host } fails { Broken } {
     exists("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [atext(table), atext(column)])?
@@ -72,6 +72,11 @@ priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
         for statement in schema() {
             if statement.starts_with("CREATE INDEX") { exec(statement, [])? }
         }
+        return
+    }
+    if version == 5 {
+        // Tasks gained when they last did something other than heartbeats (CONTENDED_IDLE_MS).
+        if !column_exists("tasks", "active_at")? { exec("ALTER TABLE tasks ADD COLUMN active_at INTEGER NOT NULL DEFAULT 0", [])? }
         return
     }
     fail Broken { message: "no migration to schema $version" }
@@ -514,7 +519,11 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
         touch(c, caller, task)?
         return ok(task_info(caller.name, task)?.json)
     }
-    if kind == "borrow" { return borrow(c, caller, task, m)? }
+    if kind == "borrow" {
+        let a = borrow(c, caller, task, m)?
+        active(task)?
+        return a
+    }
     if kind == "cancel" { return ok(cancel_wait(caller, task, req_int(field(m, "wait"), "wait")?)?) }
     if kind == "withdraw" { return ok(withdraw(caller, task, req_str(field(m, "op"), "op")?)?) }
     if kind == "outcome" { return ok(outcome_of(caller, task, req_str(field(m, "op"), "op")?)?) }
@@ -522,14 +531,21 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
         touch(c, caller, task)?
         let pointer: Option<str> = as_str(field(m, "pointer"))
         release_borrows(task, pointer, "released")?
+        active(task)?
         return ok(task_info(caller.name, task)?.json)
     }
     if kind == "integrate" {
         let outcome = integrate(c, caller, task, m)?
+        active(task)?
         let status: u64 = if outcome.status == "rejected" { 409 } else if outcome.status == "queued" { 202 } else { 200 }
         return (status, outcome.json)
     }
     fail refuse(400, "bad-message")
+}
+
+// Notes that `task` did something other than a heartbeat (CONTENDED_IDLE_MS counts from this).
+priv fn active(task: str) needs { bhost.Host } fails { Broken } {
+    exec("UPDATE tasks SET active_at = ? WHERE task = ?", [aint(now()), atext(task)])?
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -2,9 +2,9 @@ import { describe, expect, test } from 'vitest'
 
 import { settingsOf } from './host/host.ts'
 
-type SettingName = 'LEASE_MS' | 'MAX_BORROW_MS' | 'GC_GRACE_MS' | 'MAX_OBJECT_BYTES' | 'GC_INTERVAL_MS' | 'ALLOW_DESTROY'
+type SettingName = 'LEASE_MS' | 'MAX_BORROW_MS' | 'GC_GRACE_MS' | 'MAX_OBJECT_BYTES' | 'GC_INTERVAL_MS' | 'ALLOW_DESTROY' | 'CONTENDED_IDLE_MS'
 
-const DEFAULTS = { leaseMs: 30_000, maxBorrowMs: 3_600_000, gcGraceMs: 86_400_000, maxObjectBytes: 8 * 1024 * 1024, gcIntervalMs: 86_400_000, allowDestroy: false }
+const DEFAULTS = { leaseMs: 30_000, maxBorrowMs: 3_600_000, gcGraceMs: 86_400_000, maxObjectBytes: 8 * 1024 * 1024, gcIntervalMs: 86_400_000, allowDestroy: false, contendedIdleMs: 0 }
 
 const read = (vars: Partial<Record<SettingName, string | null>>) => settingsOf(vars)
 
@@ -15,6 +15,7 @@ describe('settings', () => {
     expect(read({ GC_GRACE_MS: '0', MAX_OBJECT_BYTES: '1' }).settings).toMatchObject({ gcGraceMs: 0, maxObjectBytes: 1 })
     expect(read({ LEASE_MS: '007' }).settings).toMatchObject({ leaseMs: 7 })
     expect(read({ GC_INTERVAL_MS: '0' }).settings).toMatchObject({ gcIntervalMs: 0 })
+    expect(read({ CONTENDED_IDLE_MS: '60000' }).settings).toMatchObject({ contendedIdleMs: 60_000 })
     expect(read({ ALLOW_DESTROY: 'true' }).settings).toMatchObject({ allowDestroy: true })
     expect(read({ ALLOW_DESTROY: '1' }).settings).toMatchObject({ allowDestroy: true })
     expect(read({ ALLOW_DESTROY: 'false' }).settings).toMatchObject({ allowDestroy: false })

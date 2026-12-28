@@ -17,7 +17,7 @@ const schema = async (repo: Repo) => (await query<{ value: string }>(repo, "SELE
 describe('the schema version', () => {
   test('a new repository records the schema it was made with', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    expect(await schema(repo)).toBe('4')
+    expect(await schema(repo)).toBe('5')
   })
 
   test('a repository from before versions had a message gains the column when it opens, and keeps its data', async () => {
@@ -25,21 +25,34 @@ describe('the schema version', () => {
     await query(repo, 'ALTER TABLE versions DROP COLUMN message')
     await query(repo, "DELETE FROM meta WHERE key = 'schema'")
     await reopen(repo)
-    expect(await schema(repo)).toBe('4')
+    expect(await schema(repo)).toBe('5')
     const columns = await query<{ name: string }>(repo, "SELECT name FROM pragma_table_info('versions')")
     expect(columns.map((c) => c.name)).toContain('message')
     expect((await repo.send('admin', 'version', { version: 1 })).body.files).toHaveProperty('a.txt')
     // Opening again changes nothing.
     await reopen(repo)
-    expect(await schema(repo)).toBe('4')
+    expect(await schema(repo)).toBe('5')
   })
 
   test('a repository written by a newer server is refused, not guessed at', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await query(repo, "UPDATE meta SET value = '5' WHERE key = 'schema'")
-    await expect(reopen(repo)).rejects.toThrow(/schema 5, newer than this server knows \(4\)/)
-    expect(await schema(repo)).toBe('5')
+    await query(repo, "UPDATE meta SET value = '6' WHERE key = 'schema'")
+    await expect(reopen(repo)).rejects.toThrow(/schema 6, newer than this server knows \(5\)/)
+    expect(await schema(repo)).toBe('6')
   })
+
+  test('a repository at schema 4 gains when each task last did something, and its tasks keep working', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    await repo.task('a1', 't1')
+    await query(repo, 'ALTER TABLE tasks DROP COLUMN active_at')
+    await query(repo, "UPDATE meta SET value = '4' WHERE key = 'schema'")
+    await reopen(repo)
+    expect(await schema(repo)).toBe('5')
+    const columns = (await query<{ name: string }>(repo, "SELECT name FROM pragma_table_info('tasks')")).map((c) => c.name)
+    expect(columns).toContain('active_at')
+    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
+  })
+
   test('a repository at schema 1 gains the look-ahead columns of waiting integrations, and they keep working', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
@@ -50,7 +63,7 @@ describe('the schema version', () => {
     await query(repo, 'ALTER TABLE pending DROP COLUMN announced')
     await query(repo, "UPDATE meta SET value = '1' WHERE key = 'schema'")
     await reopen(repo)
-    expect(await schema(repo)).toBe('4')
+    expect(await schema(repo)).toBe('5')
     const columns = (await query<{ name: string }>(repo, "SELECT name FROM pragma_table_info('pending')")).map((c) => c.name)
     expect(columns).toEqual(expect.arrayContaining(['ahead', 'announced']))
     await repo.send('ci', 'check', { tree: q.body.trees.main, name: 'ci', passed: true })
@@ -87,7 +100,7 @@ describe('trees kept as shared nodes', () => {
     await query(repo, 'DELETE FROM tree_nodes')
     await query(repo, "UPDATE meta SET value = '2' WHERE key = 'schema'")
     await reopen(repo)
-    expect(await schema(repo)).toBe('4')
+    expect(await schema(repo)).toBe('5')
     expect((await query<{ hash: string }>(repo, 'SELECT hash FROM trees'))[0]!.hash).toBe(tree)
     expect((await stored(repo)).n).toBeGreaterThan(1)
     expect(Object.keys((await repo.send('admin', 'version', { version: 1 })).body.files)).toHaveLength(300)
