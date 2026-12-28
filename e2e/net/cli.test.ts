@@ -247,10 +247,33 @@ describe('pushing', () => {
     expect(refused.code).toBe(1)
     expect(refused.output).toContain('a file you read was changed by someone else; run `borrow pull` and push again (api.txt)')
     expect(refused.output).not.toContain('{')
+    expect(refused.output).toContain('this also gave back what `borrow hold` held (reading api.txt)')
     await ok(one, ['release'], 'a1')
     await ok(one, ['pull'], 'a1')
     await ok(one, ['push'], 'a1')
     expect(await repo.file('use.txt')).toBe('calls v1 more\n')
+  })
+
+  test('two holders that each push into what the other holds: the second hears it would deadlock and what to do', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(6) })
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    await ok(one, ['hold', '--background', 'a.txt#L1-1'], 'a1')
+    await ok(two, ['hold', '--background', 'a.txt#L6-6'], 'a2')
+    await writeFile(join(one, 'a.txt'), lines(6).replace('line 6', 'six'))
+    await writeFile(join(two, 'a.txt'), lines(6).replace('line 1', 'one'))
+    const first = spawn(cliPath(), ['push', '--wait'], { cwd: one, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') } })
+    let waiting = ''
+    first.stderr.on('data', (d) => (waiting += d))
+    for (let i = 0; i < 50 && !waiting.includes('waiting for'); i++) await new Promise((r) => setTimeout(r, 100))
+    const r = await cli(two, ['push', '--wait'], as('a2'))
+    expect(r.code).toBe(1)
+    expect(r.output).toContain('a.txt#L1-1 (agent-1) would deadlock')
+    expect(r.output).toContain('run `borrow release`')
+    await ok(two, ['release'], 'a2')
+    const code = await new Promise<number | null>((done) => first.on('exit', done))
+    expect(code).toBe(0)
+    expect(await repo.file('a.txt')).toBe(lines(6).replace('line 6', 'six'))
   })
 
   test('Ctrl-C on hold gives the regions back at once, without waiting for the lease', async () => {

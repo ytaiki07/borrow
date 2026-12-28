@@ -179,6 +179,11 @@ pub fn Workdir.keep_rejected(w: Workdir, path: str, data: [u8]) needs { std.sys.
     write_file(p, data)?
 }
 
+// The copy keep_rejected made of `path`, if there is one.
+pub fn Workdir.rejected(w: Workdir, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read("${w.root}/$META/rejected/$path")?) } catch { _ => .None }
+}
+
 // Drops the copy keep_rejected made of `path`, once a push has the file.
 pub fn Workdir.drop_rejected(w: Workdir, path: str) needs { std.sys.Fs } {
     try { std.sys.Fs.remove("${w.root}/$META/rejected/$path")? } catch { _ => {} }
