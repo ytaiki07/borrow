@@ -50,6 +50,13 @@ describe('waiting for borrows on the connection', () => {
     expect(behind.body.detail.waiting).toEqual([{ pointer: 'main', region: 'a.txt#L3-4', task: 't3', agent: 'agent-1', waiting: true }])
   })
 
+  test('asking again for a borrow the task holds does not hold it twice', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(2) })
+    await repo.task('a1', 't1')
+    for (let i = 0; i < 3; i++) expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L1-1' }])).status).toBe(200)
+    expect((await repo.send('a1', 'task', { task: 't1' })).body.borrows).toHaveLength(1)
+  })
+
   test('a holder hears when others want its borrow, with how many waits it holds up', async () => {
     const repo = await Repo.create({ 'a.txt': lines(4) })
     await repo.task('a1', 't1')

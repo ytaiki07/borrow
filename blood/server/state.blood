@@ -672,6 +672,10 @@ pub fn sweep(c: Ctx, always: bool) -> bool needs { bhost.Host } fails { Need, Br
             changed = true
         }
     }
+    for b in contended_idle(c)?.due {
+        drop_borrow(b, "idle", true)?
+        changed = true
+    }
     changed
 }
 
@@ -701,7 +705,7 @@ pub fn auto_gc(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
 
 // Sets the alarm for the next lease, freeze end, stall or `gc`, when that time has changed since
 // it was last set (`always` sets it anyway, as when the alarm has just gone off).
-pub fn schedule(c: Ctx, always: bool) needs { bhost.Host } fails { Broken } {
+pub fn schedule(c: Ctx, always: bool) needs { bhost.Host } fails { Need, Broken } {
     let best: Option<i64> = .None
     if next_gc(c)? is .Some(v) { best = earliest(best, v) }
     if one("SELECT MIN(lease_until) AS t FROM tasks", [])? is .Some(r) {
@@ -713,6 +717,7 @@ pub fn schedule(c: Ctx, always: bool) needs { bhost.Host } fails { Broken } {
     if one("SELECT MIN(since + frozen_ms) AS t FROM borrows WHERE pointer NOT IN (SELECT pointer FROM freezes)", [])? is .Some(r) {
         if r.opt_int("t") is .Some(v) { best = earliest(best, v + c.settings.max_borrow_ms + 1) }
     }
+    if contended_idle(c)?.next is .Some(v) { best = earliest(best, v) }
     let at = jopt_i(best)
     let last = one("SELECT value FROM meta WHERE key = 'alarm'", [])?
     if !always && last is .Some(r) { if r.text("value") == at { return } }

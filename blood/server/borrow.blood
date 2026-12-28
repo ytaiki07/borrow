@@ -352,8 +352,15 @@ pub fn Wait.clone_wait(w: Wait) -> Wait {
     Wait { id: w.id, req: w.req.clone(), task: w.task.clone(), agent: w.agent.clone(), targets: w.targets.clone(), at: w.at }
 }
 
+// Stores the borrows in `rows`, leaving out any the task already holds as they are (asking again
+// for what you hold is not a second borrow).
 priv fn insert_rows(rows: [Borrow]) needs { bhost.Host } fails { Broken } {
     for r in rows {
+        let same = exists(
+            "SELECT 1 FROM borrows WHERE task = ? AND pointer = ? AND kind = ? AND path = ? AND start IS ? AND \"end\" IS ?",
+            [atext(r.task), atext(r.pointer), atext(r.kind), atext(r.path), aopt_int(r.start), aopt_int(r.end)],
+        )?
+        if same { continue }
         exec(
             "INSERT INTO borrows (task, agent, pointer, kind, path, start, \"end\", base, bstart, bend, blob, since) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
@@ -449,6 +456,55 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
     for r in rows { regions.push(jq("${r.pointer}:${region_of(r)}")) }
     log("wait", jo([("task", jq(task)), ("wait", ji(id)), ("regions", ja(regions.view_of()))]))?
     (202, jo([("status", jq("waiting")), ("wait", ji(id)), ("req", jopt_q(req)), ("blockers", blockers_json(blockers.view_of()))]))
+}
+
+// The `&mut` borrows that waits are held up by, and when each may be taken back under
+// CONTENDED_IDLE_MS: that long after the latest of its task's last borrow, integrate or release,
+// the borrow's start, and the start of the oldest wait it holds up (so a holder always has the
+// whole time after hearing `contended`). Borrows on frozen pointers are left alone, as for
+// MAX_BORROW_MS. Answers the borrows due now and the next time one will be.
+pub struct Idle {
+    due: Vec<Borrow>,
+    next: Option<i64>,
+}
+
+pub fn contended_idle(c: Ctx) -> Idle needs { bhost.Host } fails { Need, Broken } {
+    let ms = c.settings.contended_idle_ms
+    if ms == 0 { return Idle { due: [], next: .None } }
+    if !exists("SELECT 1 FROM waits", [])? { return Idle { due: [], next: .None } }
+    let frozen: Vec<str> = []
+    for r in sql("SELECT pointer FROM freezes", [])? { frozen.push(r.text("pointer")) }
+    let ids: Vec<i64> = []
+    let found: Vec<Borrow> = []
+    let starts: Vec<i64> = []
+    for e in wait_graph()? {
+        for h in held_near(e.wait.task, e.rows.view_of())? {
+            if contains_str(frozen.view_of(), h.pointer) { continue }
+            let hit = false
+            for w in e.rows { if w.pointer == h.pointer && bcore.overlaps(region_of(w), region_of(h)) { hit = true } }
+            if !hit { continue }
+            let k: Option<u64> = .None
+            for j in 0..ids.len() { if ids[j] == h.id { k = .Some(j) } }
+            if k is .Some(i) {
+                if e.wait.at < starts[i] { starts[i] = e.wait.at }
+            } else {
+                ids.push(h.id)
+                found.push(h.clone())
+                starts.push(e.wait.at)
+            }
+        }
+    }
+    let t = now()
+    let due: Vec<Borrow> = []
+    let next: Option<i64> = .None
+    for i in 0..found.len() {
+        let b = found[i]
+        let act = if one("SELECT active_at FROM tasks WHERE task = ?", [atext(b.task)])? is .Some(r) { r.int("active_at") } else { 0 }
+        let from = std.num.max<i64>(std.num.max<i64>(act, b.since), starts[i])
+        let at = from + ms
+        if at <= t { due.push(b.clone()) } else if next is .Some(n) { if at < n { next = .Some(at) } } else { next = .Some(at) }
+    }
+    Idle { due, next }
 }
 
 // Tells the agent of each borrow in `holders` that others want it: `waiting` counts the waits it
