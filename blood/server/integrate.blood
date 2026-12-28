@@ -503,8 +503,8 @@ pub fn remap_plan(pointer: str, changed: [Change], except: Option<str>) -> Vec<R
         }
     }
     prefetch_objects(store()?, wanted.view_of())?
-    // Each changed file is diffed once, however many borrows follow its lines.
-    let diffs = std.Map.new<str, Vec<bcore.Hunk>>()
+    // Each changed file is read and diffed once, however many borrows follow its lines.
+    let diffs = std.Map.new<str, Option<Vec<bcore.Hunk>>>()
     let updates: Vec<Remap> = []
     for b in others {
         let touched = false
@@ -521,26 +521,24 @@ pub fn remap_plan(pointer: str, changed: [Change], except: Option<str>) -> Vec<R
             continue
         }
         let end = b.end ?? start
-        let before_hash: Option<str> = .None
-        let after_hash: Option<str> = .None
-        for ch in changed {
-            if ch.path == b.path {
-                before_hash = ch.before.clone()
-                after_hash = ch.after.clone()
+        if diffs.get_cloned(b.path).is_none() {
+            let before_hash: Option<str> = .None
+            let after_hash: Option<str> = .None
+            for ch in changed {
+                if ch.path == b.path {
+                    before_hash = ch.before.clone()
+                    after_hash = ch.after.clone()
+                }
             }
+            let before = text_of(before_hash)?
+            let after = text_of(after_hash)?
+            let d: Option<Vec<bcore.Hunk>> = if before is .Some(bt) { if after is .Some(at) { .Some(bcore.hunks_of(bt.view_of(), at.view_of())) } else { .None } } else { .None }
+            let _ = diffs.replace(b.path.clone(), d)
         }
-        let before = text_of(before_hash)?
-        let after = text_of(after_hash)?
-        let .Some(bt) = before else {
+        let .Some(hs) = diffs.get_cloned(b.path) ?? .None else {
             updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
             continue
         }
-        let .Some(at) = after else {
-            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
-            continue
-        }
-        if diffs.get_cloned(b.path).is_none() { let _ = diffs.replace(b.path.clone(), bcore.hunks_of(bt.view_of(), at.view_of())) }
-        let hs = diffs.get_cloned(b.path) ?? []
         let .Some(m) = moved_in(hs.view_of(), start, end) else {
             updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
             continue
