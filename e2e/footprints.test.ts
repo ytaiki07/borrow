@@ -154,6 +154,27 @@ describe('integrations checked by names (`symbols: true`)', () => {
     expect((await push(repo, 'a2', 't2', base + 1, { 'other.ts': 'total(other)\n' })).body.reason).toBe('symbol-changed')
   })
 
+  test('rewrites change only calls of the name itself, not a longer name or a method of another object', async () => {
+    const lib = 'export function total(items) {\n  return items.length\n}\n'
+    const use = 'import { total } from "./lib"\nconsole.log(total(items))\n'
+    const refactor = { 'lib.ts': lib.replace('total(items)', 'total(items, tax)'), 'use.ts': use.replace('total(items))', 'total(items, 0))') }
+    for (const rewrites of [undefined, [{ from: 'total(items)', to: 'total(items, 0)' }]]) {
+      const repo = await Repo.create({ 'lib.ts': lib, 'use.ts': use, 'r1.ts': 'x\n', 'r2.ts': 'x\n' })
+      const base = await repo.version()
+      const r = await repo.integrate('a1', 't1', base, refactor, 'main', crypto.randomUUID(), { symbols: true, ...(rewrites ? { rewrites } : {}) })
+      expect(r.body.status).toBe('integrated')
+      // A longer name that ends with the old form is left as it was; the real call takes the new form.
+      const sub = await push(repo, 'a2', 't2', base, { 'r1.ts': 'console.log(subtotal(items) + total(items))\n' })
+      expect(sub.body.status).toBe('integrated')
+      expect(await repo.file('r1.ts')).toBe('console.log(subtotal(items) + total(items, 0))\n')
+      // A method of another object is not the refactored function: it is not rewritten, and since
+      // it still reads the name, the integration is refused rather than changed silently.
+      const member = await push(repo, 'a2', 't3', base, { 'r2.ts': 'console.log(cart.total(items) + total(items))\n' })
+      expect(member.body.reason).toBe('symbol-changed')
+      expect(await repo.file('r2.ts')).toBe('x\n')
+    }
+  })
+
   test('rewrites that would not end are refused', async () => {
     const repo = await Repo.create({ 'api.ts': api })
     const base = await repo.version()
