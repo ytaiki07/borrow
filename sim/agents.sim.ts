@@ -19,8 +19,8 @@ const THINK_MS = Number(process.env.SIM_THINK_MS ?? 300)
 const TASKS = Number(process.env.SIM_TASKS ?? 8)
 const AGENTS = (process.env.SIM_AGENTS ?? '1,5,10,20').split(',').map(Number)
 
-type Mode = 'line-at-push' | 'line-ahead' | 'file-ahead' | 'repo-ahead'
-const MODES = (process.env.SIM_MODES ?? 'line-at-push,line-ahead,file-ahead,repo-ahead').split(',') as Mode[]
+type Mode = 'line-at-push' | 'line-in-integrate' | 'line-ahead' | 'file-ahead' | 'repo-ahead'
+const MODES = (process.env.SIM_MODES ?? 'line-at-push,line-in-integrate,line-ahead,file-ahead,repo-ahead').split(',') as Mode[]
 
 // Vitest keeps a test's console to itself, so what the simulation reports goes to a file too.
 const say = (...parts: unknown[]) => appendFileSync(process.env.SIM_OUT ?? 'sim/results.txt', parts.join(' ') + '\n')
@@ -112,7 +112,8 @@ function change(text: string, f: number, fn: number, who: string) {
   const lines = text.split('\n')
   const at = lines.findIndex((l) => l.startsWith(`f${f} fn${fn} line0`))
   for (const k of [5, 12]) lines[at + k] = `f${f} fn${fn} line${k} by ${who} ${crypto.randomUUID().slice(0, 8)}`
-  return { text: lines.join('\n'), first: at + 6, last: at + 13 }
+  // The changed lines, 1-based, as the command borrows them (one region per changed line).
+  return { text: lines.join('\n'), regions: [at + 6, at + 13].map((n) => `#L${n}-${n}`) }
 }
 
 interface Result {
@@ -153,7 +154,7 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
         const path = fileName(f)
         for (;;) {
           let { v, text } = await read(repo, a, path)
-          if (mode !== 'line-at-push') {
+          if (mode !== 'line-at-push' && mode !== 'line-in-integrate') {
             const region = mode === 'file-ahead' ? path : mode === 'repo-ahead' ? 'src' : `${path}#L${startLine(fn)}-${startLine(fn) + LINES - 1}`
             const before = performance.now()
             // The region is named in the numbers of the version read; lines move as others
@@ -172,7 +173,7 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
           await sleep(THINK_MS)
           const c = change(text, f, fn, `sim-${i}`)
           if (mode === 'line-at-push') {
-            const b = await a.send('borrow', { task, targets: [{ pointer: 'main', region: `${path}#L${c.first}-${c.last}`, base: v }], kind: 'mut' })
+            const b = await a.send('borrow', { task, targets: c.regions.map((r) => ({ pointer: 'main', region: path + r, base: v })), kind: 'mut' })
             if (b.status !== 200) {
               count(b)
               if (process.env.SIM_DEBUG) say('borrow', b.status, JSON.stringify(b.body))
@@ -181,8 +182,11 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
             }
           }
           const hash = await repo.put(c.text)
-          const out = await a.send('integrate', { task, op: crypto.randomUUID(), pointer: 'main', base: v, changes: { [path]: hash } })
-          await a.send('release', { task })
+          // line-in-integrate borrows the changed lines in the integration itself (`borrow: true`),
+          // which gives them back when it is refused, so it sends no release.
+          const inIntegrate = mode === 'line-in-integrate'
+          const out = await a.send('integrate', { task, op: crypto.randomUUID(), pointer: 'main', base: v, changes: { [path]: hash }, ...(inIntegrate ? { borrow: true } : {}) })
+          if (!inIntegrate) await a.send('release', { task })
           if (out.status === 200) break
           count(out)
           if (process.env.SIM_DEBUG) say('integrate', out.status, JSON.stringify(out.body))
@@ -202,10 +206,18 @@ describe('agents changing one repository at once', () => {
       const rows: string[] = []
       for (const mode of MODES) {
         for (const n of AGENTS) {
-          const r = await run(mode, n, hot, 1)
+          // Several seeds, averaged, since one run varies by a few tenths of a second.
+          const seeds = Number(process.env.SIM_SEEDS ?? 1)
+          const r: Result = { wall: 0, redone: 0, waitMs: 0 }
+          for (let s = 1; s <= seeds; s++) {
+            const one = await run(mode, n, hot, s)
+            r.wall += one.wall / seeds
+            r.redone += one.redone / seeds
+            r.waitMs += one.waitMs / seeds
+          }
           const work = n * TASKS * THINK_MS
           rows.push(
-            [mode.padEnd(13), String(n).padStart(3), (r.wall / 1000).toFixed(1).padStart(6) + ' s', (work / r.wall).toFixed(1).padStart(5) + 'x', String(r.redone).padStart(4), ((r.waitMs / (n * TASKS)) | 0).toString().padStart(6) + ' ms'].join('  '),
+            [mode.padEnd(17), String(n).padStart(3), (r.wall / 1000).toFixed(1).padStart(6) + ' s', (work / r.wall).toFixed(1).padStart(5) + 'x', String(Math.round(r.redone)).padStart(4), ((r.waitMs / (n * TASKS)) | 0).toString().padStart(6) + ' ms'].join('  '),
           )
         }
       }

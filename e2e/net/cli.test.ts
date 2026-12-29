@@ -317,7 +317,10 @@ describe('pushing', () => {
     expect(refused.code).toBe(1)
     expect(refused.output).toContain('a file you read was changed by someone else; run `borrow pull` and push again (api.txt)')
     expect(refused.output).not.toContain('{')
-    expect(refused.output).toContain('this also gave back what `borrow hold` held (reading api.txt)')
+    // The push borrowed its lines in the integration, so its refusal gave back only those: the
+    // hold stays until released.
+    expect(refused.output).not.toContain('gave back')
+    expect(await ok(one, ['status'], 'a1')).toContain('api.txt')
     await ok(one, ['release'], 'a1')
     await ok(one, ['pull'], 'a1')
     await ok(one, ['push'], 'a1')

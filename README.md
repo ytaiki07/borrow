@@ -72,7 +72,7 @@ The local command `borrow` (`blood/cli`, a native executable) turns a local dire
 
 It names you by `BORROW_NAME`, or else your login name (`USER`). `init` and `verify` are sent as `admin`, everything else as `agent`. https and wss use Blood's TLS 1.3, but **Blood's TLS and cryptography have not been audited yet**. For a server signed by an in-house CA, give its PEM in `SSL_CERT_FILE`.
 
-Unlike git, `push` borrows exactly the lines you changed before integrating. If someone else changed the same lines, it is refused on the spot; if they changed other lines, the server splices your change into the current version even when you started from an older one.
+Unlike git, `push` borrows exactly the lines you changed as it integrates, in one step on the server. If someone else holds or changed the same lines, it is refused on the spot; if they changed other lines, the server splices your change into the current version even when you started from an older one.
 
 ```sh
 borrow clone https://borrow.example.com/repos/app   # fetch main's current version into ./app
@@ -100,7 +100,7 @@ borrow push -m "use the new api"                    # ends both holds
 | `borrow status` | Changes since your version (M, A, D), whether the pointer has moved on, and what this working copy holds |
 | `borrow diff [<path>...]` | The changed lines |
 | `borrow pull` | Bring the working copy to the pointer's latest version. A text file changed both here and on the server is merged, and lines both changed keep the server's version; any other file changed on both sides gets the server's version. Your file is kept under `.borrow/rejected/` and pull says what to make again (see below) |
-| `borrow push [-m <message>] [--wait]` | Without `-m`, the message names the changed files. Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files; integrate; give the borrows back. Refused if another task holds them (with `--wait`, wait) |
+| `borrow push [-m <message>] [--wait]` | Without `-m`, the message names the changed files. Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files, and integrate, in one step (`borrow: true`), so nothing is held while the contents upload; give the borrows back. Refused if another task holds them (with `--wait`, borrow first and wait). A refused push keeps what `borrow hold` holds |
 | `borrow hold <region>... [--read] [--wait] [--background]` | Borrow regions before editing and keep them. `--read` borrows `&` (others may still write; your `push` is refused with `dependency-changed` if they do). `--background` keeps them from a process in the background and returns once they are held, writing what it reports to `.borrow/hold.log` (Unix only). A `push` from the same working copy ends the hold; Ctrl-C gives them back at once |
 | `borrow release` | Give back everything this working copy holds, and stop a hold in the background |
 | `borrow restore <path>...` | Throw away local changes (new files are left alone) |
@@ -146,7 +146,7 @@ Locking has a bad name for many agents: when agents take whole files, they spend
 | Whole files, before editing | 6.1x | 3.2x |
 | The whole repository, before editing | 1.0x | 1.0x |
 
-Each task took 2 seconds to edit and each agent did 4. Taking whole files falls to about 3x when work gathers in a few files, close to the 2–3x reported for Cursor's experiment with 20 agents. Taking lines before editing keeps most of the parallelism and throws away no work, because two agents rarely want the same lines; borrowing them only at `push` never waits but redoes the tasks whose lines someone changed first. With 0.3 s tasks the server's own time shows (one repository runs one message at a time): lines at `push` reached 10.6x and lines before editing 9.9x, against 6.5x and 3.4x for whole files. These are simulated agents with random, independent tasks: real agents choose what to change, and changes that conflict in meaning (an API changed in another file) still need checks or `hold --read`.
+Each task took 2 seconds to edit and each agent did 4. Taking whole files falls to about 3x when work gathers in a few files, close to the 2–3x reported for Cursor's experiment with 20 agents. Taking lines before editing keeps most of the parallelism and throws away no work, because two agents rarely want the same lines; borrowing them only at `push` never waits but redoes the tasks whose lines someone changed first. With 0.3 s tasks the server's own time shows (one repository runs one message at a time): lines at `push` reached 10.6x and lines before editing 9.9x, against 6.5x and 3.4x for whole files. Borrowing the lines in the integration itself (`borrow: true`, what `borrow push` does) rather than in a message before it redoes a third fewer tasks (20 agents, 0.3 s tasks, averaged over 4 runs: 31 to 21 spread, 70 to 47 hot), since a clash is refused only once the change it clashed with is in, and the retry reads it. These are simulated agents with random, independent tasks: real agents choose what to change, and changes that conflict in meaning (an API changed in another file) still need checks or `hold --read`.
 
 ## API
 
@@ -185,7 +185,7 @@ A repository is created by its first `init`. On the connection you send JSON and
 | `borrow`        | agent   | `{ task, targets: [{ pointer \| tag, region, base? }], kind?: 'mut' \| 'shared', wait? }`. All or nothing. With `wait: true`, wait until free (`202`) |
 | `cancel`        | agent   | `{ task, wait }`. Withdraw a waiting borrow                                                                                                |
 | `release`       | agent   | `{ task, pointer? }`. Give the borrows back                                                                                                |
-| `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` or `{ task, op, parts: [...], message? }` (into several pointers at once). `message` is a description of up to 4096 characters, kept in the new version |
+| `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` or `{ task, op, parts: [...], message? }` (into several pointers at once). `message` is a description of up to 4096 characters, kept in the new version. With `borrow: true`, it borrows what it changes first (see "Integrating") |
 | `withdraw`      | agent   | `{ task, op }`. Withdraw your own task's waiting integration (settled as `rejected` `withdrawn`; the borrows stay) |
 | `outcome`       | agent   | `{ task, op }`. What became of your integration `op`: its settled outcome, `queued` while it waits, or `404` `no-such-op` if the server never took it. The command asks this when a push's answer was lost |
 | `pending`       | checker | The waiting integrations, in order, and the checks each still lacks: for its trees now (`trees`, `needs`) and for the trees it will have once those before it go in (`ahead`, `needsAhead`) |
@@ -230,6 +230,7 @@ Rules for waiting:
 ### Integrating
 
 - In one integration, the server checks that every change lies inside a `&mut` (for line ranges, that every hunk of the diff from `base` is inside the range), that nothing read with `&` changed, and that the conditions' checks passed; then it advances the pointer and gives back the task's borrows on it
+- With `borrow: true`, the integration first borrows `&mut` what it changes, as `borrow push` would (each hunk of the diff from `base` for a text file, the whole path for any other change), all or nothing and without waiting, then integrates, in one step. It is refused as a borrow would be: `busy` when another task holds or waits first for any of it, `stale-base` when the lines were rewritten since `base`. Nothing is held between borrowing and integrating, so no one else is refused as `busy` while the contents upload, and a refusal comes only once the change that clashed has gone in, so a retry reads it. If the integration is refused, it gives back what it borrowed and keeps the task's other borrows. In spec/Borrow.tla this is a Borrow followed at once by an Integrate
 - A change borrowed by lines is spliced into the pointer's latest version, only the borrowed lines (`splice`). A change borrowed by file is refused with `stale-path` if the pointer changed that file after `base`
 - Several pointers in `parts` all take the change or none do (a hotfix into main and release at once)
 - If checks are still missing, the integration waits in the queue (`202`) and goes through when a `checker` reports. A failed check is refused with `check-failed`

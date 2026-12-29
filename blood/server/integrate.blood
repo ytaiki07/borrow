@@ -159,11 +159,16 @@ pub fn integrate(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> Out
             if !exists("SELECT 1 FROM versions WHERE id = ?", [aint(v)])? { fail refuse_with(404, "no-such-version", jo([("version", ji(v))])) }
         }
     }
+    // With `borrow: true`, the integration borrows what it changes in the same step, so nothing
+    // is held between borrowing and integrating (a Borrow then an Integrate in spec/Borrow.tla,
+    // with nothing in between); if it is refused, those borrows are given back.
+    let made: Vec<i64> = if is_true(field(body, "borrow")) { borrow_changes(c, task, caller.name, parts.view_of())? } else { [] }
     let outcome = attempt(op, task, caller.name, parts.view_of(), false)?
     if outcome.status == "queued" {
         look_ahead()?
         return outcome
     }
+    if outcome.status == "rejected" { give_back(made.view_of())? }
     remember_outcome(task, op, outcome)?
     outcome
 }
