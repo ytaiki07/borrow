@@ -159,7 +159,7 @@ describe('cloning and pulling', () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const wc = await cloned(repo)
     const far = await cli(wc, ['hold', 'a.txt#L99-100'], as('a1'))
-    expect(far.output).toContain('borrow refused: those lines are past the end of the file (a.txt#L99-100)')
+    expect(far.output).toContain('hold refused: those lines are past the end of the file (a.txt#L99-100)')
     const none = await cli(wc, ['switch', 'nope'], as('a1'))
     expect(none.output).toContain('there is no such pointer; `borrow pointers` lists them (nope)')
     for (const r of [far, none]) expect(r.output).not.toContain('{')
