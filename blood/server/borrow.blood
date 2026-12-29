@@ -103,8 +103,13 @@ priv fn Trees.of(mut t: Trees, version: i64) -> u64 needs { bhost.Host } fails {
     k
 }
 
+priv const NOT_LINEABLE: u64 = 18446744073709551615
+
 pub fn resolve(task: str, agent: str, kind: str, targets: [Resolved]) -> Vec<Borrow> needs { bhost.Host } fails { Refusal, Need, Broken } {
     let rows: Vec<Borrow> = []
+    let counts = std.Map.new<str, u64>()
+    let diff_at = std.Map.new<str, u64>()
+    let diffs: Vec<Vec<bcore.Hunk>> = []
     let trees = Trees { versions: std.Map.new<str, i64>(), at: std.Map.new<i64, u64>(), files: [] }
     for t in targets {
         let current = trees.version(t.pointer)?
@@ -155,25 +160,44 @@ pub fn resolve(task: str, agent: str, kind: str, targets: [Resolved]) -> Vec<Bor
             rows.push(row)
             continue
         }
+        let base_hash = trees.files[bk].get(path)
         let cur_hash: Option<str> = if base != current { trees.files[ck].get(path) } else { .None }
-        prefetch_objects(store()?, [trees.files[bk].get(path), cur_hash])?
-        let .Some(base_text) = text_of(trees.files[bk].get(path))? else {
-            fail refuse_with(409, "not-lineable", jo([("pointer", jq(t.pointer)), ("path", jq(path))]))
-        }
         let bstart = l.start.to_i64()
         let bend = l.end.to_i64()
-        if l.end > bcore.line_count(base_text.view_of()) {
+        // Many targets in one file (an integration borrows each hunk it changes) read the file,
+        // count its lines and diff it once, not once per target.
+        let bkey = base_hash ?? ""
+        let known: Option<u64> = counts.get_cloned(bkey)
+        let count: u64 = if known is .Some(n) { n } else {
+            prefetch_objects(store()?, [base_hash.clone(), cur_hash.clone()])?
+            let n = if text_of(base_hash)? is .Some(bt) { bcore.line_count(bt.view_of()) } else { NOT_LINEABLE }
+            counts.insert(bkey.clone(), n)
+            n
+        }
+        if count == NOT_LINEABLE { fail refuse_with(409, "not-lineable", jo([("pointer", jq(t.pointer)), ("path", jq(path))])) }
+        if l.end > count {
             fail refuse_with(409, "out-of-range", jo([("region", jq(t.reg))]))
         }
         let cur: (i64, i64) = (bstart, bend)
         if base != current {
-            let .Some(cur_text) = text_of(trees.files[ck].get(path))? else { fail stale_base(t) }
             if t.follow {
+                prefetch_objects(store()?, [base_hash.clone(), cur_hash.clone()])?
+                let .Some(base_text) = text_of(base_hash)? else { fail stale_base(t) }
+                let .Some(cur_text) = text_of(cur_hash)? else { fail stale_base(t) }
                 let .Some(m) = followed_range(base_text.view_of(), cur_text.view_of(), bstart, bend) else { fail stale_base(t) }
                 rows.push(Borrow { base: current, start: .Some(m.0), end: .Some(m.1), bstart: .Some(m.0), bend: .Some(m.1), ..row })
                 continue
             }
-            let .Some(m) = moved_range(base_text.view_of(), cur_text.view_of(), bstart, bend) else { fail stale_base(t) }
+            let dkey = "$bkey:${cur_hash ?? ""}"
+            let k: u64 = if diff_at.get_cloned(dkey) is .Some(k) { k } else {
+                prefetch_objects(store()?, [base_hash.clone(), cur_hash.clone()])?
+                let .Some(base_text) = text_of(base_hash)? else { fail stale_base(t) }
+                let .Some(cur_text) = text_of(cur_hash)? else { fail stale_base(t) }
+                diffs.push(hunks(base_text.view_of(), cur_text.view_of()))
+                diff_at.insert(dkey.clone(), diffs.len() - 1)
+                diffs.len() - 1
+            }
+            let .Some(m) = moved_in(diffs[k].view_of(), bstart, bend) else { fail stale_base(t) }
             cur = m
         }
         rows.push(Borrow { start: .Some(cur.0), end: .Some(cur.1), bstart: .Some(bstart), bend: .Some(bend), ..row })
@@ -476,6 +500,22 @@ pub fn borrow_changes(c: Ctx, task: str, agent: str, parts: [Part]) -> Vec<i64> 
     insert_rows(rows.view_of())?
 }
 
+// Borrows `&mut` for `task` the lines a refactoring's rewrites changed in files of `pointer` at
+// `version` (`changes`: path -> new hash), all or nothing and without waiting, as
+// borrow_changes does for what an integration sends; answers the holders when another task holds
+// or waits for any of them.
+pub fn borrow_rewritten(task: str, agent: str, pointer: str, version: i64, changes: Dict) -> Option<str> needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let part = Part { pointer: pointer.clone(), base: version, changes: Dict.of(changes.keys.view_of(), changes.values.view_of()), message: .None, merged: .None, symbols: false, rewrites: [], lifted: Dict.new(), infer: false }
+    let targets = changed_regions(part)?
+    if targets.len() == 0 { return .None }
+    let rows = resolve(task, agent, "mut", targets.view_of())?
+    let graph = wait_graph()?
+    let blockers = blockers_of(task, rows.view_of(), graph.view_of())?
+    if blockers.len() > 0 { return .Some(blockers_json(blockers.view_of())) }
+    let _ = insert_rows(rows.view_of())?
+    .None
+}
+
 // Gives back the borrows `ids` that are still held (those an integration made for itself).
 pub fn give_back(ids: [i64]) needs { bhost.Host } fails { Broken } {
     for id in ids {
@@ -750,6 +790,7 @@ pub fn cancel_wait(caller: Caller, task: str, id: i64) -> str needs { bhost.Host
 }
 
 pub fn release_borrows(task: str, pointer: Option<str>, why: str) needs { bhost.Host } fails { Broken } {
+    exec("DELETE FROM watches WHERE task = ? AND (? IS NULL OR pointer = ?)", [atext(task), aopt_text(pointer), aopt_text(pointer)])?
     let rows = borrows_of("SELECT * FROM borrows WHERE task = ? AND (? IS NULL OR pointer = ?)", [atext(task), aopt_text(pointer), aopt_text(pointer)])?
     for b in rows { drop_borrow(b, why, false)? }
 }

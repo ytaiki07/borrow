@@ -304,6 +304,50 @@ describe('pushing', () => {
     expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])).status).toBe(200)
   })
 
+  test('push is refused when someone changed a function the change calls, even on other lines; --no-symbols lets it in', async () => {
+    const api = 'export function total(items) {\n  return items.length\n}\n'
+    const use = 'import { total } from "./api"\n\nconsole.log("start")\n'
+    const repo = await Repo.create({ 'api.ts': api, 'use.ts': use })
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    await writeFile(join(two, 'api.ts'), api.replace('total(items)', 'total(items, tax)'))
+    await ok(two, ['push'], 'a2')
+    await writeFile(join(one, 'use.ts'), use.replace('console.log("start")', 'console.log(total([1]))'))
+    const refused = await cli(one, ['push'], as('a1'))
+    expect(refused.code).toBe(1)
+    expect(refused.output).toContain('changed what your change relies on or declares: total')
+    expect(refused.output).not.toContain('{')
+    // After pulling, the change is made again against the new parameters and goes in.
+    await ok(one, ['pull'], 'a1')
+    await writeFile(join(one, 'use.ts'), use.replace('console.log("start")', 'console.log(total([1], 0))'))
+    await ok(one, ['push'], 'a1')
+    expect(await repo.file('use.ts')).toBe(use.replace('console.log("start")', 'console.log(total([1], 0))'))
+    // The other way round: changing total again is refused while a call added since is unseen.
+    await writeFile(join(two, 'api.ts'), (await read(two, 'api.ts')).replace('total(items, tax)', 'total(items, tax, rate)'))
+    expect((await cli(two, ['push'], as('a2'))).output).toContain('declares: total')
+    await ok(two, ['pull'], 'a2')
+    await ok(two, ['push'], 'a2')
+    // A comment that only mentions the name can be pushed without the check.
+    await writeFile(join(one, 'use.ts'), (await read(one, 'use.ts')) + '// total\n')
+    expect((await cli(one, ['push'], as('a1'))).code).toBe(1)
+    await ok(one, ['push', '--no-symbols'], 'a1')
+  })
+
+  test('push --rewrite carries a refactoring across a call someone else just added, instead of being refused', async () => {
+    const api = 'export function total(items) {\n  return items.length\n}\n'
+    const use = 'import { total } from "./api"\n\nconsole.log("start")\n'
+    const repo = await Repo.create({ 'api.ts': api, 'use.ts': use })
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    await writeFile(join(one, 'use.ts'), use.replace('console.log("start")', 'console.log(total(items))'))
+    await ok(one, ['push'], 'a1')
+    await writeFile(join(two, 'api.ts'), api.replace('total(items)', 'total(items, 0)'))
+    expect((await cli(two, ['push', '--rewrite', 'total(items)'], as('a2'))).output).toContain("--rewrite takes '<from> => <to>'")
+    await ok(two, ['push', '--rewrite', 'total(items) => total(items, 0)'], 'a2')
+    expect(await repo.file('use.ts')).toBe(use.replace('console.log("start")', 'console.log(total(items, 0))'))
+    expect(await read(two, 'use.ts')).toBe(use.replace('console.log("start")', 'console.log(total(items, 0))'))
+  })
+
   test('hold --read makes a push fail when someone changes what was read, and release gives it back', async () => {
     const repo = await Repo.create({ 'api.txt': 'v1\n', 'use.txt': 'calls v1\n' })
     const one = await cloned(repo, 'a1')

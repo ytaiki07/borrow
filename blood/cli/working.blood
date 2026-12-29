@@ -392,6 +392,7 @@ priv fn reason_text(reason: str) -> str {
     if reason == "stale-path" { return "a file you replaced, added or deleted as a whole was changed on the server after your version; run `borrow pull` and push again" }
     if reason == "uncovered" { return "some changes were not covered by your borrows (the file may have changed while pushing); push again" }
     if reason == "dependency-changed" { return "a file you read was changed by someone else; run `borrow pull` and push again" }
+    if reason == "old-base" { return "your version is older than what the server keeps for checking names; run `borrow pull` and push again" }
     if reason == "check-failed" { return "a required check failed for the new tree" }
     if reason == "expired" { return "the task lease ran out while waiting" }
     if reason == "no-changes" { return "the server already has these changes" }
@@ -402,10 +403,30 @@ priv fn reason_text(reason: str) -> str {
 pub fn cmd_push(argv: [str]) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Signals }
     fails { Fail } {
-    let a = parse_args(argv, ["-m", "--message"], ["--wait"])?
-    if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait]") }
+    // `--rewrite '<from> => <to>'` may come more than once: the refactoring this push makes.
+    let rewrites = std.buf.new<std.json.Value>()
+    let others: Vec<str> = []
+    let k: u64 = 0
+    while k < argv.len() {
+        if argv[k] == "--rewrite" {
+            if k + 1 >= argv.len() { fail usage("--rewrite needs a value: '<from> => <to>'") }
+            let parts = argv[k + 1].split(" => ")
+            if parts.len() != 2 || parts[0] == "" { fail usage("--rewrite takes '<from> => <to>', for example 'total(items) => total(items, 0)'") }
+            let r = std.json.object()
+            r.push("from", jstr(parts[0]))
+            r.push("to", jstr(parts[1]))
+            rewrites.push(r.finish())
+            k = k + 2
+        } else {
+            others.push(argv[k].clone())
+            k = k + 1
+        }
+    }
+    let a = parse_args(others.view_of(), ["-m", "--message"], ["--wait", "--no-symbols"])?
+    if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait] [--no-symbols] [--rewrite '<from> => <to>']...") }
     let given = a.flag("-m", "--message")
     let wait = a.has("--wait")
+    let symbols = !a.has("--no-symbols")
     let w = Workdir.find(".")?
     let pointer = w.state.pointer.clone()
     let base = w.state.version
@@ -545,6 +566,10 @@ pub fn cmd_push(argv: [str]) -> u8
     if message is .Some(m) { o.push("message", jstr(m)) }
     if w.state.merging is .Some((_p, n)) { o.push("merged", jnum(n)) }
     if in_integrate { o.push("borrow", jbool(true)) }
+    // Refused if someone changed a name this change uses or declares since `base` (see
+    // blood/server/footprint.blood).
+    if symbols { o.push("symbols", jbool(true)) }
+    if rewrites.len() > 0 { o.push("rewrites", .List { items: rewrites }) }
     w.save_push(op, base)?
     let reply = s.send("integrate", move o)?
     // Refused while borrowing (someone holds the lines, or rewrote them since your version):
@@ -586,6 +611,15 @@ pub fn cmd_push(argv: [str]) -> u8
             let _ = s.send("release", move rel)?
         }
         let reason = jtext(outcome, "reason") ?? "unknown"
+        if reason == "symbol-changed" {
+            let names: Vec<str> = []
+            let d = jget(outcome, "detail") ?? std.json.Value.Null
+            if jget(d, "symbols") is .Some(.List { items }) {
+                for k in 0..items.len() { if items.get(k) is .Str { value } { names.push(value.clone()) } }
+            }
+            let at = jint(d, "version") ?? 0
+            fail oops("the push was refused: v$at, pushed after your v$base, changed what your change relies on or declares: ${std.text.join(names, ", ")}. The lines do not overlap, but the code may no longer fit together.\nrun `borrow pull`, check your change against theirs, and push again (or `borrow push --no-symbols` if they are unrelated names).")
+        }
         let detail = if jget(outcome, "detail") is .Some(d) { detail_text(d) } else { "" }
         let ended = if borrowed && !in_integrate { held_words(info, pointer) } else { [] }
         let note = if ended.len() > 0 { "\nthis also gave back what `borrow hold` held (${std.text.join(ended, ", ")}); hold it again if you still need it." } else { "" }

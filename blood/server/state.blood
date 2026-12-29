@@ -508,6 +508,7 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
         }
     }
     s.delete(doomed.view_of())
+    forget_footprints(t - grace_ms)?
     exec("INSERT INTO meta (key, value) VALUES ('gc_at', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [atext(ji(t))])?
     log("gc", jo([("graceMs", ji(grace_ms)), ("objects", ji(doomed.len().to_i64())), ("trees", ji(trees))]))?
     jo([("deleted", ji(doomed.len().to_i64())), ("kept", ji(kept)), ("freedBytes", ji(freed)), ("trees", ji(trees))])
@@ -664,6 +665,7 @@ pub fn sweep(c: Ctx, always: bool) -> bool needs { bhost.Host } fails { Need, Br
             exec("DELETE FROM waits WHERE id = ?", [aint(w.id)])?
             remember(task, w.req, 409, jo([("reason", jq("expired"))]))?
         }
+        exec("DELETE FROM watches WHERE task = ?", [atext(task)])?
         exec("DELETE FROM tasks WHERE task = ?", [atext(task)])?
         log("expire", jo([("task", jq(task))]))?
     }

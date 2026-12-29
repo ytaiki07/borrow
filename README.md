@@ -100,7 +100,7 @@ borrow push -m "use the new api"                    # ends both holds
 | `borrow status` | Changes since your version (M, A, D), whether the pointer has moved on, and what this working copy holds |
 | `borrow diff [<path>...]` | The changed lines |
 | `borrow pull` | Bring the working copy to the pointer's latest version. A text file changed both here and on the server is merged, and lines both changed keep the server's version; any other file changed on both sides gets the server's version. Your file is kept under `.borrow/rejected/` and pull says what to make again (see below) |
-| `borrow push [-m <message>] [--wait]` | Without `-m`, the message names the changed files. Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files, and integrate, in one step (`borrow: true`), so nothing is held while the contents upload; give the borrows back. Refused if another task holds them (with `--wait`, borrow first and wait). A refused push keeps what `borrow hold` holds |
+| `borrow push [-m <message>] [--wait] [--no-symbols] [--rewrite '<from> => <to>']...` | Without `-m`, the message names the changed files. Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files, and integrate, in one step (`borrow: true`), so nothing is held while the contents upload; give the borrows back. Refused if another task holds them (with `--wait`, borrow first and wait). Also refused when a push since your version changed a name your change uses or declares (`symbols: true`, see "Checking names"); `--no-symbols` skips that. `--rewrite` (any number of times) says the push is a refactoring made of these rewrites, which the server applies again on the latest version and to calls others write meanwhile; without it the server works them out from the diff (see "Checking names"). A refused push keeps what `borrow hold` holds |
 | `borrow hold <region>... [--read] [--wait] [--background]` | Borrow regions before editing and keep them. `--read` borrows `&` (others may still write; your `push` is refused with `dependency-changed` if they do). `--background` keeps them from a process in the background and returns once they are held, writing what it reports to `.borrow/hold.log` (Unix only). A `push` from the same working copy ends the hold; Ctrl-C gives them back at once |
 | `borrow release` | Give back everything this working copy holds, and stop a hold in the background |
 | `borrow restore <path>...` | Throw away local changes (new files are left alone) |
@@ -148,6 +148,37 @@ Locking has a bad name for many agents: when agents take whole files, they spend
 
 Each task took 2 seconds to edit and each agent did 4. Taking whole files falls to about 3x when work gathers in a few files, close to the 2–3x reported for Cursor's experiment with 20 agents. Taking lines before editing keeps most of the parallelism and throws away no work, because two agents rarely want the same lines; borrowing them only at `push` never waits but redoes the tasks whose lines someone changed first. With 0.3 s tasks the server's own time shows (one repository runs one message at a time): lines at `push` reached 10.6x and lines before editing 9.9x, against 6.5x and 3.4x for whole files. Borrowing the lines in the integration itself (`borrow: true`, what `borrow push` does) rather than in a message before it redoes a third fewer tasks (20 agents, 0.3 s tasks, averaged over 4 runs: 31 to 21 spread, 70 to 47 hot), since a clash is refused only once the change it clashed with is in, and the retry reads it. These are simulated agents with random, independent tasks: real agents choose what to change, and changes that conflict in meaning (an API changed in another file) still need checks or `hold --read`.
 
+`sim/semantic.sim.ts` measures what that leaves out: changes that no longer fit together. Each function declares a version of its parameters (`export function s3_7(a, v1) {`), and some of its lines call API functions with the parameters they expect. Most tasks rewrite two lines of a function to call API functions with the parameters the agent sees; the rest change an API function's parameters and every call to it, in every file (a refactoring). A call that names parameters its function no longer has is broken: the text merged cleanly, the code does not fit. 20 agents, 8 tasks of 0.3 s each, averaged over 3 runs, tasks spread over the 10 files:
+
+| How agents work | 10% of tasks refactor | 2% refactor |
+| --- | --- | --- |
+| Text merge, lines borrowed in the integration (`borrow push --no-symbols`) | 10.4x, 34.0 broken calls | 12.8x, 3.3 broken |
+| Lines held before editing (`borrow hold`) | 4.3x, 7.7 broken | 7.8x, 1.7 broken |
+| Everything merged, as a CRDT would (nothing refused) | 12.5x, 25.7 broken, and 12.7 edits interleaved on lines someone else changed | 14.3x, 2.3 broken, 6.0 interleaved |
+| Checked by names (`borrow push`) | 6.5x, none broken | 9.6x, none broken |
+| Checked by names, refactorings reserving the name they change (`watch` with `write: true`) | 8.6x, none broken | 10.3x, none broken |
+| Checked by names, refactorings sending their rewrites (`borrow push --rewrite`) | **11.2x, none broken** | **12.6x, none broken** |
+
+A plain `borrow push`, which leaves the server to work the rewrite out from the refactoring's diff, does as well as sending it: 11.2x and none broken (10%), 13.1x and none (2%), in runs where text merge gave 9.9x with 28.7 broken and 12.4x with 4.7.
+
+With half the tasks in 2 files: text merge 9.3x and 28.3 broken, rewrites 10.4x and none (10%); 11.5x and 1.7 broken against 10.6x and none (2%). Holding lines falls behind because a refactoring holds lines in every file and others wait for it, and `hold --read` on the files that declare what a change calls (2.1x, 288 tasks done over) is refused by any change to those files. Checking by names alone refuses the calls made at the same time as a refactoring, or the refactoring itself, and they are done again; reserving the name sends the short changes after the long one. Sending the rewrites refuses neither: the server applies the refactoring again on the latest version and to the calls made meanwhile, so fewer tasks are done over than with text merge (10.3 against 13.7) and none is broken.
+
+What it costs (`sim/cost.sim.ts`, the server's CPU time per integration on the tests' host; `sim/push.sim.ts` and `sim/memory.sim.ts` for the command), main against this:
+
+| | main | checked by names |
+| --- | --- | --- |
+| `borrow push` by 1 agent, by 10 at once | 11 ms, 76 ms | 10 ms, 77 ms |
+| 2 lines of a 2,000-line file | 9.2 ms | 9.6 ms |
+| 20 agents at once, 2 lines each | 18.1 ms | 16.6 ms |
+| 1 line of a 770 KiB file | 60 ms | 61 ms |
+| A tenth of the lines of a 770 KiB file | 13.4 s | 1.9 s |
+| Half the lines of a 195 KiB file | 4.9 s | 1.7 s |
+| From a base 500 versions old | 5.5 ms | 5.5 ms |
+| Server memory after all of these | 217 MiB | 214 MiB with a pause between the large diffs, 267 MiB without (garbage not yet collected) |
+| Command's memory, clone and push of 2,000 files | 11 MiB | 11 MiB |
+
+The large diffs are faster because a borrow of many line ranges of one file now reads, counts and diffs the file once rather than once per range. Footprints take about 200 bytes per version; `gc` drops those older than its grace period, and an integration checked by names from a base older than that is refused with `old-base`. The agents are still simulated, and a real refactoring also misses calls for other reasons, so tests stay needed; what the check removes is the breakage that comes only from working at the same time.
+
 ## API
 
 HTTP carries only file contents; everything else is messages on a WebSocket to the repository. You name yourself once when connecting; reading and writing contents needs no name.
@@ -186,6 +217,7 @@ A repository is created by its first `init`. On the connection you send JSON and
 | `cancel`        | agent   | `{ task, wait }`. Withdraw a waiting borrow                                                                                                |
 | `release`       | agent   | `{ task, pointer? }`. Give the borrows back                                                                                                |
 | `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` or `{ task, op, parts: [...], message? }` (into several pointers at once). `message` is a description of up to 4096 characters, kept in the new version. With `borrow: true`, it borrows what it changes first (see "Integrating") |
+| `watch`         | agent   | `{ task, pointer, base, names }`. Hear `symbol-changed` (`{ task, pointer, version, symbols }`) when an integration writes one of the names, until the task integrates into the pointer or gives its borrows back. Answers `{ watching, changed }`, where `changed` lists the versions after `base` that already wrote them. Holds nothing and refuses no one |
 | `withdraw`      | agent   | `{ task, op }`. Withdraw your own task's waiting integration (settled as `rejected` `withdrawn`; the borrows stay) |
 | `outcome`       | agent   | `{ task, op }`. What became of your integration `op`: its settled outcome, `queued` while it waits, or `404` `no-such-op` if the server never took it. The command asks this when a push's answer was lost |
 | `pending`       | checker | The waiting integrations, in order, and the checks each still lacks: for its trees now (`trees`, `needs`) and for the trees it will have once those before it go in (`ahead`, `needsAhead`) |
@@ -239,6 +271,29 @@ Rules for waiting:
 - A task can have one integration waiting; integrating with another `op` meanwhile is refused with `already-pending`
 - A resend with the same `op` answers the first outcome. `op`s are remembered per task, so one another task used is refused with `op-in-use`
 
+### Checking names
+
+Borrows keep two changes off the same lines; they do not notice when one change breaks what another relies on (a function's parameters changed in one file, a new call with the old ones added in another), and text merges, git's included, let both in. So every integration also gets a *footprint*, worked out by the server from the diff between its `base` and what it sends, with no help from the agent (`blood/server/footprint.blood`):
+
+- it **reads** the names used on the lines it adds;
+- it **writes** the names declared on the lines it adds or removes: a line that starts with `function`, `class`, `interface`, `type`, `enum`, `struct`, `trait`, `def`, `fn`, `func`, `const`, `let`, `var` and the like (after `export`, `pub`, `async` and other modifiers), or, indented, `def`, `fn`, `func` or `function` (methods). A dotted name (`fn Outcome.rejected`) declares its last part. A local `const` inside a body is not a declaration
+
+An integration sent with `symbols: true` (as `borrow push` does) is refused with `symbol-changed` when a version integrated into the pointer after its `base` wrote a name it reads or writes, or read a name it writes. This is the validation of optimistic concurrency control with read and write sets, on names rather than rows, and it is checked in both orders: a new call to `total` is refused if `total`'s declaration changed after your version, and changing `total`'s declaration is refused if a call to it was added after your version. The detail names the version and the names (`{ pointer, version, symbols }`), so the agent knows what to read again. The footprint of every integration is kept (`footprints`), with or without `symbols`, so that later ones can be checked against it.
+
+Names are matched as words, in any language, without parsing. A word that only looks like a name (a comment that mentions `total`) costs a retry; a declaration the rules do not recognize is not checked. Files that cannot be borrowed by lines (binary, over 1 MiB) add nothing. Changing only a function's body is not a change to its name.
+
+A refactoring can say what it does as literal rewrites, `rewrites: [{ from: "total(items)", to: "total(items, 0)" }]` (`borrow push --rewrite 'total(items) => total(items, 0)'`). The server then treats it as an operation it can apply again rather than a fixed set of lines, as operational transformation does for edits:
+
+- the lines of the refactoring that the rewrites alone make (each hunk's new lines are its old lines rewritten) are taken out of what it sends and made again on the pointer's version, so a call line someone changed meanwhile takes the rewrite instead of refusing the refactoring as `stale-base`;
+- the rewrites are applied to the files changed since its base, so calls in the old form added meanwhile take the new one;
+- a later integration from a base before the refactoring that clashes with it only on names its rewrites cover has the rewrites applied to what it changes, instead of being refused.
+
+A push that sends no rewrites gets them worked out from its own diff (unless it sends `infer: false`): for each name whose declaration it changes, if every call line of that name it changed has its call (the name and its brackets) changed into the same new form, that change is the rewrite (`total(items)` to `total(items, 0)`). Calls changed in different ways, or a declaration changed with no call, give no rewrite, and the push is checked as before. So an agent refactoring with an ordinary `borrow push` gets the same as `--rewrite`.
+
+A clash is settled this way only when, after rewriting, every use of the clashing names on the lines added meanwhile is in a new form (`to`) and no old form (`from`) is left; otherwise it is refused with `symbol-changed` as before. The lines the rewrites change are borrowed for the integration like the rest of it (`busy` if another task holds them). A rewrite whose `to` contains its `from` is refused (`bad-rewrite`), so applying rewrites always ends.
+
+`watch` lets an agent hear about such a change while it works rather than at `push`: it names the functions its change will call, and gets `symbol-changed` as soon as another integration writes one, so it can read again before it finishes.
+
 ### Freezes
 
 - While `sys:freeze` is set, integrations that touch the frozen regions are not refused but wait, in order, and run in order once it is lifted. Approved integrations (`approve`) and those outside the regions still go through during a freeze
@@ -248,6 +303,8 @@ Rules for waiting:
 ### Cleaning up
 
 `gc` deletes trees that no version and no waiting integration reaches, then deletes from the bucket the objects that no remaining tree and no waiting integration's changes point to. Objects stored less than `graceMs` ago (default `GC_GRACE_MS`, else 24 hours) are kept, to protect contents stored but not yet integrated.
+
+It also drops the footprints of versions integrated before the grace period (see "Checking names"), except those a waiting integration may still be checked against.
 
 Each repository runs `gc` by itself, by alarm, `GC_INTERVAL_MS` (1 day by default) after the last one. You can also send `gc` by hand.
 
@@ -303,6 +360,7 @@ A scope is fine too (`fix(cli): …`). The released command answers its version 
 - **Lean** (`proofs/Proofs/Region.lean`): `covers` is reflexive and transitive, `overlaps` is symmetric, two regions that contain the same path and the same line always overlap (non-overlapping `&mut` borrows never share a line), ancestors of overlapping regions overlap, and the line-number mapping never maps the inside of rewritten lines. `test/lean-conformance.test.ts` checks that the Blood implementation (WebAssembly) gives the same answers for every combination of 40 paths and 33 line-range regions, and for 2952 line-number mappings
 - **Lean** (`proofs/Proofs/Chunks.lean`): the chunk cuts join back into the original data, no chunk is empty or over the maximum, and none but the last is shorter than the minimum. `test/lean-conformance.test.ts` checks that the Blood implementation gives the same cuts in 112 cases: 8 size settings, 0–1000 bytes, before and after a one-byte change
 - **TLA+** (`spec/Store.tla`, `Store.cfg`): storing chunks and manifests, versions naming them, dropping them, the grace period passing and `gc`, as state transitions; checks that the manifests that versions and waiting integrations name, and their chunks, always remain, and that a stored manifest never lacks a chunk
+- **TLA+** (`spec/Names.tla`, `Names-*.cfg`): integrations checked by names, at the level of names: a program of declarations (with the version of their parameters) and call slots, body tasks that keep writing calls for ever, and refactors that change a name's parameters and its calls; text conflicts per line, footprints, `symbol-changed`, reservations and rewrites applied again on the latest version (lifted lines, others' rewrites on what a late change writes, refusal when an old form is left). Properties: every call fits its declaration (`Fits`), a body that integrates leaves its call (`BodyLands`), reservations are held only by refactors with work left, and every refactor eventually lands however often bodies integrate (`RefactorsLand`, under weak fairness). With reservations (1.0 million states) and with rewrites (4.1 million), with one refactor, and with two refactors of the same name, all hold. Two runs must fail, and do: a text merge lets a broken call in within 5 steps (`Names-text.cfg`), and checking names alone can refuse a refactoring for ever while bodies keep calling the name (`Names-names.cfg`). Rewrites worked out from the diff are the model's rewrites; the parsing of lines into names is not modelled
 - **TLA+** (`spec/Borrow.tla`): opening, borrowing, waiting, granting, withdrawing, giving back (per pointer and all), revoking for holding too long (per borrow), lease expiry, integrating, waiting integrations (one per task), approval, withdrawing an integration, freezing, unfreezing, moving a pointer and an approved move (of a frozen pointer), as state transitions
   - `Borrow.cfg` (2 tasks, 2 pointers, 1 cell) invariants: different tasks never hold `&mut` on the same cell of the same pointer at once; a task whose lease ran out holds and waits for nothing; the task of a waiting integration is alive; at most one waiting integration per task; waits for borrows have no cycle. Properties: only an integration by the task that held a cell, or a pointer move, changes a pointer's contents; a frozen pointer changes only by an approved integration or an approved move; freezing and unfreezing do not change borrows. With 2 cells the states run into the millions, too many to check locally
   - `Liveness.cfg` (2 tasks, 1 pointer, 2 cells): if freezes are eventually lifted and borrows held too long are eventually revoked, every waiting borrow eventually ends (granted, withdrawn or by lease expiry), and when granted, it grants exactly the region asked for
@@ -318,6 +376,7 @@ A scope is fine too (`fix(cli): …`). The released command answers its version 
 - An integration looks up each new object in the bucket once. On Workers' free plan, which allows 1,000 requests to Cloudflare services per invocation, a push of about 1,000 new files or more may be refused; the paid plan allows 10,000 by default
 - Blood is still pre-alpha and its syntax will change before 1.0. `blood/workspace.blood` pins version 0.0.23
 - A file up to 1 MiB that the command changed a little goes as a delta from the version it had (as git's packfiles keep most objects), when that is less than half its size; the server rebuilds it, checks it against its name and keeps chains at most 16 deep. On this repository's own history, 300 edits take 220 KiB as deltas instead of 1,243 KiB gzip-compressed whole. Reading a file kept as a delta reads its bases too. A version's tree (path to hash) is split into nodes of about 64 files, ended where a path's hash says (as a prolly tree is), so versions share the nodes they did not change: with 8,000 files, a version that changes one file adds 17 KB rather than 725 KB, and reading a version takes 14 ms (measured on the tests' host)
+- Checking by names reads declarations by their first words, in any language, without a parser: names that only look alike cost a retry (`--no-symbols` skips the check), declarations it does not recognize go unchecked, and names are not told apart by module. A change to a function's body is not checked, only to its declaration. Reservations (`watch` with `write: true`) last until the task integrates, gives its borrows back or loses its lease
 - Where two agents changed the same lines, `pull` keeps the server's lines and leaves the other edit to be made again by hand; it does not merge them itself. The command does not track symbolic links or paths the server does not accept (such as ones containing `#`)
 
 ## License
