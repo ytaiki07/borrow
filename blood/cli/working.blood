@@ -17,6 +17,7 @@ pub fn cmd_status(argv: [str]) -> u8
         .Some(v) => if v == w.state.version { " (up to date)" } else { " (the pointer is now at v$v; run borrow pull)" },
     }
     say("on ${w.state.pointer} at v${w.state.version}$behind")
+    if w.state.merging is .Some((p, n)) { say("merging $p (v$n): push to finish it, or `borrow restore .` and push nothing to drop it") }
     let ch = changes(w.state.files, scan.files)
     if ch.len() == 0 { say("nothing changed") }
     for c in ch {
@@ -168,14 +169,21 @@ pub fn cmd_pull(argv: [str]) -> u8
     w.save()?
     let merged_note = if moved.merged.len() > 0 { " (${moved.merged.len()} merged with your changes)" } else { "" }
     say("updated to v$version: ${moved.written + moved.merged.len()} written$merged_note, ${moved.removed} removed")
+    report_moved(w, moved, added, "the server")?
+}
+
+// What pull or merge did to files changed on both sides, line by line; 1 when something has to be
+// made again. `they` names the other side ("the server", "pointer feat").
+priv fn report_moved(w: Workdir, moved: Moved, added: Vec<str>, they: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let theirs = "$they's"
     let redo: u64 = 0
     for (p, lines) in moved.merged {
         if lines.len() == 0 {
-            say("  merged $p: your changes are on top of the server's")
+            say("  merged $p: your changes are on top of $they's")
             continue
         }
         redo += 1
-        say("  merged $p; where the server changed the same lines, its version was kept:")
+        say("  merged $p; where $they changed the same lines, its version was kept:")
         let text = w.read(p)? ?? []
         let spans = bcore.split_lines(text.view_of())
         // Your lines there, from the copy pull saved.
@@ -184,7 +192,7 @@ pub fn cmd_pull(argv: [str]) -> u8
         let hunks = bcore.hunks_of(text.view_of(), mine.view_of())
         for l in lines {
             if l.start == l.end {
-                say("    before line ${l.start + 1}: the server deleted lines you changed")
+                say("    before line ${l.start + 1}: $they deleted lines you changed")
             } else {
                 let shown: u64 = 0
                 for k in l.start..l.end {
@@ -219,13 +227,13 @@ pub fn cmd_pull(argv: [str]) -> u8
             let few: Vec<str> = []
             for a in added { if few.len() < 5 { few.push(a.clone()) } }
             let hint = if few.len() > 0 { " The server also added ${std.text.join(few, ", ")}; if the file moved, make your change there." } else { "" }
-            say("  $p was deleted on the server, so it is gone here too; your version is in .borrow/rejected/$p.$hint")
+            say("  $p was deleted on $they, so it is gone here too; your version is in .borrow/rejected/$p.$hint")
         } else if why == "you-deleted" {
-            say("  you deleted $p, but the server changed it, so it is back with their change; delete it again if you still mean to")
+            say("  you deleted $p, but $they changed it, so it is back with their change; delete it again if you still mean to")
         } else if why == "both-added" {
-            say("  $p was added here and on the server, so it has the server's version; yours is in .borrow/rejected/$p; put your content in again and push")
+            say("  $p was added here and on $they, so it has $they's version; yours is in .borrow/rejected/$p; put your content in again and push")
         } else {
-            say("  $p changed here and on the server and cannot be merged (binary or over 32 MiB), so it has the server's version; yours is in .borrow/rejected/$p; make your change again and push")
+            say("  $p changed here and on $they and cannot be merged (binary or over 32 MiB), so it has $they's version; yours is in .borrow/rejected/$p; make your change again and push")
         }
     }
     if redo > 0 { 1 } else { 0 }
@@ -465,9 +473,13 @@ pub fn cmd_push(argv: [str]) -> u8
         }
     }
     // Without -m, the version says which files it changed, so that `borrow log` reads well.
-    let message: Option<str> = if given is .Some(m) { .Some(m) } else {
+    let message: Option<str> = if given is .Some(m) { .Some(m) } else if w.state.merging is .Some((p, n)) { .Some("merge $p (v$n)") } else {
+        // .borrow-exec only follows other files' modes, so it is named last.
+        let ordered: Vec<str> = []
+        for c in ch { if c.path != EXEC_FILE { ordered.push(c.path.clone()) } }
+        for c in ch { if c.path == EXEC_FILE { ordered.push(c.path.clone()) } }
         let names: Vec<str> = []
-        for c in ch { if names.len() < 3 { names.push(c.path.clone()) } }
+        for c in ordered { if names.len() < 3 { names.push(c.clone()) } }
         let more = if ch.len() > 3 { " and ${ch.len() - 3} more" } else { "" }
         .Some("change ${std.text.join(names, ", ")}$more")
     }
@@ -519,6 +531,7 @@ pub fn cmd_push(argv: [str]) -> u8
     o.push("base", jnum(base))
     o.push("changes", edits.finish())
     if message is .Some(m) { o.push("message", jstr(m)) }
+    if w.state.merging is .Some((_p, n)) { o.push("merged", jnum(n)) }
     w.save_push(op, base)?
     let reply = s.send("integrate", move o)?
     let outcome = reply.body.clone()
@@ -573,6 +586,7 @@ priv fn finish_push(mut w: Workdir, r: Remote, mut s: Session, pointer: str, bas
     let moved = checkout(w, r, files, pushed, false)?
     w.state.version = version
     w.state.files = files
+    w.state.merging = .None
     w.save()?
     pushed.for_each { p, _h => w.drop_rejected(p) }
     if note != "" { say(note) }
@@ -927,6 +941,67 @@ pub fn cmd_log(argv: [str]) -> u8
         i = i + 1
     }
     0
+}
+
+// Brings another pointer's changes into this working copy, as local changes to push: a
+// three-way merge against the newest version both pointers share.
+pub fn cmd_merge(argv: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
+    fails { Fail } {
+    let a = parse_args(argv, [], [])?
+    if a.args.len() != 1 { fail usage("usage: borrow merge <pointer>") }
+    let w = Workdir.find(".")?
+    if changes(w.state.files, w.scan()?.files).len() > 0 { fail oops("the working copy has changes; push or restore them before merging") }
+    let other = a.args[0].clone()
+    if other == w.state.pointer { fail usage("you are on $other already") }
+    let r = Remote.of(w.state.url)?
+    let s = Session.open(r)?
+    defer Session.close(move s)
+    let theirs = pointer_version(mut s, other)?
+    // Versions are numbered upward from their parents (and from the versions they merged), so
+    // taking the newest unvisited version on either side first meets the newest one both have.
+    let ours_seen: Vec<u64> = []
+    let theirs_seen: Vec<u64> = []
+    let todo: Vec<(u64, bool)> = [(w.state.version, true), (theirs, false)]
+    let x: u64 = 0
+    let found = false
+    while todo.len() > 0 && !found {
+        let best = 0
+        for k in 1..todo.len() { if todo[k].0 > todo[best].0 { best = k } }
+        let (id, mine) = todo[best]
+        let rest: Vec<(u64, bool)> = []
+        for k in 0..todo.len() { if k != best { rest.push(todo[k]) } }
+        todo = rest
+        let here = if mine { ours_seen.contains(id) } else { theirs_seen.contains(id) }
+        if here { continue }
+        if mine { ours_seen.push(id) } else { theirs_seen.push(id) }
+        if (if mine { theirs_seen.contains(id) } else { ours_seen.contains(id) }) {
+            x = id
+            found = true
+            break
+        }
+        let o = std.json.object()
+        o.push("version", jnum(id))
+        let info = s.must("version", move o)?
+        if jint(info, "parent") is .Some(p) { todo.push((p, mine)) }
+        if jint(info, "merged") is .Some(p) { todo.push((p, mine)) }
+    }
+    if !found { fail oops("$other shares no version with ${w.state.pointer}") }
+    if x == theirs {
+        say("${w.state.pointer} already has everything on $other (v$theirs)")
+        return 0
+    }
+    let base = version_files(mut s, x)?
+    let files = version_files(mut s, theirs)?
+    let added: Vec<str> = []
+    files.for_each { k, _v => if !base.contains(k) { added.push(k.clone()) } }
+    let moved = checkout(w, r, files, base, true)?
+    say("merged $other (v$theirs, from v$x) into your working copy: ${moved.written + moved.merged.len()} written, ${moved.removed} removed")
+    w.state.merging = .Some((other.clone(), theirs))
+    w.save()?
+    let redo = report_moved(w, moved, added, "pointer $other")?
+    say("check the result, then `borrow push`; it records that $other v$theirs is merged")
+    redo
 }
 
 pub fn cmd_pointers(argv: [str]) -> u8

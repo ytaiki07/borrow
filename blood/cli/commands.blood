@@ -3,7 +3,7 @@ namespace bcli
 pub const VERSION: str = "0.1.0"
 
 // Each command: its name, how to call it, and what it does.
-pub const COMMANDS: [(str, str, str); 15] = [
+pub const COMMANDS: [(str, str, str); 16] = [
     ("init", "borrow init <repo-url> [-p <pointer>]", "create a repository from the current directory (as admin)"),
     ("clone", "borrow clone <repo-url> [<dir>] [-p <pointer>]", "download a pointer's version into a new working copy"),
     ("status", "borrow status", "show what changed here since the version you have"),
@@ -16,6 +16,7 @@ pub const COMMANDS: [(str, str, str); 15] = [
     ("log", "borrow log [-n <count>]", "show the versions of the pointer"),
     ("pointers", "borrow pointers", "list the pointers"),
     ("switch", "borrow switch [-c] <pointer>", "move a clean working copy to another pointer; -c creates the pointer at this working copy's version (as admin) and moves to it, keeping local changes"),
+    ("merge", "borrow merge <pointer>", "bring another pointer's changes into a clean working copy, merged with this pointer's, as local changes to push"),
     ("remote", "borrow remote [set-url <repo-url>]", "show or change the repository URL"),
     ("git-export", "borrow git-export [-m <message>] [--push <remote>/<branch>]", "commit the version this working copy is at to Git in the same directory (a read-only mirror: only forward from the last export) and tag it; --push sends it to a Git host"),
     ("verify", "borrow verify [--repair]", "check that the server still has every object its versions name; with --repair, send again the ones this working copy has"),
@@ -249,7 +250,7 @@ pub fn cmd_clone(argv: [str]) -> u8
     let (version, files) = fetch_pointer(r, pointer)?
     try { std.sys.Fs.make_dir_all(name)? } catch { e => fail io_fail(e) }
     let dir = try { std.sys.Fs.resolve(name)? } catch { e => fail io_fail(e) }
-    let w = Workdir.create(dir, State { url: r.address.url.clone(), pointer: pointer.clone(), version, files: std.OrderedMap.new<str, str>(), task: new_task()? })?
+    let w = Workdir.create(dir, State { url: r.address.url.clone(), pointer: pointer.clone(), version, files: std.OrderedMap.new<str, str>(), task: new_task()?, merging: .None })?
     let _ = checkout(w, r, files, std.OrderedMap.new<str, str>(), false)?
     let count = files.len()
     w.state.files = files
@@ -268,7 +269,7 @@ pub fn cmd_init(argv: [str]) -> u8
     let root = try { std.sys.Fs.resolve(".")? } catch { e => fail io_fail(e) }
     let inside = try { let _ = Workdir.find(root)?; true } catch { Fail { .. } => false }
     if inside { fail oops("this directory is already inside a borrow working copy") }
-    let w = Workdir.create(root, State { url: r.address.url.clone(), pointer: pointer.clone(), version: 0, files: std.OrderedMap.new<str, str>(), task: new_task()? })?
+    let w = Workdir.create(root, State { url: r.address.url.clone(), pointer: pointer.clone(), version: 0, files: std.OrderedMap.new<str, str>(), task: new_task()?, merging: .None })?
     let result: Result<(u64, std.OrderedMap<str, str>), Fail> = try {
         let scan = w.scan()?
         for sk in scan.skipped { warn("skipped $sk (not a regular file or not a path the server accepts)") }

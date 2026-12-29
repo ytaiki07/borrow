@@ -212,6 +212,22 @@ describe('integrating', () => {
     expect(await repo.version()).toBe(base)
   })
 
+  test('a push can record the version of another pointer it merges, which must exist', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
+    const changes = { 'a.txt': await repo.put('b\n') }
+    for (const [merged, reason] of [[0, 'bad-merged'], ['1', 'bad-merged'], [999, 'no-such-version']] as const) {
+      const r = await repo.send('a1', 'integrate', { task: 't1', op: crypto.randomUUID(), pointer: 'main', base, changes, merged })
+      expect(r.body.reason).toBe(reason)
+    }
+    const r = await repo.send('a1', 'integrate', { task: 't1', op: crypto.randomUUID(), pointer: 'main', base, changes, merged: base })
+    expect(r.body.status).toBe('integrated')
+    expect((await repo.send('admin', 'version', { version: r.body.versions.main })).body.merged).toBe(base)
+    expect((await repo.send('admin', 'version', { version: base })).body.merged).toBeNull()
+  })
+
   test('a change outside the borrowed lines is refused', async () => {
     const repo = await Repo.create({ 'a.txt': lines(5) })
     const base = await repo.version()

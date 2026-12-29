@@ -11,6 +11,8 @@ pub struct State {
     version: u64,
     files: std.OrderedMap<str, str>,
     task: str,
+    // After `borrow merge`, the pointer and version brought in, until the next push records them.
+    merging: Option<(str, u64)>,
 }
 
 pub struct Workdir {
@@ -32,7 +34,8 @@ priv fn state_of(v: std.json.Value) -> Option<State> {
     let .Some(version) = jint(v, "version") else { return .None }
     let .Some(task) = jtext(v, "task") else { return .None }
     let .Some(files) = jget(v, "files") else { return .None }
-    .Some(State { url, pointer, version, files: jfiles(files), task })
+    let merging: Option<(str, u64)> = if jtext(v, "merging") is .Some(p) { if jint(v, "merging_version") is .Some(n) { .Some((p, n)) } else { .None } } else { .None }
+    .Some(State { url, pointer, version, files: jfiles(files), task, merging })
 }
 
 pub fn Workdir.find(from: str) -> Workdir needs { std.sys.Fs } fails { Fail } {
@@ -66,6 +69,10 @@ pub fn Workdir.save(w: Workdir) needs { std.sys.Fs } fails { Fail } {
     o.push("version", jnum(w.state.version))
     o.push("files", jobject_of_files(w.state.files))
     o.push("task", jstr(w.state.task))
+    if w.state.merging is .Some((p, n)) {
+        o.push("merging", jstr(p))
+        o.push("merging_version", jnum(n))
+    }
     let text = std.json.format_pretty(jtext_of(o.finish())) ?? ""
     text.push("\n")
     let p = state_path(w.root)
@@ -581,7 +588,14 @@ pub fn Workdir.scan(w: Workdir) -> Scan needs { std.sys.Fs } fails { Fail } {
     for p in exec { want.push_bytes(std.bytes.of_str(p).view_of()); want.push_byte('\n') }
     let wanted = std.bytes.Bytes.into_vec(move want)
     let differs = if had is .Some(h) { h != wanted } else { exec.len() > 0 }
-    if differs {
+    if exec.len() == 0 && had.is_some() {
+        // No executable files left: the list goes away rather than stay as an empty file.
+        try { std.sys.Fs.remove("${w.root}/$EXEC_FILE")? } catch { _ => {} }
+        let kept: Vec<(str, str)> = []
+        for f in move found { if f.0 != EXEC_FILE { kept.push(f) } }
+        found = kept
+        seen.remove(EXEC_FILE)
+    } else if differs {
         write_file("${w.root}/$EXEC_FILE", wanted.view_of())?
         let id = bcore.file_id(wanted.view_of())
         let kept: Vec<(str, str)> = []

@@ -107,6 +107,7 @@ borrow push -m "use the new api"                    # ends both holds
 | `borrow log [-n <count>]` | The pointer's versions, newest first (`*` marks yours) |
 | `borrow pointers` | List the pointers |
 | `borrow switch [-c] <pointer>` | Move a working copy with no changes to another pointer's version. `-c` creates the pointer at this working copy's version (sent as `admin`) and moves to it, keeping local changes, like `git switch -c` |
+| `borrow merge <pointer>` | Bring another pointer's changes into a working copy with no changes: a three-way merge against the newest version both share, left as local changes. The next push records the merge, so merging again brings only what is new |
 | `borrow remote [set-url <url>]` | Show or change the repository URL |
 | `borrow git-export [-m <message>] [--push <remote>/<branch>]` | Commit the version this working copy is at to Git in the same directory and tag it `borrow/<pointer>/v<N>`; `--push` sends both to a Git host (see "Working with Git") |
 | `borrow verify [--repair]` | Check that the bucket still has every object and chunk the server's versions name (sent as `admin`). With `--repair`, send the missing ones again from the local copies of objects or the working copy's files |
