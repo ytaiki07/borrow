@@ -293,7 +293,7 @@ priv fn set_of(v: [str]) -> std.Map<str, bool> {
 }
 
 // Rewrites: a refactoring described as literal text replacements (`{ from: "total(items)", to:
-// "total(items, 0)" }`). An integration that carries them is a change other changes can be moved
+// "total(items, 0)" }`), applied only where `from` stands as a use of its name (see form_at). An integration that carries them is a change other changes can be moved
 // across: when a change made at the same time uses a name the refactoring changed, the server
 // applies the refactoring's rewrites to it instead of refusing it, as operational transformation
 // does for edits, here for one refactoring at a time.
@@ -341,6 +341,59 @@ pub fn parse_rewrites(v: Option<std.json.Value>) -> Vec<Rewrite> fails { Refusal
         }
     }
     out
+}
+
+// Whether the form `f` (a rewrite's `from` or `to`) stands at `i` in `t` as a use of the name it
+// starts with: not inside a longer name (`subtotal(` for `total(`) and not as a member of another
+// object (`cart.total(`, `p->total(`, `M::total(`), which footprints still count as reading the
+// name, so such a clash is refused rather than rewritten. A form that ends in a name may not run
+// on into a longer one either.
+priv fn form_at(t: [u8], i: u64, f: [u8]) -> bool {
+    let n = f.len()
+    if n == 0 || i + n > t.len() || t[i] != f[0] { return false }
+    if !std.bytes.eq(t[i..i + n], f) { return false }
+    if is_part(f[0]) && i > 0 {
+        let p = t[i - 1]
+        if is_part(p) || p == '.' { return false }
+        if i > 1 && ((p == '>' && t[i - 2] == '-') || (p == ':' && t[i - 2] == ':')) { return false }
+    }
+    if is_part(f[n - 1]) && i + n < t.len() && is_part(t[i + n]) { return false }
+    true
+}
+
+// Whether `text` holds the form `f` where form_at takes it as a use.
+priv fn has_form(text: str, f: str) -> bool {
+    let t = std.bytes.of_str(text)
+    let fb = std.bytes.of_str(f)
+    let i: u64 = 0
+    while i + fb.len() <= t.len() {
+        if form_at(t.view_of(), i, fb.view_of()) { return true }
+        i = i + 1
+    }
+    false
+}
+
+// `text` with each use of `r.from` (as form_at takes it) replaced by `r.to`. A plain text
+// replacement would also change `subtotal(items)` and `cart.total(items)` for `total(items)`.
+priv fn apply_rewrite(text: str, r: Rewrite) -> str {
+    let t = std.bytes.of_str(text)
+    let fb = std.bytes.of_str(r.from)
+    let tb = std.bytes.of_str(r.to)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let changed = false
+    while i < t.len() {
+        if form_at(t.view_of(), i, fb.view_of()) {
+            for k in 0..tb.len() { out.push(tb[k]) }
+            i = i + fb.len()
+            changed = true
+        } else {
+            out.push(t[i])
+            i = i + 1
+        }
+    }
+    if !changed { return text.clone() }
+    std.text.from_utf8_slice(out.view_of()) ?? text.clone()
 }
 
 priv fn covers_name(rs: [Rewrite], name: str) -> bool {
@@ -397,7 +450,7 @@ priv fn uses_covered(line: [u8], names: std.Map<str, bool>, rs: [Rewrite]) -> bo
         let n = tb.len()
         let i: u64 = 0
         while n > 0 && i + n <= line.len() {
-            if std.bytes.eq(line[i..i + n], tb.view_of()) { spans.push((i, i + n)) }
+            if form_at(line, i, tb.view_of()) { spans.push((i, i + n)) }
             i = i + 1
         }
     }
@@ -439,9 +492,9 @@ priv fn rewrite_files(mut pl: Plan, paths: [str], rs: [Rewrite], against: Files,
         let .Some(data) = text_of(.Some(h.clone()))? else { continue }
         let text = std.text.from_utf8_slice(data.view_of()) ?? ""
         let out = text.clone()
-        for r in rs { out = std.text.replace(out, r.from, r.to) }
+        for r in rs { out = apply_rewrite(out, r) }
         for r in rs {
-            if out.contains(r.from) { return false }
+            if has_form(out, r.from) { return false }
         }
         let ob = std.bytes.of_str(out)
         let before = text_of(against.get(p))?
@@ -659,7 +712,7 @@ pub fn tell_watchers(task: str, pointer: str, version: i64, writes: [str], ws: [
 
 priv fn apply_all(text: str, rs: [Rewrite]) -> str {
     let out = text.clone()
-    for r in rs { out = std.text.replace(out, r.from, r.to) }
+    for r in rs { out = apply_rewrite(out, r) }
     out
 }
 
