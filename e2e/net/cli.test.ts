@@ -109,6 +109,52 @@ describe('cloning and pulling', () => {
     expect(again.output).toContain('creating main refused: a pointer with that name already exists')
   })
 
+  test('merge brings another pointer\'s changes in, and a second merge brings only what is new', async () => {
+    const repo = await Repo.create({ 'f.txt': 'a\nb\nc\nd\n', 'run.sh': '#!/bin/sh\n' })
+    const feat = await cloned(repo, 'a1')
+    await ok(feat, ['switch', '-c', 'feat'], 'a1')
+    await writeFile(join(feat, 'f.txt'), 'a\nb\nc\nd\nfeat1\n')
+    await ok(feat, ['push'], 'a1')
+    const main = await cloned(repo, 'a2')
+    await writeFile(join(main, 'f.txt'), 'main0\na\nb\nc\nd\n')
+    await ok(main, ['push'], 'a2')
+    expect(await ok(main, ['merge', 'feat'], 'a2')).toContain('merged feat (v2, from v1) into your working copy')
+    expect(await ok(main, ['status'], 'a2')).toContain('merging feat (v2)')
+    expect(await ok(main, ['restore', '.'], 'a2')).toContain('nothing is left of the merge of feat')
+    expect(await ok(main, ['status'], 'a2')).not.toContain('merging')
+    await ok(main, ['merge', 'feat'], 'a2')
+    await ok(main, ['push'], 'a2')
+    expect(await repo.file('f.txt')).toBe('main0\na\nb\nc\nd\nfeat1\n')
+    expect(await ok(main, ['log', '-n', '1'], 'a2')).toContain('merge feat (v2)')
+    expect(await ok(main, ['merge', 'feat'], 'a2')).toContain('main already has everything on feat (v2)')
+    await writeFile(join(feat, 'f.txt'), 'a\nb\nc\nd\nfeat1\nfeat2\n')
+    await ok(feat, ['push'], 'a1')
+    await ok(main, ['merge', 'feat'], 'a2')
+    await ok(main, ['push'], 'a2')
+    expect(await repo.file('f.txt')).toBe('main0\na\nb\nc\nd\nfeat1\nfeat2\n')
+  })
+
+  test('with no executable file left, .borrow-exec goes away', async () => {
+    const src = await dir()
+    await writeFile(join(src, 'run.sh'), '#!/bin/sh\n')
+    await chmod(join(src, 'run.sh'), 0o755)
+    const repo = new Repo()
+    await ok(src, ['init', url(repo)], 'admin')
+    await chmod(join(src, 'run.sh'), 0o644)
+    expect(await ok(src, ['status'], 'admin')).toContain('D .borrow-exec')
+    expect(await ok(src, ['push'], 'admin')).toContain('pushed 1 file(s)')
+    expect(await repo.file('.borrow-exec')).toBeUndefined()
+    expect(await repo.send('admin', 'version', { version: await repo.version() }).then((r) => r.body.message)).toBe('change .borrow-exec')
+  })
+
+  test('clone says plainly when there is no repository at the URL, or no such pointer', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const none = await cli(await dir(), ['clone', url(new Repo()), 'x'], as('a1'))
+    expect(none.output).toContain('yet; check the URL, or make one there with `borrow init`')
+    const wrong = await cli(await dir(), ['clone', url(repo), 'x', '-p', 'dev'], as('a1'))
+    expect(wrong.output).toMatch(/has no pointer dev; it has main/)
+  })
+
   test('refusals read as words, with no raw JSON', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const wc = await cloned(repo)
@@ -276,6 +322,19 @@ describe('pushing', () => {
     await ok(one, ['pull'], 'a1')
     await ok(one, ['push'], 'a1')
     expect(await repo.file('use.txt')).toBe('calls v1 more\n')
+  })
+
+  test('a hold refused because someone else holds the lines says to wait with the hold, not with push', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(6) })
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    await ok(one, ['hold', '--background', 'a.txt#L1-3'], 'a1')
+    const r = await cli(two, ['hold', 'a.txt#L2-2'], as('a2'))
+    expect(r.code).toBe(1)
+    expect(r.output).toContain('someone else holds what you asked for')
+    expect(r.output).toContain('run `borrow hold --wait a.txt#L2-2`')
+    expect(r.output).not.toContain('push --wait')
+    await ok(one, ['release'], 'a1')
   })
 
   test('two holders that each push into what the other holds: the second hears it would deadlock and what to do', async () => {

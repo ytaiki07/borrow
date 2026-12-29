@@ -12,7 +12,7 @@ pub fn schema() -> Vec<str> {
     [
         "CREATE TABLE IF NOT EXISTS trees (hash TEXT PRIMARY KEY, files TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS tree_nodes (hash TEXT PRIMARY KEY, files TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER, tree TEXT NOT NULL, task TEXT, agent TEXT, at INTEGER NOT NULL, message TEXT)",
+        "CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER, tree TEXT NOT NULL, task TEXT, agent TEXT, at INTEGER NOT NULL, message TEXT, merged INTEGER)",
         "CREATE TABLE IF NOT EXISTS pointers (name TEXT PRIMARY KEY, version INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS tags (pointer TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (pointer, tag))",
         "CREATE TABLE IF NOT EXISTS freezes (pointer TEXT PRIMARY KEY, paths TEXT NOT NULL, borrow TEXT NOT NULL, until INTEGER, since INTEGER NOT NULL)",
@@ -43,7 +43,7 @@ priv fn tables() -> Vec<str> {
 // run, in order, in the same attempt (so it happens whole or not at all). A database whose
 // version is newer than SCHEMA was written by a newer borrow; this one refuses it rather than
 // guess at tables it does not know.
-pub const SCHEMA: i64 = 5
+pub const SCHEMA: i64 = 6
 
 priv fn column_exists(table: str, column: str) -> bool needs { bhost.Host } fails { Broken } {
     exists("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [atext(table), atext(column)])?
@@ -77,6 +77,11 @@ priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
     if version == 5 {
         // Tasks gained when they last did something other than heartbeats (CONTENDED_IDLE_MS).
         if !column_exists("tasks", "active_at")? { exec("ALTER TABLE tasks ADD COLUMN active_at INTEGER NOT NULL DEFAULT 0", [])? }
+        return
+    }
+    if version == 6 {
+        // Versions gained the version of another pointer they merged (`borrow merge`).
+        if !column_exists("versions", "merged")? { exec("ALTER TABLE versions ADD COLUMN merged INTEGER", [])? }
         return
     }
     fail Broken { message: "no migration to schema $version" }

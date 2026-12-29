@@ -32,6 +32,8 @@ pub struct Part {
     // path -> hash, or null for a deleted file
     changes: Dict,
     message: Option<str>,
+    // The version of another pointer this one brings in (`borrow merge`), recorded on the new version.
+    merged: Option<i64>,
 }
 
 pub fn Part.to_json(p: Part) -> str {
@@ -39,11 +41,10 @@ pub fn Part.to_json(p: Part) -> str {
     for i in 0..p.changes.len() {
         changes.push((p.changes.keys[i].clone(), jopt_q(as_str(.Some(p.changes.values[i].clone())))))
     }
-    if p.message is .Some(m) {
-        jo([("pointer", jq(p.pointer)), ("base", ji(p.base)), ("changes", jo(changes.view_of())), ("message", jq(m))])
-    } else {
-        jo([("pointer", jq(p.pointer)), ("base", ji(p.base)), ("changes", jo(changes.view_of()))])
-    }
+    let fields: Vec<(str, str)> = [("pointer", jq(p.pointer)), ("base", ji(p.base)), ("changes", jo(changes.view_of()))]
+    if p.message is .Some(m) { fields.push(("message", jq(m))) }
+    if p.merged is .Some(v) { fields.push(("merged", ji(v))) }
+    jo(fields.view_of())
 }
 
 pub fn parts_json(parts: [Part]) -> str {
@@ -63,6 +64,7 @@ pub fn parse_parts(text: str) -> Vec<Part> {
                 base: as_int(field(o, "base")) ?? 0,
                 changes: Dict.from_value(field(o, "changes") ?? .Null),
                 message: as_str(field(o, "message")),
+                merged: as_int(field(o, "merged")),
             })
         }
     }
@@ -88,6 +90,13 @@ priv fn parse_message_parts(body: std.json.Value) -> Vec<Part> fails { Refusal }
     } else {
         .None
     }
+    let merged: Option<i64> = if field(body, "merged") is .Some(m) {
+        let .Some(v) = as_int(.Some(m)) else { fail refuse(400, "bad-merged") }
+        if v < 1 { fail refuse(400, "bad-merged") }
+        .Some(v)
+    } else {
+        .None
+    }
     let seen: Vec<str> = []
     let out: Vec<Part> = []
     for p in raw {
@@ -108,7 +117,7 @@ priv fn parse_message_parts(body: std.json.Value) -> Vec<Part> fails { Refusal }
         }
         let base = req_int(field(p, "base"), "base")?
         let m: Option<str> = if message is .Some(t) { if t == "" { .None } else { .Some(t.clone()) } } else { .None }
-        out.push(Part { pointer, base, changes, message: m })
+        out.push(Part { pointer, base, changes, message: m, merged })
     }
     out
 }
@@ -145,6 +154,11 @@ pub fn integrate(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> Out
     }
     touch(c, caller, task)?
     let parts = parse_message_parts(body)?
+    for p in parts {
+        if p.merged is .Some(v) {
+            if !exists("SELECT 1 FROM versions WHERE id = ?", [aint(v)])? { fail refuse_with(404, "no-such-version", jo([("version", ji(v))])) }
+        }
+    }
     let outcome = attempt(op, task, caller.name, parts.view_of(), false)?
     if outcome.status == "queued" {
         look_ahead()?
@@ -228,14 +242,15 @@ pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) ->
         if state.missing.len() > 0 { return enqueue(op, task, agent, parts, "checks", trees_json)? }
     }
     let message: Option<str> = if parts.len() > 0 { parts[0].message.clone() } else { .None }
+    let merged: Option<i64> = if parts.len() > 0 { parts[0].merged } else { .None }
     let remaps: Vec<Vec<Remap>> = []
     for pl in plans { remaps.push(remap_plan(pl.pointer, pl.changed.view_of(), .Some(task.clone()))?) }
     let versions = Dict.new()
     for i in 0..plans.len() {
         let pl = plans[i].clone_plan()
         exec(
-            "INSERT INTO versions (parent, tree, task, agent, at, message) VALUES (?, ?, ?, ?, ?, ?)",
-            [aint(pl.from), atext(pl.tree), atext(task), atext(agent), aint(now()), aopt_text(message)],
+            "INSERT INTO versions (parent, tree, task, agent, at, message, merged) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [aint(pl.from), atext(pl.tree), atext(task), atext(agent), aint(now()), aopt_text(message), aopt_int(merged)],
         )?
         let id = last_id()?
         exec("UPDATE pointers SET version = ? WHERE name = ?", [aint(id), atext(pl.pointer)])?

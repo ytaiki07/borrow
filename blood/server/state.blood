@@ -352,6 +352,7 @@ pub fn version_json(id: i64) -> str needs { bhost.Host } fails { Refusal, Broken
         ("agent", jopt_q(v.opt_text("agent"))),
         ("at", ji(v.int("at"))),
         ("message", jopt_q(v.opt_text("message"))),
+        ("merged", jopt_i(v.opt_int("merged"))),
         ("files", tree_files(tree)?.to_json()),
     ])
 }
