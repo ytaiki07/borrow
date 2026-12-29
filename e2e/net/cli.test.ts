@@ -337,6 +337,25 @@ describe('pushing', () => {
     await ok(one, ['release'], 'a1')
   })
 
+  test('push --wait that waited while the pointer moved goes through without telling you to pull', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(6) })
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    await ok(one, ['hold', '--background', 'a.txt#L1-2'], 'a1')
+    await writeFile(join(one, 'a.txt'), lines(6).replace('line 1', 'one'))
+    await writeFile(join(two, 'a.txt'), lines(6).replace('line 2', 'two'))
+    const second = spawn(cliPath(), ['push', '--wait'], { cwd: two, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a2') } })
+    let said = ''
+    second.stderr.on('data', (d) => (said += d))
+    second.stdout.on('data', (d) => (said += d))
+    for (let i = 0; i < 50 && !said.includes('waiting for'); i++) await new Promise((r) => setTimeout(r, 100))
+    await ok(one, ['push'], 'a1')
+    const code = await new Promise<number | null>((done) => second.on('exit', done))
+    expect(code).toBe(0)
+    expect(said).not.toContain('before editing what you hold')
+    expect(await repo.file('a.txt')).toBe(lines(6).replace('line 1', 'one').replace('line 2', 'two'))
+  })
+
   test('two holders that each push into what the other holds: the second hears it would deadlock and what to do', async () => {
     const repo = await Repo.create({ 'a.txt': lines(6) })
     const one = await cloned(repo, 'a1')
