@@ -182,7 +182,7 @@ A repository is created by its first `init`. On the connection you send JSON and
 | `open`          | agent   | `{ task }` opens a task (takes a lease)                                                                                                    |
 | `task`          | agent   | `{ task }`. Borrows held, borrows waiting, integrations waiting                                                                            |
 | `heartbeat`     | agent   | `{ task }`. Extends the lease. Borrowing, integrating and releasing extend it too                                                          |
-| `borrow`        | agent   | `{ task, targets: [{ pointer \| tag, region, base? }], kind?: 'mut' \| 'shared', wait? }`. All or nothing. With `wait: true`, wait until free (`202`) |
+| `borrow`        | agent   | `{ task, targets: [{ pointer \| tag, region, base? }], kind?: 'mut' \| 'shared', wait? }`. All or nothing. With `wait: true`, wait until free (`202`). Answers the task's borrows and `at`: for each pointer, the version it was granted on and each borrowed path's hash there (`{ main: { version, files: { path: hash \| null } } }`, null for a directory or a file not there yet), so the agent can read what to edit without asking for the pointer and the version again |
 | `cancel`        | agent   | `{ task, wait }`. Withdraw a waiting borrow                                                                                                |
 | `release`       | agent   | `{ task, pointer? }`. Give the borrows back                                                                                                |
 | `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` or `{ task, op, parts: [...], message? }` (into several pointers at once). `message` is a description of up to 4096 characters, kept in the new version. With `borrow: true`, it borrows what it changes first (see "Integrating") |
@@ -209,7 +209,7 @@ An agent keeps its connection open once its task is open, and sends heartbeats, 
 
 Notices (with `event` instead of `type`):
 
-- `granted`: a waiting borrow was granted (`borrows` lists what is now held)
+- `granted`: a waiting borrow was granted (`borrows` lists what is now held, and `at` what it was granted on, as `borrow` answers)
 - `refused`: a waiting borrow can no longer be granted, for instance because the lines it asked for were rewritten (`stale-base`)
 - `contended`: someone else wants a borrow you hold, sent when they start waiting for it or are refused as `busy`. `{ task, pointer, region, waiting, since, until, in }`, where `waiting` counts the waits it holds up and `since` is when the oldest of them began. With `CONTENDED_IDLE_MS` set and a wait held up, `until` is when the borrow is taken back if the task does nothing but heartbeats, and `in` is how long that is from now (milliseconds). An agent that holds lines while it thinks can push early or release. The `task` message answers the same for each of the task's borrows under `contended`, and `borrow status` shows it
 - `changed`: something read with `&` changed

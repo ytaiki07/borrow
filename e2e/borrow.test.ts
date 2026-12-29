@@ -43,6 +43,19 @@ describe('borrowing lines and integrating', () => {
     expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L4-5' }])).status).toBe(200)
   })
 
+  test('a borrow answers the version it was granted on and the hash there of each path it takes', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(3), 'src/b.txt': 'b\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    const r = await repo.borrow('a1', 't1', [
+      { pointer: 'main', region: 'a.txt#L1-2' },
+      { pointer: 'main', region: 'a.txt#L3-3' },
+      { pointer: 'main', region: 'src' },
+      { pointer: 'main', region: 'new.txt' },
+    ])
+    expect(r.body.at).toEqual({ main: { version: base, files: { 'a.txt': await repo.put(lines(3)), src: null, 'new.txt': null } } })
+  })
+
   test('a task can borrow from an old base when the lines it wants did not change since', async () => {
     const repo = await Repo.create({ 'a.txt': lines(6) })
     const base = await repo.version()

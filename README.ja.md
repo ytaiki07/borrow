@@ -182,7 +182,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 | `open`          | agent   | `{ task }` でタスクを開く（リースを取る）                                                                                                  |
 | `task`          | agent   | `{ task }`。持っている借用・待っている借用・待っている統合                                                                                 |
 | `heartbeat`     | agent   | `{ task }`。リースを延ばす。借用・統合・返却でも延びる                                                                                     |
-| `borrow`        | agent   | `{ task, targets: [{ pointer \| tag, region, base? }], kind?: 'mut' \| 'shared', wait? }`。全部取るか何も取らない。`wait: true` なら空くまで待つ（`202`） |
+| `borrow`        | agent   | `{ task, targets: [{ pointer \| tag, region, base? }], kind?: 'mut' \| 'shared', wait? }`。全部取るか何も取らない。`wait: true` なら空くまで待つ（`202`）。タスクの借用と `at` を返す。`at` はポインターごとに、借りたときの版と、そこでの借りた各パスのハッシュ（`{ main: { version, files: { path: hash \| null } } }`、ディレクトリやまだないファイルは null）で、エージェントはポインターと版を聞き直さずに、編集するものを読める |
 | `cancel`        | agent   | `{ task, wait }`。待っている借用を取り下げる                                                                                               |
 | `release`       | agent   | `{ task, pointer? }` の借用を返す                                                                                                          |
 | `integrate`     | agent   | `{ task, op, pointer, base, changes: { path: hash \| null }, message? }` か `{ task, op, parts: [...], message? }`（複数のポインターに 1 度に入れる）。`message` は 4096 文字までの説明で、新しい版に残る。`borrow: true` なら、変えるものを先に借りる（「統合」を参照） |
@@ -209,7 +209,7 @@ HTTP で受けるのはファイルの中身だけで、それ以外はすべて
 
 届く通知（`type` の代わりに `event` を持つ）：
 
-- `granted`：待っていた借用が取れた（`borrows` に今持っている借用）
+- `granted`：待っていた借用が取れた（`borrows` に今持っている借用、`at` に取れたときの版とハッシュ。`borrow` の返事と同じ）
 - `refused`：待っている間に、借りようとした行が書き換えられた（`stale-base`）などで、取れなくなった
 - `contended`：持っている借用をほかの人が欲しがっている。相手が待ち始めたときと、`busy` で断られたときに届く。`{ task, pointer, region, waiting, since, until, in }` で、`waiting` はこの借用が止めている待ちの数、`since` はそのうち最も古い待ちが始まった時刻。`CONTENDED_IDLE_MS` を設定していて待ちを止めているときは、`until` にタスクがハートビートしか送らなければ取り上げる時刻、`in` に今からの長さ（ミリ秒）が入る。考えている間も行を持っているエージェントは、早めに push するか返すかを選べる。`task` メッセージも、タスクの借用ごとに同じものを `contended` に入れて返し、`borrow status` はそれを表示する
 - `changed`：`&` で読んだものが変わった
