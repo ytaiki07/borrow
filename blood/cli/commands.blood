@@ -3,15 +3,13 @@ namespace bcli
 pub const VERSION: str = "0.1.0"
 
 // Each command: its name, how to call it, and what it does.
-pub const COMMANDS: [(str, str, str); 16] = [
+pub const COMMANDS: [(str, str, str); 14] = [
     ("init", "borrow init <repo-url> [-p <pointer>]", "create a repository from the current directory (as admin)"),
     ("clone", "borrow clone <repo-url> [<dir>] [-p <pointer>]", "download a pointer's version into a new working copy"),
     ("status", "borrow status", "show what changed here since the version you have"),
     ("diff", "borrow diff [<path>...]", "show the changed lines"),
     ("pull", "borrow pull", "bring the working copy up to the pointer's latest version"),
-    ("push", "borrow push [-m <message>] [--wait] [--no-symbols] [--rewrite '<from> => <to>']...", "borrow exactly what you changed, integrate it, and update; refused if someone changed a name it uses or declares since your version (--no-symbols skips that); --rewrite describes a refactoring, which the server then applies to calls others write meanwhile; with --wait, wait for borrows others hold"),
-    ("hold", "borrow hold <region>... [--read] [--wait] [--background]", "borrow regions (path or path#L10-20) before editing them and keep them until pushed; --read borrows them only to read, so a push is refused if someone changes them first; --background returns at once and keeps them in the background"),
-    ("release", "borrow release", "give back everything this working copy holds"),
+    ("push", "borrow push [-m <message>] [--no-symbols] [--rewrite '<from> => <to>']...", "integrate what you changed and update; refused if someone changed the same lines, or a name it uses or declares, since your version (--no-symbols skips the names); --rewrite describes a refactoring, which the server then applies to calls others write meanwhile (without it, the server works the rewrite out from the change)"),
     ("restore", "borrow restore <path>...", "throw away local changes under these paths"),
     ("log", "borrow log [-n <count>]", "show the versions of the pointer"),
     ("pointers", "borrow pointers", "list the pointers"),

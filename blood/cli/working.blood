@@ -25,44 +25,6 @@ pub fn cmd_status(argv: [str]) -> u8
         say("  $mark ${c.path}")
     }
     for s in scan.skipped { say("  ! $s (cannot be tracked)") }
-    // What this working copy holds or waits for (by `hold`), when the server can say.
-    let held: Vec<str> = try {
-        let r = Remote.of(w.state.url)?
-        let s = Session.open(r)?
-        defer Session.close(move s)
-        let o = std.json.object()
-        o.push("task", jstr(w.state.task))
-        let reply = s.send("task", move o)?
-        let out: Vec<str> = []
-        if reply.status == 200 {
-            if jget(reply.body, "borrows") is .Some(.List { items }) {
-                for k in 0..items.len() {
-                    let b = items.get(k)
-                    let how = if jtext(b, "kind") == .Some("shared") { "reading" } else { "holding" }
-                    let reg = jtext(b, "region") ?? "?"
-                    let ptr = jtext(b, "pointer") ?? "?"
-                    let note = ""
-                    if jget(reply.body, "contended") is .Some(.List { items: cs }) {
-                        for j in 0..cs.len() {
-                            let c = cs.get(j)
-                            if jtext(c, "region") == .Some(reg.clone()) && jtext(c, "pointer") == .Some(ptr.clone()) {
-                                let n = jint(c, "waiting") ?? 0
-                                note = " (${if n == 1 { "a task waits" } else { "$n tasks wait" }} for it"
-                                if jint(c, "in") is .Some(ms) { note.push("; taken back in ${seconds(ms)} unless this working copy pushes, borrows or releases") }
-                                note.push(")")
-                            }
-                        }
-                    }
-                    out.push("$how $reg on $ptr$note")
-                }
-            }
-            if jget(reply.body, "waits") is .Some(.List { items }) {
-                if items.len() > 0 { out.push("waiting for a borrow (`borrow release` stops it)") }
-            }
-        }
-        out
-    } catch { Fail { .. } => [] }
-    for h in held { say("  $h") }
     0
 }
 
@@ -239,162 +201,46 @@ priv fn report_moved(w: Workdir, moved: Moved, added: Vec<str>, they: str) -> u8
     if redo > 0 { 1 } else { 0 }
 }
 
-// A duration in milliseconds, in whole seconds rounded up ("15 s").
-priv fn seconds(ms: u64) -> str {
-    "${(ms + 999) / 1000} s"
-}
-
 priv fn line_at(text: [u8], spans: [bcore.Span], k: u64) -> str {
     if k >= spans.len() { return "" }
     std.text.from_utf8_lossy(text[spans[k].start..spans[k].end]).trim_end().clone()
 }
 
-// What a task's borrows were, in words ("holding a.txt#L1-2", "reading b.txt"), on `pointer`.
-priv fn held_words(info: std.json.Value, pointer: str) -> Vec<str> {
-    let out: Vec<str> = []
-    if jget(info, "borrows") is .Some(.List { items }) {
-        for k in 0..items.len() {
-            let b = items.get(k)
-            if jtext(b, "pointer") != .Some(pointer.clone()) { continue }
-            let how = if jtext(b, "kind") == .Some("shared") { "reading" } else { "holding" }
-            out.push("$how ${jtext(b, "region") ?? "?"}")
-        }
-    }
-    out
-}
-
-// The regions a push needs: the changed lines of a text file, measured in the base version, or
-// the whole path for new, deleted and binary files.
-priv fn regions_for(w: Workdir, r: Remote, c: Change) -> Vec<str> needs { std.sys.Fs, http.Client } fails { Fail } {
-    let whole: Vec<str> = [c.path.clone()]
-    if c.kind != Kind.Modified { return whole }
-    // The server borrows a file over WHOLE_LIMIT only whole, so it is not read here.
-    if (w.size(c.path)? ?? 0) > bcore.WHOLE_LIMIT { return whole }
-    let before = w.object(c.before ?? "", r)?
-    let .Some(now) = w.read(c.path)? else { return whole }
-    if text_or_none(before.view_of()).is_none() || text_or_none(now.view_of()).is_none() { return whole }
-    let out: Vec<str> = []
-    for h in bcore.hunks_of(before.view_of(), now.view_of()) {
-        if bcore.line_region(c.path, h.a0, h.a1) is .Some(reg) { out.push(reg) }
-    }
-    if out.len() == 0 { whole } else { out }
-}
-
-// `retry` is the command that waits instead ("borrow push --wait", or the hold with --wait).
-priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u64, retry: str) -> Fail {
-    let reason = jtext(body, "reason") ?? ""
-    let detail = jget(body, "detail") ?? std.json.Value.Null
-    if reason == "busy" {
-        let pushing = retry.starts_with("borrow push")
-        let m = if pushing { "someone else holds what you changed:" } else { "someone else holds what you asked for:" }
-        for key in ["holders", "waiting"] {
-            if jget(detail, key) is .Some(.List { items }) {
-                for k in 0..items.len() {
-                    let b = items[k]
-                    let verb = if key == "waiting" { "waited for" } else { "held" }
-                    m.push("\n  ${jtext(b, "region") ?? "?"} is $verb by ${jtext(b, "agent") ?? "?"} (task ${jtext(b, "task") ?? "?"})")
-                }
-            }
-        }
-        if pushing {
-            m.push("\nrun `borrow push --wait` to wait for it to be returned. If they are pushing the same lines, the push is then refused and `borrow pull` brings their change in.")
-        } else {
-            m.push("\nrun `$retry` to wait for it to be returned; after their push, `borrow pull` before you edit.")
-        }
-        return oops(m)
-    }
+// Why a push was refused, in words, for the refusals that need more than a phrase.
+priv fn explain_refusal(reason: str, detail: std.json.Value, pointer: str, base: u64) -> Option<str> {
     if reason == "stale-base" {
-        let reg = jtext(detail, "region") ?? "a region you changed"
+        let reg = jtext(detail, "region") ?? jtext(detail, "path") ?? "a file you changed"
         let place = if bcore.region_lines(reg) is .Some(l) {
             let path = bcore.region_path(reg) ?? reg.clone()
             if l.end == l.start + 1 { "$path line ${l.start + 1} (numbered as in v$base)" } else if l.end > l.start { "$path lines ${l.start + 1}-${l.end} (numbered as in v$base)" } else { "$path before line ${l.start + 1} (numbered as in v$base)" }
         } else { reg.clone() }
-        if bcore.region_lines(reg).is_none() {
-            return oops("$place was changed on $pointer after v$base. A file over 1 MiB, a binary, added or deleted file is borrowed whole, so any change to it by someone else counts.\nrun `borrow pull`: a text file is merged with your changes; any other file gets the server's version, with yours saved under .borrow/rejected/. It says what to make again.")
+        return .Some("$place was changed on $pointer after v$base, so your edit and theirs touch the same lines.\nrun `borrow pull`: it keeps your other changes, saves your version under .borrow/rejected/, and says which lines to make again.")
+    }
+    if reason == "stale-path" {
+        let path = jtext(detail, "path") ?? "a file you changed"
+        return .Some("$path was changed on $pointer after v$base. A file over 1 MiB, a binary, added or deleted file goes in whole, so any change to it by someone else counts.\nrun `borrow pull`: a text file is merged with your changes; any other file gets the server's version, with yours saved under .borrow/rejected/. It says what to make again.")
+    }
+    if reason == "symbol-changed" {
+        let names: Vec<str> = []
+        if jget(detail, "symbols") is .Some(.List { items }) {
+            for k in 0..items.len() { if items.get(k) is .Str { value } { names.push(value.clone()) } }
         }
-        return oops("$place was changed (or the file deleted) on $pointer after v$base, so your edit and theirs touch the same lines.\nrun `borrow pull`: it keeps your other changes, saves your version under .borrow/rejected/, and says which lines to make again.")
+        let at = jint(detail, "version") ?? 0
+        return .Some("v$at, pushed after your v$base, changed what your change relies on or declares: ${std.text.join(names, ", ")}. The lines do not overlap, but the code may no longer fit together.\nrun `borrow pull`, check your change against theirs, and push again (or `borrow push --no-symbols` if they are unrelated names).")
     }
-    if reason == "frozen" { return oops("$pointer is frozen for ${jtext(detail, "region") ?? "these paths"}; try again after it is unfrozen") }
-    if reason == "deadlock" {
-        let who: Vec<str> = []
-        if jget(detail, "blockers") is .Some(.List { items }) {
-            for k in 0..items.len() {
-                let b = items.get(k)
-                let one = "${jtext(b, "region") ?? "?"} (${jtext(b, "agent") ?? "?"})"
-                if !who.contains(one) { who.push(one) }
-            }
+    if reason == "symbol-reserved" {
+        let names: Vec<str> = []
+        if jget(detail, "symbols") is .Some(.List { items }) {
+            for k in 0..items.len() { if items.get(k) is .Str { value } { names.push(value.clone()) } }
         }
-        let them = if who.len() > 0 { std.text.join(who, ", ") } else { "what you need" }
-        return oops("waiting for $them would deadlock: its holder waits for something this working copy holds.\nrun `borrow release` (or push what you hold first) so that both can go on, then push again; `borrow status` lists what you hold.")
+        return .Some("task ${jtext(detail, "task") ?? "?"} has reserved ${std.text.join(names, ", ")} for a change to their declarations.\npush again once it has pushed (`borrow pull` first).")
     }
-    if reason == "waiting" { return oops("this working copy already waits for a borrow (is `borrow hold --wait` running?)") }
-    refusal(if retry.starts_with("borrow push") { "push" } else { "hold" }, Reply { status, body: body.clone() })
-}
-
-// Borrows `regions`, waiting for them when `wait` says so. Answers false when Ctrl-C stopped the
-// wait, after withdrawing it.
-priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions: [str], kind: str, wait: bool, watch: Option<std.sys.SignalWatcher>, retry: str) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals } fails { Fail } {
-    let targets = std.buf.new<std.json.Value>()
-    for reg in regions {
-        let t = std.json.object()
-        t.push("pointer", jstr(pointer))
-        t.push("region", jstr(reg))
-        t.push("base", jnum(base))
-        targets.push(t.finish())
-    }
-    let o = std.json.object()
-    o.push("task", jstr(task))
-    o.push("targets", .List { items: targets })
-    o.push("kind", jstr(kind))
-    o.push("wait", jbool(wait))
-    let r = s.send("borrow", move o)?
-    if r.status == 200 { return true }
-    if r.status != 202 { fail explain_borrow(r.status, r.body, pointer, base, retry) }
-    let who = ""
-    if jget(r.body, "blockers") is .Some(.List { items }) {
-        for k in 0..items.len() {
-            let b = items[k]
-            if who.len() > 0 { who.push(", ") }
-            who.push("${jtext(b, "region") ?? "?"} (${jtext(b, "agent") ?? "?"})")
-        }
-    }
-    warn("waiting for ${if who.len() > 0 { who } else { "others" }} to be returned...")
-    let found = s.wait_event(task, watch) { m => jtext(m, "task") == .Some(task.clone()) && (jtext(m, "event") == .Some("granted") || jtext(m, "event") == .Some("refused")) }?
-    let .Some(e) = found else {
-        let c = std.json.object()
-        c.push("task", jstr(task))
-        c.push("wait", jnum(jint(r.body, "wait") ?? 0))
-        let _ = s.send("cancel", move c)?
-        return false
-    }
-    if jtext(e, "event") == .Some("granted") {
-        // Granted in the version the pointer had by then, which the working copy may not have.
-        let at: u64 = if jget(e, "borrows") is .Some(.List { items }) { if items.len() > 0 { jint(items[0], "base") ?? base } else { base } } else { base }
-        // A push integrates against the newer version itself; a hold has to be pulled first.
-        if at != base && !retry.starts_with("borrow push") { warn("the pointer moved to v$at while you waited; run `borrow pull` before editing what you hold") }
-        return true
-    }
-    let body = std.json.object()
-    body.push("reason", jget(e, "reason") ?? std.json.Value.Null)
-    body.push("detail", jget(e, "detail") ?? std.json.Value.Null)
-    fail explain_borrow(409, body.finish(), pointer, base, retry)
-}
-
-// Gives back every borrow of `task`, for a command that Ctrl-C stopped.
-priv fn give_back(mut s: Session, task: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fail } {
-    let rel = std.json.object()
-    rel.push("task", jstr(task))
-    let _ = s.send("release", move rel)?
+    .None
 }
 
 priv fn reason_text(reason: str) -> str {
-    if reason == "stale-path" { return "a file you replaced, added or deleted as a whole was changed on the server after your version; run `borrow pull` and push again" }
-    if reason == "uncovered" { return "some changes were not covered by your borrows (the file may have changed while pushing); push again" }
-    if reason == "dependency-changed" { return "a file you read was changed by someone else; run `borrow pull` and push again" }
     if reason == "old-base" { return "your version is older than what the server keeps for checking names; run `borrow pull` and push again" }
     if reason == "check-failed" { return "a required check failed for the new tree" }
-    if reason == "expired" { return "the task lease ran out while waiting" }
     if reason == "no-changes" { return "the server already has these changes" }
     if reason == "missing-object" { return "the server is missing uploaded content; push again" }
     reason.clone()
@@ -422,10 +268,9 @@ pub fn cmd_push(argv: [str]) -> u8
             k = k + 1
         }
     }
-    let a = parse_args(others.view_of(), ["-m", "--message"], ["--wait", "--no-symbols"])?
-    if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait] [--no-symbols] [--rewrite '<from> => <to>']...") }
+    let a = parse_args(others.view_of(), ["-m", "--message"], ["--no-symbols"])?
+    if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--no-symbols] [--rewrite '<from> => <to>']...") }
     let given = a.flag("-m", "--message")
-    let wait = a.has("--wait")
     let symbols = !a.has("--no-symbols")
     let w = Workdir.find(".")?
     let pointer = w.state.pointer.clone()
@@ -438,18 +283,13 @@ pub fn cmd_push(argv: [str]) -> u8
         return 0
     }
     let r = Remote.of(w.state.url)?
-    let needed: Vec<str> = []
-    for c in ch { for reg in move regions_for(w, r, c)? { needed.push(reg) } }
     let pushed = local.clone()
     let s = Session.open(r)?
     defer Session.close(move s)
     let watch = watch_signals()
     defer unwatch_signals(move watch)
-    let open = std.json.object()
-    open.push("task", jstr(task))
-    let info = s.must("open", move open)?
-    // A push whose answer never came: ask what became of it before borrowing anything, so that it
-    // neither integrates twice nor borrows lines its own integration already rewrote.
+    // A push whose answer never came: ask what became of it first, so that it never integrates
+    // twice.
     if w.unsettled_push() is .Some((op0, base0)) {
         let earlier: Option<std.json.Value> = if base0 != base { .None } else {
             let q = std.json.object()
@@ -473,36 +313,6 @@ pub fn cmd_push(argv: [str]) -> u8
             if jtext(done, "status") == .Some("integrated") {
                 return finish_push(mut w, r, mut s, pointer, base, done, local, ch.len(), "the earlier push went through")?
             }
-        }
-    }
-    // Regions already held (by `borrow hold`) are not borrowed again. The pointer's version is
-    // asked for only when something is held.
-    let held: Vec<str> = []
-    if jget(info, "borrows") is .Some(.List { items }) {
-        let current: u64 = if items.len() > 0 { pointer_version(mut s, pointer)? } else { 0 }
-        for k in 0..items.len() {
-            let b = items[k]
-            if jtext(b, "pointer") == .Some(pointer.clone()) && jtext(b, "kind") == .Some("mut") && jint(b, "base") == .Some(base) && current == base {
-                if jtext(b, "region") is .Some(reg) { held.push(reg) }
-            }
-        }
-    }
-    let missing: Vec<str> = []
-    for reg in needed {
-        let covered = false
-        for h in held { if bcore.covers(h, reg) { covered = true } }
-        if !covered { missing.push(reg.clone()) }
-    }
-    let borrowed = missing.len() > 0
-    // Without --wait, the integration borrows the changed lines itself, in the same step: nothing
-    // is held while the contents upload, and a refusal gives back only what it borrowed, so a
-    // `borrow hold` stays.
-    let in_integrate = borrowed && !wait
-    if borrowed && !in_integrate {
-        if !take_borrows(mut s, task, pointer, base, missing.view_of(), "mut", wait, watch, "borrow push --wait")? {
-            give_back(mut s, task)?
-            warn("stopped; nothing was pushed, and what this push held was given back")
-            return STOPPED
         }
     }
     // Without -m, the version says which files it changed, so that `borrow log` reads well.
@@ -565,19 +375,12 @@ pub fn cmd_push(argv: [str]) -> u8
     o.push("changes", edits.finish())
     if message is .Some(m) { o.push("message", jstr(m)) }
     if w.state.merging is .Some((_p, n)) { o.push("merged", jnum(n)) }
-    if in_integrate { o.push("borrow", jbool(true)) }
     // Refused if someone changed a name this change uses or declares since `base` (see
     // blood/server/footprint.blood).
     if symbols { o.push("symbols", jbool(true)) }
     if rewrites.len() > 0 { o.push("rewrites", .List { items: rewrites }) }
     w.save_push(op, base)?
     let reply = s.send("integrate", move o)?
-    // Refused while borrowing (someone holds the lines, or rewrote them since your version):
-    // nothing was integrated or kept.
-    if in_integrate && reply.status == 409 && jtext(reply.body, "status").is_none() {
-        w.clear_push()
-        fail explain_borrow(409, reply.body, pointer, base, "borrow push --wait")
-    }
     let outcome = reply.body.clone()
     if reply.status == 202 {
         let why = if jtext(reply.body, "reason") == .Some("frozen") { "the freeze to be lifted or an approval" } else { "required checks" }
@@ -588,7 +391,6 @@ pub fn cmd_push(argv: [str]) -> u8
             wd.push("task", jstr(task))
             wd.push("op", jstr(op))
             let back = s.send("withdraw", move wd)?
-            if back.status == 200 && borrowed { give_back(mut s, task)? }
             if back.status == 200 {
                 w.clear_push()
                 warn("stopped; the waiting push was withdrawn and nothing was integrated")
@@ -604,26 +406,11 @@ pub fn cmd_push(argv: [str]) -> u8
     }
     if jtext(outcome, "status") != .Some("integrated") {
         w.clear_push()
-        if borrowed && !in_integrate {
-            let rel = std.json.object()
-            rel.push("task", jstr(task))
-            rel.push("pointer", jstr(pointer))
-            let _ = s.send("release", move rel)?
-        }
         let reason = jtext(outcome, "reason") ?? "unknown"
-        if reason == "symbol-changed" {
-            let names: Vec<str> = []
-            let d = jget(outcome, "detail") ?? std.json.Value.Null
-            if jget(d, "symbols") is .Some(.List { items }) {
-                for k in 0..items.len() { if items.get(k) is .Str { value } { names.push(value.clone()) } }
-            }
-            let at = jint(d, "version") ?? 0
-            fail oops("the push was refused: v$at, pushed after your v$base, changed what your change relies on or declares: ${std.text.join(names, ", ")}. The lines do not overlap, but the code may no longer fit together.\nrun `borrow pull`, check your change against theirs, and push again (or `borrow push --no-symbols` if they are unrelated names).")
-        }
-        let detail = if jget(outcome, "detail") is .Some(d) { detail_text(d) } else { "" }
-        let ended = if borrowed && !in_integrate { held_words(info, pointer) } else { [] }
-        let note = if ended.len() > 0 { "\nthis also gave back what `borrow hold` held (${std.text.join(ended, ", ")}); hold it again if you still need it." } else { "" }
-        fail oops("the push was refused: ${reason_text(reason)}$detail$note")
+        let d = jget(outcome, "detail") ?? std.json.Value.Null
+        if explain_refusal(reason, d, pointer, base) is .Some(m) { fail oops("the push was refused: $m") }
+        let detail = if jget(outcome, "detail") is .Some(dv) { detail_text(dv) } else { "" }
+        fail oops("the push was refused: ${reason_text(reason)}$detail")
     }
     w.clear_push()
     finish_push(mut w, r, mut s, pointer, base, outcome, pushed, ch.len(), "")?
@@ -648,181 +435,6 @@ priv fn finish_push(mut w: Workdir, r: Remote, mut s: Session, pointer: str, bas
     0
 }
 
-// Quotes an argument for sh.
-priv fn sh_quote(s: str) -> str {
-    let out = "'"
-    for ch in s.chars() {
-        if ch == '\'' { out.push("'\\''") } else { out.push_char(ch) }
-    }
-    out.push("'")
-    out
-}
-
-// Runs `borrow hold` again in the background, detached from this terminal, and returns once it
-// holds the regions (or is waiting for them), so that editing can start straight away. What it
-// prints goes to .borrow/hold.log; it gives the regions back when they are pushed or when it is
-// stopped (`borrow release`).
-priv fn hold_in_background(w: Workdir, regions: [str], read: bool, wait: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Fail } {
-    let me = try { std.sys.Process.self_path()? } catch { e => fail io_fail(e) }
-    let log = "${w.root}/$META/hold.log"
-    let before: u64 = try { std.sys.Fs.read(log)?.len() } catch { _ => 0 }
-    let line = "exec ${sh_quote(me)} hold"
-    if read { line.push(" --read") }
-    if wait { line.push(" --wait") }
-    for r in regions { line.push(" ${sh_quote(r)}") }
-    line.push(" >> ${sh_quote(log)} 2>&1 < /dev/null &")
-    let cmd = std.sys.command("/bin/sh")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, line)
-    std.sys.in_dir(mut cmd, w.root)
-    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_fail(e) }
-    if !(out.status is .Code { code: 0 }) { fail oops("could not start borrow hold in the background") }
-    for _ in 0..600 {
-        std.time.sleep(std.time.millis(100))
-        let all = try { std.sys.Fs.read(log)? } catch { _ => [] }
-        if all.len() <= before { continue }
-        let text = std.text.from_utf8_lossy(all.view_of()[before..all.len()])
-        if text.contains("holding ") || text.contains("reading ") {
-            say("${text.trim()} (in the background; `borrow release` gives them back)")
-            return 0
-        }
-        if text.contains("waiting for ") {
-            say("${text.trim()} (in the background; it holds them once they are returned, see .borrow/hold.log)")
-            return 0
-        }
-        if text.contains("borrow:") || text.contains("stopped") { fail oops(text.trim().replace("borrow: ", "")) }
-    }
-    fail oops("borrow hold did not start in time; see .borrow/hold.log")
-}
-
-pub fn cmd_hold(argv: [str]) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Signals, std.sys.Process }
-    fails { Fail } {
-    let a = parse_args(argv, [], ["--wait", "--read", "--background", "-b"])?
-    if a.args.len() == 0 { fail usage("usage: borrow hold <path>[#L<from>-<to>]... [--read] [--wait] [--background]") }
-    let read = a.has("--read")
-    let w = Workdir.find(".")?
-    let regions: Vec<str> = []
-    for arg in a.args {
-        let hash = arg.find("#") ?? arg.len()
-        let file = arg[0..hash].clone()
-        let lines = arg[hash..arg.len()].clone()
-        let one: Vec<str> = [file]
-        let rel = relative_paths(w, one.view_of())?
-        let .Some(reg) = bcore.normalize_region("${rel[0]}$lines") else { fail usage("not a region: $arg") }
-        regions.push(reg)
-    }
-    if a.has("--background") || a.has("-b") { return hold_in_background(w, regions.view_of(), read, a.has("--wait"))? }
-    let r = Remote.of(w.state.url)?
-    let task = w.state.task.clone()
-    let s = Session.open(r)?
-    defer Session.close(move s)
-    let watch = watch_signals()
-    defer unwatch_signals(move watch)
-    let open = std.json.object()
-    open.push("task", jstr(task))
-    let _ = s.must("open", move open)?
-    let kind = if read { "shared" } else { "mut" }
-    let retry = "borrow hold --wait ${if read { "--read " } else { "" }}${std.text.join(regions, " ")}"
-    if !take_borrows(mut s, task, w.state.pointer, w.state.version, regions.view_of(), kind, a.has("--wait"), watch, retry)? {
-        give_back(mut s, task)?
-        warn("stopped before anything was held")
-        return STOPPED
-    }
-    let joined = std.text.join(regions, ", ")
-    if read {
-        say("reading $joined on ${w.state.pointer} (from v${w.state.version}); a push is refused if someone changes them first. Ctrl-C gives them back.")
-    } else {
-        say("holding $joined on ${w.state.pointer} (from v${w.state.version}); edit, then run `borrow push`. Ctrl-C gives them back.")
-    }
-    let told: Vec<str> = []
-    loop {
-        for _ in 0..10 {
-            if stopped(watch) {
-                give_back(mut s, task)?
-                say("stopped; $joined given back")
-                return STOPPED
-            }
-            std.time.sleep(std.time.millis(100))
-        }
-        let o = std.json.object()
-        o.push("task", jstr(task))
-        let sent: Result<Reply, Fail> = try { .Ok(s.send("heartbeat", move o)?) } catch { e => .Err(e) }
-        let r2 = match sent {
-            .Ok(reply) => reply,
-            .Err(_) => {
-                // The connection dropped (a server restart, a network blip). The borrows stay
-                // while the task's lease lasts, so connect again and see what is still held.
-                warn("the connection to the server dropped; connecting again...")
-                let back = false
-                for attempt in 0..60 {
-                    if stopped(watch) { return STOPPED }
-                    let ok: bool = try { s.reconnect(r)?; true } catch { _ => false }
-                    if ok { back = true; break }
-                    std.time.sleep(std.time.millis(if attempt < 5 { 500 } else { 2000 }))
-                }
-                if !back {
-                    warn("could not reach the server again; $joined may be taken back when the task's lease ends, so your edits are not protected")
-                    return 1
-                }
-                let again = std.json.object()
-                again.push("task", jstr(task))
-                let reply = s.send("heartbeat", move again)?
-                let still = if reply.status == 200 { if jget(reply.body, "borrows") is .Some(.List { items }) { items.len() > 0 } else { false } } else { false }
-                if !still {
-                    warn("connected again, but nothing is held any more: the task's lease ran out while the connection was down, so your edits are not protected. Run `borrow hold` again before you go on")
-                    return 1
-                }
-                say("connected again; still holding $joined")
-                reply
-            },
-        }
-        // Notices that arrived while holding, the heartbeat's included, so that a borrow taken
-        // back is explained before the hold ends.
-        for e in s.events {
-            if jtext(e, "task") != .Some(task.clone()) { continue }
-            let ev = jtext(e, "event") ?? ""
-            let reg = jtext(e, "region") ?? "?"
-            if ev == "revoked" { warn("$reg was taken back (${revoke_text(jtext(e, "why") ?? "?")})") }
-            if ev == "frozen" { warn("${jtext(e, "pointer") ?? "?"} was frozen") }
-            if ev == "changed" { warn("$reg, which you read, was changed by someone else; run `borrow pull` and check your work before pushing") }
-            if ev == "contended" {
-                let n = jint(e, "waiting") ?? 0
-                let key = "$reg $n"
-                if !told.contains(key) {
-                    told.push(key)
-                    if n > 0 {
-                        let left = if jint(e, "in") is .Some(ms) { " (it is taken back in ${seconds(ms)} if this task does nothing but wait)" } else { "" }
-                        say("${if n == 1 { "a task waits" } else { "$n tasks wait" }} for $reg; push or run `borrow release` when you can$left")
-                    } else {
-                        say("someone tried to take $reg; push or run `borrow release` when you can")
-                    }
-                }
-            }
-        }
-        s.events.clear()
-        if r2.status == 200 {
-            if jget(r2.body, "borrows") is .Some(.List { items }) {
-                if items.len() == 0 {
-                    say("nothing is held any more (pushed or taken back)")
-                    return 0
-                }
-            }
-        }
-    }
-}
-
-// Why a borrow was taken back, in words.
-priv fn revoke_text(why: str) -> str {
-    if why == "expired" { return "expired: no heartbeat within the lease" }
-    if why == "stalled" { return "stalled: held longer than the server allows" }
-    if why == "idle" { return "idle: others waited for it while this task only sent heartbeats" }
-    if why == "overwritten" { return "overwritten: someone replaced the file" }
-    why.clone()
-}
-
-// Runs git in the working copy and answers what it printed, or fails with what it said.
 priv fn git(w: Workdir, args: [str]) -> str needs { std.sys.Process } fails { Fail } {
     let cmd = std.sys.command("git")
     for a in args { std.sys.arg(mut cmd, a) }
@@ -901,20 +513,6 @@ pub fn cmd_git_export(argv: [str]) -> u8
     } else {
         say("tagged $tag")
     }
-    0
-}
-
-pub fn cmd_release(argv: [str]) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
-    fails { Fail } {
-    let a = parse_args(argv, [], [])?
-    if a.args.len() > 0 { fail usage("usage: borrow release") }
-    let w = Workdir.find(".")?
-    let r = Remote.of(w.state.url)?
-    let s = Session.open(r)?
-    defer Session.close(move s)
-    give_back(mut s, w.state.task)?
-    say("gave back everything this working copy held")
     0
 }
 

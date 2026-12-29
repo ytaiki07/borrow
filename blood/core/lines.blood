@@ -325,11 +325,11 @@ priv struct Piece {
     span: Span,
 }
 
-// Puts the lines that `ours` changed inside the borrowed ranges `ranges` (measured in `base`)
+// Puts the lines that `ours` changed inside the ranges `ranges` (measured in `base`)
 // into `theirs`, the latest version. None when `ours` changed lines outside the ranges, or when
 // `theirs` changed lines inside them.
 pub fn splice(base: [u8], ours: [u8], theirs: [u8], ranges: [Lines]) -> Option<Vec<u8>> {
-    // A range must lie inside `base`; anything else is not a borrow of it.
+    // A range must lie inside `base`.
     let lines = line_count(base)
     for r in ranges {
         if r.start > r.end || r.end > lines { return .None }
@@ -504,7 +504,7 @@ test "the hunks of small edits" {
     assert all.len() == 1 && all[0] == Hunk { a0: 0, a1: 0, b0: 0, b1: 2 }
 }
 
-test "splicing borrowed lines into the latest version" {
+test "splicing changed lines into the latest version" {
     let base = b"1\n2\n3\n4\n5\n"
     let r: Vec<Lines> = [Lines { start: 1, end: 2 }]
     assert splice(base, b"1\n2\n3\nX\n5\n", base, r.view_of()) == .None

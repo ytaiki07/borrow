@@ -181,7 +181,7 @@ pub fn overlaps(a: str, b: str) -> bool {
 }
 
 // Finds, among many regions, the few that can overlap or cover a given one, so that checking a
-// borrow of thousands of files against thousands of others is not a check of every pair. Two
+// region against thousands of others is not a check of every pair. Two
 // regions can only overlap when one's path covers the other's (or one does not parse), so the
 // index answers the regions whose path is the asked path, an ancestor of it or under it. Callers
 // still check each candidate with `overlaps` or `covers`.

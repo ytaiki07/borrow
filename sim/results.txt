@@ -271,3 +271,33 @@ Names-rewrite  no error, 4,099,113 distinct states
 Names-two-reserve  no error, 32,057 distinct states
 Names-two-rewrite  no error, 636,258 distinct states
 scripts/check-spec.sh with -workers auto: 6 min 15 s for all specs
+
+# version 4 (no borrows): agents.sim, 2 s tasks, 4 per agent
+reasons: {"stale-base":25}
+
+spread (any of 10 files): 4 tasks per agent, 2000 ms each
+mode           agents   wall  speed  redone  wait/task
+line-at-push        20    12.3 s   13.0x    13       0 ms
+reasons: {"stale-base":43}
+
+hot (half the tasks in 2 of 10 files): 4 tasks per agent, 2000 ms each
+mode           agents   wall  speed  redone  wait/task
+line-at-push        20    16.3 s    9.8x    22       0 ms
+
+# version 4 (no borrows): semantic, merge against names-infer
+
+semantic, spread (any of 10 files): 8 tasks per agent, 300 ms each, 10% change an API function's parameters, 1 seeds
+mode          agents   wall  speed  redone  wait/task  msgs  broken  lost  sigre  max  refused
+merge          20     4.3 s   11.2x    13.0       0 ms    3.3    44.0    0.0    6.0     4    stale-base:13.0
+names-infer    20     4.1 s   11.7x     8.0       0 ms    3.2     0.0    0.0    1.0     2    stale-base:7.0 no-changes:1.0
+
+semantic, hot (half the tasks in 2 of 10 files): 8 tasks per agent, 300 ms each, 10% change an API function's parameters, 1 seeds
+mode          agents   wall  speed  redone  wait/task  msgs  broken  lost  sigre  max  refused
+merge          20     4.2 s   11.4x    24.0       0 ms    3.5    44.0    0.0    7.0     3    stale-base:24.0
+names-infer    20     4.4 s   10.9x    20.0       0 ms    3.4     0.0    0.0    1.0     3    stale-base:19.0 no-changes:1.0
+
+# TLA+ (spec/Integrate.tla)
+Integrate.cfg  no error, 706,980 distinct states
+Integrate-live.cfg  no error, 26,664 distinct states
+Integrate-three.cfg  no error, 11,397,432 distinct states (2 min with -workers auto)
+Integrate-none.cfg  NoLostUpdate violated (expected: without the check by lines a change is lost)

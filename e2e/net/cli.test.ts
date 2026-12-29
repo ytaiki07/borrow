@@ -80,12 +80,6 @@ describe('cloning and pulling', () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n', 'gone.txt': 'g\n' })
     const wc = await cloned(repo)
     await writeFile(join(wc, 'b.txt'), 'mine\n')
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [
-      { pointer: 'main', region: 'a.txt' },
-      { pointer: 'main', region: 'gone.txt' },
-      { pointer: 'main', region: 'new.txt' },
-    ])
     await repo.integrate('a2', 't2', 1, { 'a.txt': 'A\n', 'gone.txt': null, 'new.txt': 'n\n' })
     expect(await ok(wc, ['pull'])).toContain('updated to v2')
     expect(await read(wc, 'a.txt')).toBe('A\n')
@@ -158,18 +152,14 @@ describe('cloning and pulling', () => {
   test('refusals read as words, with no raw JSON', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const wc = await cloned(repo)
-    const far = await cli(wc, ['hold', 'a.txt#L99-100'], as('a1'))
-    expect(far.output).toContain('hold refused: those lines are past the end of the file (a.txt#L99-100)')
     const none = await cli(wc, ['switch', 'nope'], as('a1'))
     expect(none.output).toContain('there is no such pointer; `borrow pointers` lists them (nope)')
-    for (const r of [far, none]) expect(r.output).not.toContain('{')
+    expect(none.output).not.toContain('{')
   })
 
   test('switch moves a clean working copy to another pointer', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.send('admin', 'createPointer', { name: 'release', from: 'main' })
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [{ pointer: 'release', region: 'a.txt' }])
     await repo.integrate('a2', 't2', 1, { 'a.txt': 'released\n' }, 'release')
     const wc = await cloned(repo)
     expect(await ok(wc, ['pointers'])).toMatch(/\* main {2}v1[\s\S]*release {2}v2/)
@@ -207,8 +197,6 @@ describe('pushing', () => {
     await writeFile(join(wc, 'a.txt'), 'two\n')
     // The server took this push, but its answer never reached the working copy.
     const task = JSON.parse(await read(wc, '.borrow/state.json')).task as string
-    await repo.task('a1', task)
-    await repo.borrow('a1', task, [{ pointer: 'main', region: 'a.txt' }])
     expect((await repo.integrate('a1', task, 1, { 'a.txt': 'two\n' }, 'main', 'op-lost')).body.status).toBe('integrated')
     await writeFile(join(wc, '.borrow', 'push.json'), JSON.stringify({ op: 'op-lost', base: 1 }))
     const out = await ok(wc, ['push'])
@@ -232,76 +220,6 @@ describe('pushing', () => {
     expect(await repo.file('a.txt')).toBe(both)
     await ok(one, ['pull'], 'a1')
     expect(await read(one, 'a.txt')).toBe(both)
-  })
-
-  test('hold borrows lines before editing, another push waits with --wait, and the hold ends once its owner pushes', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(4) })
-    const one = await cloned(repo, 'a1')
-    const two = await cloned(repo, 'a2')
-    const holder = spawn(cliPath(), ['hold', 'a.txt#L2-2'], {
-      cwd: one,
-      env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') },
-    })
-    let held = ''
-    const holderExit = new Promise<number | null>((ok) => holder.on('exit', ok))
-    await new Promise<void>((ok) => holder.stdout.on('data', (d) => ((held += d), held.includes('holding') && ok())))
-    expect(held).toContain('holding a.txt#L2-2 on main (from v1)')
-
-    await writeFile(join(two, 'a.txt'), lines(4).replace('line 2', 'theirs'))
-    const refused = await cli(two, ['push'], as('a2'))
-    expect(refused.code).toBe(1)
-    expect(refused.output).toContain('a.txt#L2-2 is held by agent-1')
-
-    await writeFile(join(two, 'a.txt'), lines(4).replace('line 3', 'three'))
-    await ok(two, ['push'], 'a2')
-    await writeFile(join(one, 'a.txt'), lines(4).replace('line 2', 'mine'))
-    await ok(one, ['push', '-m', 'held line'], 'a1')
-    expect(await holderExit).toBe(0)
-    expect(await repo.file('a.txt')).toBe(lines(4).replace('line 2', 'mine').replace('line 3', 'three'))
-  })
-
-  test('push --wait waits for a region held by someone else and goes through once it is returned', async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])
-    const wc = await cloned(repo)
-    await writeFile(join(wc, 'a.txt'), 'mine\n')
-    const pushing = cli(wc, ['push', '--wait'], as('a1'))
-    await new Promise((r) => setTimeout(r, 800))
-    await repo.send('a2', 'release', { task: 't2' })
-    const r = await pushing
-    expect(r.output).toContain('waiting for a.txt (agent-2)')
-    expect(r.code).toBe(0)
-    expect(await repo.file('a.txt')).toBe('mine\n')
-  })
-
-  test('hold --background returns at once and keeps the region until it is pushed', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(4) })
-    const one = await cloned(repo, 'a1')
-    const out = await ok(one, ['hold', '--background', 'a.txt#L2-2'], 'a1')
-    expect(out).toContain('holding a.txt#L2-2 on main (from v1)')
-    expect(await ok(one, ['status'], 'a1')).toContain('  holding a.txt#L2-2 on main')
-    await repo.task('a2', 't2')
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])).body.reason).toBe('busy')
-    // The holder hears that someone wanted what it holds.
-    let heard = ''
-    for (let i = 0; i < 25 && !heard.includes('someone tried to take'); i++) {
-      await new Promise((r) => setTimeout(r, 200))
-      heard = await readFile(join(one, '.borrow', 'hold.log'), 'utf8')
-    }
-    expect(heard).toContain('someone tried to take a.txt#L2-2')
-    await writeFile(join(one, 'a.txt'), lines(4).replace('line 2', 'mine'))
-    await ok(one, ['push'], 'a1')
-    expect(await repo.file('a.txt')).toBe(lines(4).replace('line 2', 'mine'))
-    // The holder in the background finds nothing held any more and stops.
-    let left = 0
-    for (let i = 0; i < 50; i++) {
-      left = (await readFile(join(one, '.borrow', 'hold.log'), 'utf8')).includes('nothing is held any more') ? 0 : 1
-      if (left === 0) break
-      await new Promise((r) => setTimeout(r, 200))
-    }
-    expect(left).toBe(0)
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])).status).toBe(200)
   })
 
   test('push is refused when someone changed a function the change calls, even on other lines; --no-symbols lets it in', async () => {
@@ -348,123 +266,11 @@ describe('pushing', () => {
     expect(await read(two, 'use.ts')).toBe(use.replace('console.log("start")', 'console.log(total(items, 0))'))
   })
 
-  test('hold --read makes a push fail when someone changes what was read, and release gives it back', async () => {
-    const repo = await Repo.create({ 'api.txt': 'v1\n', 'use.txt': 'calls v1\n' })
-    const one = await cloned(repo, 'a1')
-    const two = await cloned(repo, 'a2')
-    expect(await ok(one, ['hold', '--read', '--background', 'api.txt'], 'a1')).toContain('reading api.txt')
-    // Reading does not stop anyone else from writing.
-    await writeFile(join(two, 'api.txt'), 'v2\n')
-    await ok(two, ['push'], 'a2')
-    await writeFile(join(one, 'use.txt'), 'calls v1 more\n')
-    const refused = await cli(one, ['push'], as('a1'))
-    expect(refused.code).toBe(1)
-    expect(refused.output).toContain('a file you read was changed by someone else; run `borrow pull` and push again (api.txt)')
-    expect(refused.output).not.toContain('{')
-    // The push borrowed its lines in the integration, so its refusal gave back only those: the
-    // hold stays until released.
-    expect(refused.output).not.toContain('gave back')
-    expect(await ok(one, ['status'], 'a1')).toContain('api.txt')
-    await ok(one, ['release'], 'a1')
-    await ok(one, ['pull'], 'a1')
-    await ok(one, ['push'], 'a1')
-    expect(await repo.file('use.txt')).toBe('calls v1 more\n')
-  })
-
-  test('a hold refused because someone else holds the lines says to wait with the hold, not with push', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(6) })
-    const one = await cloned(repo, 'a1')
-    const two = await cloned(repo, 'a2')
-    await ok(one, ['hold', '--background', 'a.txt#L1-3'], 'a1')
-    const r = await cli(two, ['hold', 'a.txt#L2-2'], as('a2'))
-    expect(r.code).toBe(1)
-    expect(r.output).toContain('someone else holds what you asked for')
-    expect(r.output).toContain('run `borrow hold --wait a.txt#L2-2`')
-    expect(r.output).not.toContain('push --wait')
-    await ok(one, ['release'], 'a1')
-  })
-
-  test('push --wait that waited while the pointer moved goes through without telling you to pull', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(6) })
-    const one = await cloned(repo, 'a1')
-    const two = await cloned(repo, 'a2')
-    await ok(one, ['hold', '--background', 'a.txt#L1-2'], 'a1')
-    await writeFile(join(one, 'a.txt'), lines(6).replace('line 1', 'one'))
-    await writeFile(join(two, 'a.txt'), lines(6).replace('line 2', 'two'))
-    const second = spawn(cliPath(), ['push', '--wait'], { cwd: two, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a2') } })
-    let said = ''
-    second.stderr.on('data', (d) => (said += d))
-    second.stdout.on('data', (d) => (said += d))
-    for (let i = 0; i < 50 && !said.includes('waiting for'); i++) await new Promise((r) => setTimeout(r, 100))
-    await ok(one, ['push'], 'a1')
-    const code = await new Promise<number | null>((done) => second.on('exit', done))
-    expect(code).toBe(0)
-    expect(said).not.toContain('before editing what you hold')
-    expect(await repo.file('a.txt')).toBe(lines(6).replace('line 1', 'one').replace('line 2', 'two'))
-  })
-
-  test('two holders that each push into what the other holds: the second hears it would deadlock and what to do', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(6) })
-    const one = await cloned(repo, 'a1')
-    const two = await cloned(repo, 'a2')
-    await ok(one, ['hold', '--background', 'a.txt#L1-1'], 'a1')
-    await ok(two, ['hold', '--background', 'a.txt#L6-6'], 'a2')
-    await writeFile(join(one, 'a.txt'), lines(6).replace('line 6', 'six'))
-    await writeFile(join(two, 'a.txt'), lines(6).replace('line 1', 'one'))
-    const first = spawn(cliPath(), ['push', '--wait'], { cwd: one, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') } })
-    let waiting = ''
-    first.stderr.on('data', (d) => (waiting += d))
-    for (let i = 0; i < 50 && !waiting.includes('waiting for'); i++) await new Promise((r) => setTimeout(r, 100))
-    const r = await cli(two, ['push', '--wait'], as('a2'))
-    expect(r.code).toBe(1)
-    expect(r.output).toContain('a.txt#L1-1 (agent-1) would deadlock')
-    expect(r.output).toContain('run `borrow release`')
-    await ok(two, ['release'], 'a2')
-    const code = await new Promise<number | null>((done) => first.on('exit', done))
-    expect(code).toBe(0)
-    expect(await repo.file('a.txt')).toBe(lines(6).replace('line 6', 'six'))
-  })
-
-  test('Ctrl-C on hold gives the regions back at once, without waiting for the lease', async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n' })
-    const wc = await cloned(repo, 'a1')
-    const holder = spawn(cliPath(), ['hold', 'a.txt'], { cwd: wc, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') } })
-    const exit = new Promise<number | null>((ok) => holder.on('exit', ok))
-    let out = ''
-    await new Promise<void>((ok) => holder.stdout.on('data', (d) => ((out += d), out.includes('holding') && ok())))
-    await repo.task('a2', 't2')
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(409)
-    holder.kill('SIGINT')
-    expect(await exit).toBe(130)
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
-  })
-
-  test('Ctrl-C while push --wait waits withdraws the wait and pushes nothing', async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])
-    const wc = await cloned(repo)
-    await writeFile(join(wc, 'a.txt'), 'mine\n')
-    const pusher = spawn(cliPath(), ['push', '--wait'], { cwd: wc, env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...as('a1') } })
-    const exit = new Promise<number | null>((ok) => pusher.on('exit', ok))
-    let err = ''
-    await new Promise<void>((ok) => pusher.stderr.on('data', (d) => ((err += d), err.includes('waiting for') && ok())))
-    pusher.kill('SIGINT')
-    expect(await exit).toBe(130)
-    await repo.send('a2', 'release', { task: 't2' })
-    // Had the wait stayed in line, it would have taken a.txt as soon as it was returned.
-    await repo.task('a2', 't3')
-    expect((await repo.borrow('a2', 't3', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
-    expect(await repo.version()).toBe(1)
-  })
-
   test('pull refuses to write a new file through a symbolic link to a directory outside', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const wc = await cloned(repo)
     const outside = await dir()
     await symlink(outside, join(wc, 'd'))
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'd/new.txt' }])
     await repo.integrate('a2', 't2', 1, { 'd/new.txt': 'theirs\n' })
     const r = await cli(wc, ['pull'], as('a1'))
     expect(r.code).toBe(1)
@@ -472,7 +278,7 @@ describe('pushing', () => {
     expect(await readdir(outside)).toEqual([])
   })
 
-  test('Ctrl-C while push waits for a check withdraws the integration and gives the borrows back', async () => {
+  test('Ctrl-C while push waits for a check withdraws the integration', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
     const wc = await cloned(repo)
@@ -485,8 +291,6 @@ describe('pushing', () => {
     expect(await exit).toBe(130)
     expect(err).toContain('withdrawn')
     expect((await repo.send('ci', 'pending')).body).toEqual([])
-    await repo.task('a2', 't2')
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
     expect(await repo.version()).toBe(1)
   })
 
@@ -544,7 +348,7 @@ describe('pushing', () => {
     await writeFile(join(two, 'data.csv'), big.replace('row 59000 ', 'row 59000 second '))
     const refused = await cli(two, ['push'], as('a2'))
     expect(refused.code).toBe(1)
-    expect(refused.output).toContain('is borrowed whole')
+    expect(refused.output).toContain('goes in whole')
     const pulled = await cli(two, ['pull'], as('a2'))
     expect(pulled.code, pulled.output).toBe(0)
     expect(pulled.output).toContain('merged data.csv: your changes are on top of the server')

@@ -109,14 +109,13 @@ test('what integrations cost the server', { timeout: 3_600_000 }, async () => {
   const step = (s: string) => { const m = mem(serverPid()); say(`cost ${LABEL}: ${s} at ${new Date().toISOString()}, server ${m.rss.toFixed(0)} MiB (peak ${m.peak.toFixed(0)})`) }
   const pid = serverPid()
   const rows: Row[] = []
-  const symbols = { borrow: true, symbols: true }
+  const symbols = { symbols: true }
 
   step('One agent, small ')
   // One agent, small changes: 2 lines of a 2,000-line file, one after another.
   {
     const repo = await Repo.create({ 'src/a.ts': code(200), 'src/b.ts': code(200) })
     const a = await conn(repo, 'one')
-    await a.send('open', { task: 't' })
     let v = await repo.version()
     let text = code(200)
     rows.push(
@@ -142,7 +141,6 @@ test('what integrations cost the server', { timeout: 3_600_000 }, async () => {
     const t0 = code(fns)
     const repo = await Repo.create({ 'src/big.ts': t0 })
     const a = await conn(repo, 'one')
-    await a.send('open', { task: 't' })
     let v = await repo.version()
     let text = t0
     rows.push(
@@ -162,7 +160,6 @@ test('what integrations cost the server', { timeout: 3_600_000 }, async () => {
     const big = code(2700)
     const repo = await Repo.create({ 'src/big.ts': big })
     const a = await conn(repo, 'one')
-    await a.send('open', { task: 't' })
     let v = await repo.version()
     let text = big
     // One line of the same file.
@@ -187,7 +184,6 @@ test('what integrations cost the server', { timeout: 3_600_000 }, async () => {
   {
     const repo = await Repo.create({ 'src/a.ts': code(200), 'src/b.ts': code(200) })
     const a = await conn(repo, 'one')
-    await a.send('open', { task: 't' })
     const first = await repo.version()
     let v = first
     let text = code(200)
@@ -222,7 +218,6 @@ test('what integrations cost the server', { timeout: 3_600_000 }, async () => {
     const row = await measure('20 agents at once, 2 lines each', 400, pid, async () => {
       await Promise.all(
         agents.map(async (a, i) => {
-          await a.send('open', { task: `t${i}` })
           for (let k = 0; k < 20; k++) {
             for (;;) {
               const ver = (await a.send('pointer', { pointer: 'main' })).body.version as number

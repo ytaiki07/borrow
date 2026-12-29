@@ -20,7 +20,7 @@ pub struct ChunkSizes {
 pub const CHUNKS: ChunkSizes = ChunkSizes { min: 16384, mask: 65535, max: 262144 }
 
 // Files up to this size are one object; larger ones go as a manifest of chunks. It is the largest
-// file that can be borrowed by lines, so text the server splices is always one object.
+// file that can be changed by lines, so text the server splices is always one object.
 pub const WHOLE_LIMIT: u64 = 1048576
 
 // The largest chunk a manifest may name.
@@ -106,7 +106,7 @@ pub fn file_id(data: [u8]) -> str {
 }
 
 // A manifest names the chunks of a large file in order: a first line that no text file has (it
-// starts with NUL, so the file reads as binary and is borrowed whole), then "<sha256> <size>" for
+// starts with NUL, so the file reads as binary and goes in whole), then "<sha256> <size>" for
 // each chunk. It is kept under the SHA-256 of the file it joins into, not its own.
 pub const MANIFEST_MAGIC: str = "\u{0}borrow-chunks 2\n"
 

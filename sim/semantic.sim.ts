@@ -23,13 +23,14 @@ import { connect } from '../test/session.ts'
 // this: a body change made before a signature change went in still adds a call with the old
 // parameters, on lines nobody else touched.
 //
-// Modes: crdt (nothing refused; clashing edits counted as lost), merge (lines borrowed in the
-// integration, as `borrow push --no-symbols`), lock (lines held before editing), lock-read (and
-// `&` on the files that declare what a change calls), names (checked by names, `symbols: true`),
+// Modes: crdt (nothing refused; clashing edits counted as lost), merge (lines checked at the
+// integration, as `borrow push --no-symbols`), names (checked by names, `symbols: true`),
 // names-patch (the same, with a retry after `symbol-changed` costing PATCH of a task),
 // names-watch (watching the names a change calls), names-reserve (refactorings reserve the name
 // they change), names-rewrite (refactorings send the rewrite they make, `rewrites`) and
-// names-infer (a plain push: the server works the rewrite out from the refactoring's diff).
+// names-infer (a plain push: the server works the rewrite out from the refactoring's diff). The
+// lock modes of version 3, which held lines before editing, went with borrows; their runs are in
+// sim/results.txt.
 
 const FILES = 10
 const FUNCS = 10
@@ -43,8 +44,8 @@ const AGENTS = (process.env.SIM_AGENTS ?? '20').split(',').map(Number)
 // the function), for the `names-patch` mode: the agent reads that function and fixes its calls.
 const PATCH = Number(process.env.SIM_PATCH ?? 0.25)
 
-type Mode = 'crdt' | 'merge' | 'lock' | 'lock-read' | 'names' | 'names-patch' | 'names-watch' | 'names-reserve' | 'names-rewrite' | 'names-infer'
-const MODES = (process.env.SIM_MODES ?? 'crdt,merge,lock,lock-read,names,names-patch,names-watch,names-reserve,names-rewrite,names-infer').split(',') as Mode[]
+type Mode = 'crdt' | 'merge' | 'names' | 'names-patch' | 'names-watch' | 'names-reserve' | 'names-rewrite' | 'names-infer'
+const MODES = (process.env.SIM_MODES ?? 'crdt,merge,names,names-patch,names-watch,names-reserve,names-rewrite,names-infer').split(',') as Mode[]
 
 const say = (...parts: unknown[]) => appendFileSync(process.env.SIM_OUT ?? 'sim/results.txt', parts.join(' ') + '\n')
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -237,27 +238,6 @@ function edit(files: Record<string, string>, t: Task, who: string): Edit {
   return { changes, regions, rewrites: [{ from: `${name}(a, v${old})`, to: `${name}(a, v${old + 1})` }] }
 }
 
-// The regions a task holds before editing, in the lock modes: a body task its function's lines;
-// a signature task the lines it will change (the declaration and every call).
-function toHold(files: Record<string, string>, t: Task): string[] {
-  if (t.kind === 'sig') return edit(files, t, 'plan').regions
-  const path = fileName(t.f)
-  const at = files[path].split('\n').findIndex((l) => l.startsWith(`export function ${fnName(t.f, t.fn)}(`)) + 1
-  return [`${path}#L${at}-${at + LINES - 1}`]
-}
-
-async function hold(a: Agent, task: string, regions: string[], base: number) {
-  const r = await a.send('borrow', { task, targets: regions.map((region) => ({ pointer: 'main', region, base })), kind: 'mut', wait: true })
-  if (r.status === 200) return true
-  if (r.status !== 202) {
-    count(r)
-    return false
-  }
-  const e = await a.take((x) => (x.event === 'granted' || x.event === 'refused') && x.task === task)
-  if (e.event === 'refused') count({ body: { reason: `waited, then ${e.reason ?? e.why}` } })
-  return e.event === 'granted'
-}
-
 interface Result {
   wall: number
   redone: number
@@ -286,7 +266,6 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
     conns.map(async (a, i) => {
       const r = rng(seed * 1000 + i)
       const task = `t${i}`
-      await a.send('open', { task })
       for (let n = 0; n < TASKS; n++) {
         const t: Task = {
           kind: r() < SIG ? 'sig' : 'body',
@@ -302,24 +281,7 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
           tries++
           maxTries = Math.max(maxTries, tries)
           if (tries > 1 && t.kind === 'sig') sigRedone++
-          let { v, files } = await readAll(repo, a)
-          const locking = mode === 'lock' || mode === 'lock-read'
-          if (locking) {
-            const before = performance.now()
-            if (mode === 'lock-read' && t.kind === 'body') {
-              // What the change will depend on: the files that declare the functions it calls.
-              const deps = [...new Set(t.callees.map(apiFile))]
-              await a.send('borrow', { task, targets: deps.map((region) => ({ pointer: 'main', region, base: v })), kind: 'shared' })
-            }
-            const got = await hold(a, task, toHold(files, t), v)
-            waitMs += performance.now() - before
-            if (!got) {
-              await a.send('release', { task })
-              redone++
-              continue
-            }
-            ;({ v, files } = await readAll(repo, a))
-          }
+          const { v, files } = await readAll(repo, a)
           if (mode === 'names-watch' || mode === 'names-reserve') {
             // Watch the names the change will use; if one is written meanwhile, stop and start
             // over at once rather than finish a change that will be refused.
@@ -351,11 +313,8 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
           for (const [p, text] of Object.entries(e.changes)) changes[p] = await repo.put(text)
           // names-infer sends no rewrites and lets the server work them out; the other names modes
           // turn that off, to measure each idea on its own.
-          const extra = locking
-            ? {}
-            : { borrow: true, ...(mode.startsWith('names') ? { symbols: true } : {}), ...(mode === 'names-rewrite' && e.rewrites ? { rewrites: e.rewrites } : {}), ...(mode.startsWith('names') && mode !== 'names-infer' ? { infer: false } : {}) }
+          const extra = { ...(mode.startsWith('names') ? { symbols: true } : {}), ...(mode === 'names-rewrite' && e.rewrites ? { rewrites: e.rewrites } : {}), ...(mode.startsWith('names') && mode !== 'names-infer' ? { infer: false } : {}) }
           const out = await a.send('integrate', { task, op: crypto.randomUUID(), pointer: 'main', base: v, changes, ...extra })
-          if (locking) await a.send('release', { task })
           if (out.status === 200 && out.body.status === 'integrated') break
           count(out)
           const why = String(out.body?.reason ?? out.status)

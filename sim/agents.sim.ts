@@ -4,8 +4,9 @@ import { describe, test } from 'vitest'
 import { Repo } from '../test/client.ts'
 import { connect } from '../test/session.ts'
 
-// Many agents change one repository at once, each borrowing in one of four ways, against the
-// real server. Run with `bun run sim` (it is not part of `bun run check`); it prints a table.
+// Many agents change one repository at once, against the real server. Since version 4 nothing is
+// held before editing, so there is one way: each change is checked as it goes in. (The runs of
+// version 3, which compared holding lines, files or the repository first, are in sim/results.txt.) Run with `bun run sim` (it is not part of `bun run check`); it prints a table.
 //
 // The repository has FILES files of FUNCS functions, each LINES lines long. A task picks a
 // function, takes THINK_MS to work out its change (the time an agent would spend editing), and
@@ -19,8 +20,8 @@ const THINK_MS = Number(process.env.SIM_THINK_MS ?? 300)
 const TASKS = Number(process.env.SIM_TASKS ?? 8)
 const AGENTS = (process.env.SIM_AGENTS ?? '1,5,10,20').split(',').map(Number)
 
-type Mode = 'line-at-push' | 'line-in-integrate' | 'line-ahead' | 'file-ahead' | 'repo-ahead'
-const MODES = (process.env.SIM_MODES ?? 'line-at-push,line-in-integrate,line-ahead,file-ahead,repo-ahead').split(',') as Mode[]
+type Mode = 'line-at-push'
+const MODES: Mode[] = ['line-at-push']
 
 // Vitest keeps a test's console to itself, so what the simulation reports goes to a file too.
 const say = (...parts: unknown[]) => appendFileSync(process.env.SIM_OUT ?? 'sim/results.txt', parts.join(' ') + '\n')
@@ -112,35 +113,13 @@ function change(text: string, f: number, fn: number, who: string) {
   const lines = text.split('\n')
   const at = lines.findIndex((l) => l.startsWith(`f${f} fn${fn} line0`))
   for (const k of [5, 12]) lines[at + k] = `f${f} fn${fn} line${k} by ${who} ${crypto.randomUUID().slice(0, 8)}`
-  // The changed lines, 1-based, as the command borrows them (one region per changed line).
-  return { text: lines.join('\n'), regions: [at + 6, at + 13].map((n) => `#L${n}-${n}`) }
+  return { text: lines.join('\n') }
 }
 
 interface Result {
   wall: number
   redone: number
   waitMs: number
-}
-
-// Borrows `region` and answers what it was granted on (`at`: the pointer's version then and the
-// file's hash there), or undefined when it was refused.
-async function hold(a: Agent, task: string, region: string, base: number): Promise<{ version: number; files: Record<string, string> } | undefined> {
-  const r = await a.send('borrow', { task, targets: [{ pointer: 'main', region, base }], kind: 'mut', wait: true })
-  if (r.status === 200) return r.body.at.main
-  if (r.status !== 202) {
-    count(r)
-    if (process.env.SIM_DEBUG) say('borrow', task, region, 'base', base, r.status, JSON.stringify(r.body))
-    return undefined
-  }
-  const e = await a.take((x) => (x.event === 'granted' || x.event === 'refused') && x.task === task)
-  if (e.event === 'refused') count({ body: { reason: `waited, then ${e.reason ?? e.why}` } })
-  return e.event === 'granted' ? e.at.main : undefined
-}
-
-async function textOf(repo: Repo, hash: string) {
-  let text = texts.get(hash)
-  if (text === undefined) texts.set(hash, (text = await repo.text(hash)))
-  return text
 }
 
 async function run(mode: Mode, agents: number, hot: boolean, seed: number): Promise<Result> {
@@ -153,7 +132,6 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
     conns.map(async (a, i) => {
       const r = rng(seed * 1000 + i)
       const task = `t${i}`
-      await a.send('open', { task })
       for (let n = 0; n < TASKS; n++) {
         // A hot workload sends half the tasks to the first two files, as when agents work on
         // the same feature.
@@ -161,42 +139,11 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
         const fn = Math.floor(r() * FUNCS)
         const path = fileName(f)
         for (;;) {
-          let { v, text } = await read(repo, a, path)
-          if (mode !== 'line-at-push' && mode !== 'line-in-integrate') {
-            const region = mode === 'file-ahead' ? path : mode === 'repo-ahead' ? 'src' : `${path}#L${startLine(fn)}-${startLine(fn) + LINES - 1}`
-            const before = performance.now()
-            // The region is named in the numbers of the version read; lines move as others
-            // integrate, so a function is found again by its first line.
-            const lines = text.split('\n')
-            const at = lines.findIndex((l) => l.startsWith(`f${f} fn${fn} line0`)) + 1
-            const named = mode === 'line-ahead' ? `${path}#L${at}-${at + LINES - 1}` : region
-            const got = await hold(a, task, named, v)
-            waitMs += performance.now() - before
-            if (!got) {
-              redone++
-              continue
-            }
-            // The grant says which version it was granted on, so the file is not asked for again.
-            v = got.version
-            text = await textOf(repo, got.files[path]!)
-          }
+          const { v, text } = await read(repo, a, path)
           await sleep(THINK_MS)
           const c = change(text, f, fn, `sim-${i}`)
-          if (mode === 'line-at-push') {
-            const b = await a.send('borrow', { task, targets: c.regions.map((r) => ({ pointer: 'main', region: path + r, base: v })), kind: 'mut' })
-            if (b.status !== 200) {
-              count(b)
-              if (process.env.SIM_DEBUG) say('borrow', b.status, JSON.stringify(b.body))
-              redone++
-              continue
-            }
-          }
           const hash = await repo.put(c.text)
-          // line-in-integrate borrows the changed lines in the integration itself (`borrow: true`),
-          // which gives them back when it is refused, so it sends no release.
-          const inIntegrate = mode === 'line-in-integrate'
-          const out = await a.send('integrate', { task, op: crypto.randomUUID(), pointer: 'main', base: v, changes: { [path]: hash }, ...(inIntegrate ? { borrow: true } : {}) })
-          if (!inIntegrate) await a.send('release', { task })
+          const out = await a.send('integrate', { task, op: crypto.randomUUID(), pointer: 'main', base: v, changes: { [path]: hash } })
           if (out.status === 200) break
           count(out)
           if (process.env.SIM_DEBUG) say('integrate', out.status, JSON.stringify(out.body))

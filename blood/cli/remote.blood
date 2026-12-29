@@ -348,8 +348,7 @@ pub struct Reply {
 pub struct Session {
     conn: http.WsConn,
     next: u64,
-    // A random prefix for request ids: the server keeps a waiting borrow's id, so ids must not
-    // repeat across connections.
+    // A random prefix for request ids, so that ids do not repeat across connections.
     prefix: str,
     events: Vec<std.json.Value>,
 }
@@ -478,7 +477,7 @@ pub fn refusal(what: str, r: Reply) -> Fail {
     oops("$what refused: ${refusal_words(reason)}$detail")
 }
 
-// Watches Ctrl-C (SIGINT) and SIGTERM while a command waits, so it can give back what it holds
+// Watches Ctrl-C (SIGINT) and SIGTERM while a command waits, so it can withdraw what it waits for
 // before it stops. Without a way to watch signals the command waits as before.
 pub fn watch_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
     try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?) } catch { std.sys.IoError { .. } => .None }
@@ -504,8 +503,8 @@ pub fn stopped(watch: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Sig
 // The exit status of a command that Ctrl-C stopped, as shells give one (128 + SIGINT).
 pub const STOPPED: u8 = 130
 
-// Waits for a notice that `wanted` accepts, sending a heartbeat for `task` every few seconds so
-// the lease does not run out meanwhile. Answers none when Ctrl-C or SIGTERM stops the wait.
+// Waits for a notice that `wanted` accepts, asking for `task` every few seconds so that the
+// connection never sits idle. Answers none when Ctrl-C or SIGTERM stops the wait.
 pub fn Session.wait_event(mut s: Session, task: str, watch: Option<std.sys.SignalWatcher>, wanted: std.json.Value -> bool) -> Option<std.json.Value>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { Fail } {
     let quiet: u64 = 0
@@ -522,9 +521,9 @@ pub fn Session.wait_event(mut s: Session, task: str, watch: Option<std.sys.Signa
             quiet = quiet + 1
             if quiet >= 5 {
                 quiet = 0
-                let hb = std.json.object()
-                hb.push("task", jstr(task))
-                let _ = s.send("heartbeat", move hb)?
+                let q = std.json.object()
+                q.push("task", jstr(task))
+                let _ = s.send("task", move q)?
             }
         }
     }

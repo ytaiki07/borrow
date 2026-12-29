@@ -1,7 +1,7 @@
 namespace bserver
 
-// One repository: its versions, pointers, tags, freezes, conditions, tasks, borrows, waits and
-// pending integrations, kept in the repository's SQLite database (one Durable Object on Workers,
+// One repository: its versions, pointers, tags, freezes, conditions, tasks, footprints, watches
+// and pending integrations, kept in the repository's SQLite database (one Durable Object on Workers,
 // one file on a VM). Every message runs as one attempt that the host wraps in a transaction (see
 // bhost.Host.io), so a message either happens whole or not at all.
 
@@ -15,34 +15,31 @@ pub fn schema() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS versions (id INTEGER PRIMARY KEY AUTOINCREMENT, parent INTEGER, tree TEXT NOT NULL, task TEXT, agent TEXT, at INTEGER NOT NULL, message TEXT, merged INTEGER)",
         "CREATE TABLE IF NOT EXISTS pointers (name TEXT PRIMARY KEY, version INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS tags (pointer TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (pointer, tag))",
-        "CREATE TABLE IF NOT EXISTS freezes (pointer TEXT PRIMARY KEY, paths TEXT NOT NULL, borrow TEXT NOT NULL, until INTEGER, since INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS freezes (pointer TEXT PRIMARY KEY, paths TEXT NOT NULL, until INTEGER, since INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS conditions (target TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (target, name))",
         "CREATE TABLE IF NOT EXISTS checks (tree TEXT NOT NULL, name TEXT NOT NULL, passed INTEGER NOT NULL, PRIMARY KEY (tree, name))",
-        "CREATE TABLE IF NOT EXISTS tasks (task TEXT PRIMARY KEY, agent TEXT NOT NULL, lease_until INTEGER NOT NULL, active_at INTEGER NOT NULL DEFAULT 0)",
-        "CREATE TABLE IF NOT EXISTS borrows (id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL, start INTEGER, \"end\" INTEGER, base INTEGER NOT NULL, bstart INTEGER, bend INTEGER, blob TEXT, since INTEGER NOT NULL, frozen_ms INTEGER NOT NULL DEFAULT 0, stale INTEGER NOT NULL DEFAULT 0)",
+        // Which agent a task belongs to, and when it last integrated or watched.
+        "CREATE TABLE IF NOT EXISTS tasks (task TEXT PRIMARY KEY, agent TEXT NOT NULL, at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS pending (id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL UNIQUE, task TEXT NOT NULL, agent TEXT NOT NULL, parts TEXT NOT NULL, reason TEXT NOT NULL, trees TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0, ahead TEXT NOT NULL DEFAULT '{}', announced TEXT NOT NULL DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS ops (op TEXT PRIMARY KEY, outcome TEXT NOT NULL)",
-        "CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY AUTOINCREMENT, req TEXT UNIQUE, task TEXT NOT NULL UNIQUE, agent TEXT NOT NULL, targets TEXT NOT NULL, at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)",
         // What each version's integration read and wrote, by name (see footprint.blood).
         "CREATE TABLE IF NOT EXISTS footprints (version INTEGER PRIMARY KEY, pointer TEXT NOT NULL, reads TEXT NOT NULL, writes TEXT NOT NULL, rewrites TEXT NOT NULL DEFAULT '[]')",
         // Names a task watches: it hears `symbol-changed` when an integration writes one. A
         // `write` watch also reserves the name: other tasks' integrations checked by names that
-        // read or write it wait their turn (`symbol-reserved`) until the task integrates.
-        "CREATE TABLE IF NOT EXISTS watches (task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'read', PRIMARY KEY (task, pointer, name))",
+        // read or write it wait their turn (`symbol-reserved`) until the task integrates. A watch
+        // ends at `until` unless the task sends `watch` again.
+        "CREATE TABLE IF NOT EXISTS watches (task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'read', until INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (task, pointer, name))",
         // Indexes for the queries each message makes, so that they cost the rows they need and not
         // the whole table.
-        "CREATE INDEX IF NOT EXISTS borrows_by_place ON borrows (pointer, path)",
-        "CREATE INDEX IF NOT EXISTS borrows_by_task ON borrows (task)",
-        "CREATE INDEX IF NOT EXISTS tasks_by_lease ON tasks (lease_until)",
         "CREATE INDEX IF NOT EXISTS pending_by_task ON pending (task)",
         "CREATE INDEX IF NOT EXISTS footprints_by_pointer ON footprints (pointer, version)",
     ]
 }
 
 priv fn tables() -> Vec<str> {
-    ["trees", "tree_nodes", "versions", "pointers", "tags", "freezes", "conditions", "checks", "tasks", "borrows", "pending", "ops", "waits", "meta", "log", "footprints", "watches"]
+    ["trees", "tree_nodes", "versions", "pointers", "tags", "freezes", "conditions", "checks", "tasks", "pending", "ops", "meta", "log", "footprints", "watches"]
 }
 
 // The schema's version, kept in meta under 'schema'. Each migration takes a database from the
@@ -50,7 +47,7 @@ priv fn tables() -> Vec<str> {
 // run, in order, in the same attempt (so it happens whole or not at all). A database whose
 // version is newer than SCHEMA was written by a newer borrow; this one refuses it rather than
 // guess at tables it does not know.
-pub const SCHEMA: i64 = 7
+pub const SCHEMA: i64 = 8
 
 priv fn column_exists(table: str, column: str) -> bool needs { bhost.Host } fails { Broken } {
     exists("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [atext(table), atext(column)])?
@@ -75,15 +72,12 @@ priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
         return
     }
     if version == 4 {
-        // Indexes on borrows, tasks and pending (see schema()).
-        for statement in schema() {
-            if statement.starts_with("CREATE INDEX") { exec(statement, [])? }
-        }
+        // Indexes on tasks and pending (borrows had them too, until schema 8).
+        exec("CREATE INDEX IF NOT EXISTS pending_by_task ON pending (task)", [])?
         return
     }
     if version == 5 {
-        // Tasks gained when they last did something other than heartbeats (CONTENDED_IDLE_MS).
-        if !column_exists("tasks", "active_at")? { exec("ALTER TABLE tasks ADD COLUMN active_at INTEGER NOT NULL DEFAULT 0", [])? }
+        // Tasks gained when they last did something other than heartbeats (dropped in schema 8).
         return
     }
     if version == 6 {
@@ -97,6 +91,19 @@ priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
         exec("CREATE TABLE IF NOT EXISTS footprints (version INTEGER PRIMARY KEY, pointer TEXT NOT NULL, reads TEXT NOT NULL, writes TEXT NOT NULL, rewrites TEXT NOT NULL DEFAULT '[]')", [])?
         exec("CREATE INDEX IF NOT EXISTS footprints_by_pointer ON footprints (pointer, version)", [])?
         exec("CREATE TABLE IF NOT EXISTS watches (task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'read', PRIMARY KEY (task, pointer, name))", [])?
+        return
+    }
+    if version == 8 {
+        // Borrows, waits and leases went: the server checks each integration against what changed
+        // since its base instead. Watches gained an end, tasks lost their lease, and freezes their
+        // policy for borrows.
+        exec("DROP TABLE IF EXISTS borrows", [])?
+        exec("DROP TABLE IF EXISTS waits", [])?
+        exec("DROP INDEX IF EXISTS tasks_by_lease", [])?
+        exec("DROP TABLE IF EXISTS tasks", [])?
+        exec("CREATE TABLE IF NOT EXISTS tasks (task TEXT PRIMARY KEY, agent TEXT NOT NULL, at INTEGER NOT NULL)", [])?
+        if column_exists("freezes", "borrow")? { exec("ALTER TABLE freezes DROP COLUMN borrow", [])? }
+        if !column_exists("watches", "until")? { exec("ALTER TABLE watches ADD COLUMN until INTEGER NOT NULL DEFAULT 0", [])? }
         return
     }
     fail Broken { message: "no migration to schema $version" }
@@ -126,101 +133,15 @@ pub fn create_schema() needs { bhost.Host } fails { Broken } {
 // ---------------------------------------------------------------------------------------------
 // Rows.
 
-pub struct Borrow {
-    id: i64,
-    task: str,
-    agent: str,
-    pointer: str,
-    kind: str,
-    path: str,
-    start: Option<i64>,
-    end: Option<i64>,
-    base: i64,
-    bstart: Option<i64>,
-    bend: Option<i64>,
-    blob: Option<str>,
-    since: i64,
-    frozen_ms: i64,
-    stale: i64,
-}
-
-pub fn Borrow.from_row(r: Row) -> Borrow {
-    Borrow {
-        id: r.int("id"),
-        task: r.text("task"),
-        agent: r.text("agent"),
-        pointer: r.text("pointer"),
-        kind: r.text("kind"),
-        path: r.text("path"),
-        start: r.opt_int("start"),
-        end: r.opt_int("end"),
-        base: r.int("base"),
-        bstart: r.opt_int("bstart"),
-        bend: r.opt_int("bend"),
-        blob: r.opt_text("blob"),
-        since: r.int("since"),
-        frozen_ms: r.int("frozen_ms"),
-        stale: r.int("stale"),
-    }
-}
-
-pub fn borrows_of(q: str, args: [Arg]) -> Vec<Borrow> needs { bhost.Host } fails { Broken } {
-    let out: Vec<Borrow> = []
-    for r in sql(q, args)? { out.push(Borrow.from_row(r)) }
-    out
-}
-
-// The paths whose borrows can cover `path`: the whole repository (""), each of its parents and
-// itself.
-pub fn covering_paths(path: str) -> Vec<str> {
-    let out: Vec<str> = [""]
-    for i in 0..path.len() {
-        if path.byte(i) == '/' { out.push(path[0..i].clone()) }
-    }
-    if path != "" { out.push(path.clone()) }
-    out
-}
-
-// The borrows on `pointer` (all but `except`'s) whose path is one of `paths`, asked for in
-// batches, as SQLite takes only so many values at once.
-pub fn borrows_on(pointer: str, paths: [str], except: Option<str>, mut_only: bool) -> Vec<Borrow> needs { bhost.Host } fails { Broken } {
-    let out: Vec<Borrow> = []
-    let at: u64 = 0
-    while at < paths.len() {
-        let upto = if at + 90 < paths.len() { at + 90 } else { paths.len() }
-        let marks = ""
-        let args: Vec<Arg> = [atext(pointer), aopt_text(except), aopt_text(except)]
-        for k in at..upto {
-            if marks != "" { marks.push(", ") }
-            marks.push("?")
-            args.push(atext(paths[k]))
-        }
-        let kind = if mut_only { " AND kind = 'mut'" } else { "" }
-        for b in borrows_of("SELECT * FROM borrows WHERE pointer = ? AND (? IS NULL OR task != ?)$kind AND path IN ($marks) ORDER BY id", args.view_of())? { out.push(b.clone()) }
-        at = upto
-    }
-    out
-}
-
-pub fn region_of(b: Borrow) -> str {
-    if b.start is .Some(s) {
-        if b.end is .Some(e) {
-            return bcore.line_region(b.path, s.to_u64(), e.to_u64()) ?? b.path.clone()
-        }
-    }
-    b.path.clone()
-}
-
 pub struct Freeze {
     pointer: str,
     paths: str,
-    borrow: str,
     until: Option<i64>,
     since: i64,
 }
 
 pub fn Freeze.from_row(r: Row) -> Freeze {
-    Freeze { pointer: r.text("pointer"), paths: r.text("paths"), borrow: r.text("borrow"), until: r.opt_int("until"), since: r.int("since") }
+    Freeze { pointer: r.text("pointer"), paths: r.text("paths"), until: r.opt_int("until"), since: r.int("since") }
 }
 
 pub fn Freeze.path_list(f: Freeze) -> Vec<str> {
@@ -231,25 +152,6 @@ pub fn Freeze.path_list(f: Freeze) -> Vec<str> {
             if as_str(.Some(items.get(i).clone())) is .Some(s) { out.push(s) }
         }
     }
-    out
-}
-
-pub struct Wait {
-    id: i64,
-    req: Option<str>,
-    task: str,
-    agent: str,
-    targets: str,
-    at: i64,
-}
-
-pub fn Wait.from_row(r: Row) -> Wait {
-    Wait { id: r.int("id"), req: r.opt_text("req"), task: r.text("task"), agent: r.text("agent"), targets: r.text("targets"), at: r.int("at") }
-}
-
-pub fn waits_of(q: str, args: [Arg]) -> Vec<Wait> needs { bhost.Host } fails { Broken } {
-    let out: Vec<Wait> = []
-    for r in sql(q, args)? { out.push(Wait.from_row(r)) }
     out
 }
 
@@ -285,59 +187,6 @@ pub fn pendings_of(q: str, args: [Arg]) -> Vec<Pending> needs { bhost.Host } fai
     let out: Vec<Pending> = []
     for r in sql(q, args)? { out.push(Pending.from_row(r)) }
     out
-}
-
-// A target after tags are expanded: one pointer and a normalized region.
-pub struct Resolved {
-    pointer: str,
-    reg: str,
-    base: Option<i64>,
-    // A waiting borrow follows its region as the pointer moves: lines rewritten while it waited
-    // widen it to what replaced them, and it is granted in the numbers of the current version.
-    follow: bool,
-}
-
-pub fn Resolved.to_json(t: Resolved) -> str {
-    if t.base is .Some(b) {
-        jo([("pointer", jq(t.pointer)), ("region", jq(t.reg)), ("base", ji(b))])
-    } else {
-        jo([("pointer", jq(t.pointer)), ("region", jq(t.reg))])
-    }
-}
-
-pub fn resolved_list(text: str) -> Vec<Resolved> {
-    let out: Vec<Resolved> = []
-    let .Some(v) = parse_json(std.bytes.of_str(text).view_of()) else { return out }
-    if v is .List { items } {
-        for i in 0..items.len() {
-            let o = items.get(i).clone()
-            out.push(Resolved {
-                pointer: as_str(field(o, "pointer")) ?? "",
-                reg: as_str(field(o, "region")) ?? "",
-                base: as_int(field(o, "base")),
-                follow: true,
-            })
-        }
-    }
-    out
-}
-
-pub struct Blocker {
-    pointer: str,
-    reg: str,
-    task: str,
-    agent: str,
-    waiting: bool,
-}
-
-pub fn Blocker.to_json(b: Blocker) -> str {
-    jo([("pointer", jq(b.pointer)), ("region", jq(b.reg)), ("task", jq(b.task)), ("agent", jq(b.agent)), ("waiting", jb(b.waiting))])
-}
-
-pub fn blockers_json(bs: [Blocker]) -> str {
-    let items: Vec<str> = []
-    for b in bs { items.push(b.to_json()) }
-    ja(items.view_of())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -401,15 +250,12 @@ pub fn receive(c: Ctx, caller: Caller, text: Option<str>) needs { bhost.Host } f
     let req: Option<str> = if msg is .Some(m) { as_str(field(m, "req")) } else { .None }
     let .Some(m) = msg else { return reply(req, 400, refusal_body(refuse(400, "bad-message"))) }
     if !is_object(m) { return reply(req, 400, refusal_body(refuse(400, "bad-message"))) }
-    let swept = sweep(c, false)?
+    let swept = sweep(false)?
     let kind = as_str(field(m, "type")) ?? ""
     let answer: (u64, str) = try {
         let a = message(c, caller, m)?
-        // A message that only reads changes nothing a wait or the alarm depends on.
-        if swept || !reads_only(kind) {
-            grant()?
-            schedule(c, false)?
-        }
+        // A message that only reads changes nothing the alarm depends on.
+        if swept || !reads_only(kind) { schedule(c, false)? }
         a
     } catch {
         Refusal { status, reason, detail } => return reply(req, status, refusal_body(Refusal { status, reason, detail })),
@@ -419,13 +265,9 @@ pub fn receive(c: Ctx, caller: Caller, text: Option<str>) needs { bhost.Host } f
 }
 
 pub fn alarm(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
-    let _ = sweep(c, true)?
+    let _ = sweep(true)?
     auto_gc(c)?
     drain()?
-    try { grant()? } catch {
-        Refusal { reason, .. } => fail Broken { message: "a wait could not be granted: $reason" },
-        _ => ?,
-    }
     schedule(c, true)?
 }
 
@@ -533,48 +375,23 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
     }
     need(caller, "agent")?
     let task = req_str(field(m, "task"), "task")?
-    if kind == "open" { return ok(open_task(c, caller, task)?) }
-    if kind == "task" {
-        // The task, and what its borrows hold up (only here, not on every heartbeat).
-        let info = task_info(caller.name, task)?.json
-        let body = info[0..info.len() - 1].clone()
-        return ok("$body,\"contended\":${contended_of(c, task)?}}")
-    }
-    if kind == "heartbeat" {
-        touch(c, caller, task)?
-        return ok(task_info(caller.name, task)?.json)
-    }
-    if kind == "borrow" {
-        let a = borrow(c, caller, task, m)?
-        active(task)?
-        return a
-    }
-    if kind == "cancel" { return ok(cancel_wait(caller, task, req_int(field(m, "wait"), "wait")?)?) }
+    if kind == "task" { return ok(task_info(caller.name, task)?) }
     if kind == "withdraw" { return ok(withdraw(caller, task, req_str(field(m, "op"), "op")?)?) }
     if kind == "outcome" { return ok(outcome_of(caller, task, req_str(field(m, "op"), "op")?)?) }
     if kind == "watch" {
-        touch(c, caller, task)?
-        return ok(watch(caller, task, m)?)
+        claim(caller, task)?
+        return ok(watch(caller, task, m, c.settings.watch_ms)?)
     }
-    if kind == "release" {
-        touch(c, caller, task)?
-        let pointer: Option<str> = as_str(field(m, "pointer"))
-        release_borrows(task, pointer, "released")?
-        active(task)?
-        return ok(task_info(caller.name, task)?.json)
+    if kind == "unwatch" {
+        claim(caller, task)?
+        return ok(unwatch(task, as_str(field(m, "pointer")))?)
     }
     if kind == "integrate" {
         let outcome = integrate(c, caller, task, m)?
-        active(task)?
         let status: u64 = if outcome.status == "rejected" { 409 } else if outcome.status == "queued" { 202 } else { 200 }
         return (status, outcome.json)
     }
     fail refuse(400, "bad-message")
-}
-
-// Notes that `task` did something other than a heartbeat (CONTENDED_IDLE_MS counts from this).
-priv fn active(task: str) needs { bhost.Host } fails { Broken } {
-    exec("UPDATE tasks SET active_at = ? WHERE task = ?", [aint(now()), atext(task)])?
 }
 
 // ---------------------------------------------------------------------------------------------

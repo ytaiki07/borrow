@@ -49,7 +49,7 @@ describe('the client refuses what it cannot do', () => {
     for (const args of [['help', 'push'], ['push', '--help']]) {
       const r = await cli(d, args, agent)
       expect(r.code).toBe(0)
-      expect(r.output).toContain('usage: borrow push [-m <message>] [--wait]')
+      expect(r.output).toContain('usage: borrow push [-m <message>] [--no-symbols]')
     }
     const unknown = await cli(d, ['frobnicate'], agent)
     expect([unknown.code, unknown.output.startsWith('borrow: unknown command frobnicate')]).toEqual([2, true])
@@ -92,13 +92,11 @@ describe('the client refuses what it cannot do', () => {
   test('pushing lines someone else changed after your version is refused, and nothing moves', async () => {
     const repo = await Repo.create({ 'a.txt': lines(3) })
     const wc = await cloned(repo)
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])
     await repo.integrate('a2', 't2', 1, { 'a.txt': lines(3).replace('line 2', 'theirs') })
     await writeFile(join(wc, 'a.txt'), lines(3).replace('line 2', 'mine'))
     const r = await cli(wc, ['push'], agent)
     expect(r.code).toBe(1)
-    expect(r.output).toContain('a.txt line 2 (numbered as in v1) was changed (or the file deleted) on main after v1')
+    expect(r.output).toContain('a.txt line 2 (numbered as in v1) was changed on main after v1')
     expect(await repo.version()).toBe(2)
     expect(await readFile(join(wc, 'a.txt'), 'utf8')).toBe(lines(3).replace('line 2', 'mine'))
   })
@@ -106,8 +104,6 @@ describe('the client refuses what it cannot do', () => {
   test('a whole file replaced from an old version after someone else changed it is refused', async () => {
     const repo = await Repo.create({ 'bin.dat': '\u0000a' })
     const wc = await cloned(repo)
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'bin.dat' }])
     await repo.integrate('a2', 't2', 1, { 'bin.dat': '\u0000b' })
     await writeFile(join(wc, 'bin.dat'), '\u0000c')
     const r = await cli(wc, ['push'], agent)
@@ -118,11 +114,6 @@ describe('the client refuses what it cannot do', () => {
   test('pull takes the server\'s version of a binary file both changed, keeps yours aside, and still brings in the rest', async () => {
     const repo = await Repo.create({ 'bin.dat': '\u0000a', 'b.txt': 'b\n' })
     const wc = await cloned(repo)
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [
-      { pointer: 'main', region: 'bin.dat' },
-      { pointer: 'main', region: 'b.txt' },
-    ])
     await repo.integrate('a2', 't2', 1, { 'bin.dat': '\u0000b', 'b.txt': 'B\n' })
     await writeFile(join(wc, 'bin.dat'), '\u0000c')
     const r = await cli(wc, ['pull'], agent)
@@ -137,13 +128,6 @@ describe('the client refuses what it cannot do', () => {
   test('pull settles files added on both sides, deleted on one side, or moved, and says what to redo', async () => {
     const repo = await Repo.create({ 'gone.txt': 'g\n', 'mine-gone.txt': 'm\n' })
     const wc = await cloned(repo)
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [
-      { pointer: 'main', region: 'gone.txt' },
-      { pointer: 'main', region: 'mine-gone.txt' },
-      { pointer: 'main', region: 'new.txt' },
-      { pointer: 'main', region: 'moved.txt' },
-    ])
     await repo.integrate('a2', 't2', 1, { 'gone.txt': null, 'mine-gone.txt': 'theirs\n', 'new.txt': 'theirs\n', 'moved.txt': 'g\n' })
     await writeFile(join(wc, 'gone.txt'), 'edited\n')
     await rm(join(wc, 'mine-gone.txt'))
@@ -164,8 +148,6 @@ describe('the client refuses what it cannot do', () => {
   test('pull keeps local changes to other lines of a file the server changed, and pushing them works', async () => {
     const repo = await Repo.create({ 'a.txt': lines(5) })
     const wc = await cloned(repo)
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L5-5' }])
     await repo.integrate('a2', 't2', 1, { 'a.txt': lines(5).replace('line 5', 'theirs') })
     await writeFile(join(wc, 'a.txt'), lines(5).replace('line 1', 'mine'))
     const r = await cli(wc, ['pull'], agent)
@@ -180,8 +162,6 @@ describe('the client refuses what it cannot do', () => {
   test('after a push is refused for the same lines, pull says which lines to redo and keeps the refused version', async () => {
     const repo = await Repo.create({ 'a.txt': lines(5) })
     const wc = await cloned(repo)
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L2-2' }])
     await repo.integrate('a2', 't2', 1, { 'a.txt': lines(5).replace('line 2', 'theirs') })
     const mine = lines(5).replace('line 2', 'mine').replace('line 4', 'also mine')
     await writeFile(join(wc, 'a.txt'), mine)

@@ -233,7 +233,7 @@ export function touchesInside(hunks: number[], start: number, end: number): bool
   })
 }
 
-// `ours` changes inside the borrowed `ranges` (flat [start, end, ...] in `base`) put into `theirs`.
+// `ours` changes inside `ranges` (flat [start, end, ...] in `base`) put into `theirs`.
 export function splice(base: string, ours: string, theirs: string, ranges: number[]): string | undefined {
   const b = encoder.encode(base)
   const o = encoder.encode(ours)

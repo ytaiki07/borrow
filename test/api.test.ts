@@ -42,14 +42,15 @@ describe('routes, names and roles', () => {
     expect((await repo.send('a1', 'move', { pointer: 'main', expect: 1, to: 1 })).status).toBe(403)
     expect((await repo.send('a1', 'tag', { pointer: 'main', tag: 'x' })).status).toBe(403)
     expect((await repo.send('a1', 'freeze', { pointer: 'main' })).status).toBe(403)
-    expect((await repo.send('ci', 'open', { task: 't' })).status).toBe(403)
+    expect((await repo.send('ci', 'task', { task: 't' })).status).toBe(403)
   })
 
   test('an agent cannot act on the task of another agent', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await repo.task('a1', 't1')
-    expect((await repo.send('a2', 'open', { task: 't1' })).body.reason).toBe('task-owned-by-another-agent')
-    expect((await repo.borrow('a2', 't1', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(403)
+    expect((await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' })).body.status).toBe('integrated')
+    expect((await repo.integrate('a2', 't1', 2, { 'a.txt': 'c\n' })).body.reason).toBe('task-owned-by-another-agent')
+    expect((await repo.send('a2', 'task', { task: 't1' })).status).toBe(403)
+    expect((await repo.send('a2', 'withdraw', { task: 't1', op: 'x' })).status).toBe(403)
   })
 })
 
@@ -81,91 +82,40 @@ describe('objects and initialization', () => {
   })
 })
 
-describe('borrowing', () => {
-  test('an overlapping &mut held by another task is refused with its holder', async () => {
+describe('integrating by lines', () => {
+  test('two changes to different lines of a file from the same version both go in, each spliced into the latest', async () => {
     const repo = await Repo.create({ 'a.txt': lines(10) })
-    await repo.task('a1', 't1')
-    await repo.task('a2', 't2')
-    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L3-5' }])).status).toBe(200)
-    const r = await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L5-6' }])
+    const base = await repo.version()
+    expect((await repo.integrate('a1', 't1', base, { 'a.txt': lines(10).replace('line 2\n', 'two\n') })).body.status).toBe('integrated')
+    expect((await repo.integrate('a2', 't2', base, { 'a.txt': lines(10).replace('line 8\n', 'eight\n') })).body.status).toBe('integrated')
+    expect(await repo.file('a.txt')).toBe(lines(10).replace('line 2\n', 'two\n').replace('line 8\n', 'eight\n'))
+  })
+
+  test('a change to lines that another integration changed after its base is refused as stale-base, naming them', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(10) })
+    const base = await repo.version()
+    await repo.integrate('a1', 't1', base, { 'a.txt': lines(10).replace('line 3\n', 'three\n') })
+    const r = await repo.integrate('a2', 't2', base, { 'a.txt': lines(10).replace('line 3\nline 4\n', 'x\ny\n') })
     expect(r.status).toBe(409)
-    expect(r.body).toEqual({
-      reason: 'busy',
-      detail: { holders: [{ pointer: 'main', region: 'a.txt#L3-5', task: 't1', agent: 'agent-1', waiting: false }], waiting: [] },
-    })
+    expect(r.body).toEqual({ status: 'rejected', reason: 'stale-base', detail: { pointer: 'main', path: 'a.txt', region: 'a.txt#L3-4' } })
+    expect(await repo.file('a.txt')).toBe(lines(10).replace('line 3\n', 'three\n'))
   })
 
-  test('borrowing several regions takes none of them when one is busy', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(10), 'b.txt': 'b\n' })
-    await repo.task('a1', 't1')
-    await repo.task('a2', 't2')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'b.txt' }])
-    const r = await repo.borrow('a2', 't2', [
-      { pointer: 'main', region: 'a.txt#L1-2' },
-      { pointer: 'main', region: 'b.txt' },
-    ])
-    expect(r.body.reason).toBe('busy')
-    expect((await repo.send('a2', 'task', { task: 't2' })).body.borrows).toEqual([])
+  test('two lines added at the same place both go in, the later after the earlier', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(3) })
+    const base = await repo.version()
+    await repo.integrate('a1', 't1', base, { 'a.txt': lines(3) + 'from 1\n' })
+    expect((await repo.integrate('a2', 't2', base, { 'a.txt': lines(3) + 'from 2\n' })).body.status).toBe('integrated')
+    expect(await repo.file('a.txt')).toBe(lines(3) + 'from 1\nfrom 2\n')
   })
 
-  test('a parent directory overlaps a file inside it', async () => {
-    const repo = await Repo.create({ 'src/a.txt': 'a\n' })
-    await repo.task('a1', 't1')
-    await repo.task('a2', 't2')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'src' }])
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'src/a.txt#L1-1' }])).body.reason).toBe('busy')
-  })
-
-  test('the same pointer and lines on two different pointers do not conflict, but one request cannot overlap itself', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(4) })
-    await repo.send('admin', 'createPointer', { name: 'release', from: 'main' })
-    await repo.task('a1', 't1')
-    await repo.task('a2', 't2')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'release', region: 'a.txt' }])).status).toBe(200)
-    const self = await repo.borrow('a1', 't1', [
-      { pointer: 'release', region: 'a.txt#L1-2' },
-      { pointer: 'release', region: 'a.txt#L2-3' },
-    ])
-    expect(self.body.reason).toBe('overlapping-targets')
-  })
-
-  test('a borrow of 3,000 files finds an overlap among them, and conflicts with another task, without checking every pair', async () => {
-    const files = Object.fromEntries(Array.from({ length: 3000 }, (_, i) => [`d${i % 30}/f${i}.txt`, `${i}\n`]))
-    const repo = await Repo.create(files)
-    await repo.task('a1', 't1')
-    await repo.task('a2', 't2')
-    const targets = Object.keys(files).map((region) => ({ pointer: 'main', region }))
-    // A directory at the end that covers a file near the start.
-    expect((await repo.borrow('a1', 't1', [...targets, { pointer: 'main', region: 'd0' }])).body.reason).toBe('overlapping-targets')
-    const start = performance.now()
-    expect((await repo.borrow('a1', 't1', targets)).status).toBe(200)
-    expect(performance.now() - start).toBeLessThan(5000)
-    const busy = await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'd29' }])
-    expect(busy.body.reason).toBe('busy')
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'd30' }])).status).toBe(200)
-  }, 60_000)
-
-  test('lines past the end of the file, lines of a binary file and malformed regions are refused', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(3), 'b.bin': new Uint8Array([1, 0, 2]) })
-    await repo.task('a1', 't1')
-    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L3-4' }])).body.reason).toBe('out-of-range')
-    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L4-3' }])).status).toBe(200)
-    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'b.bin#L1-1' }])).body.reason).toBe('not-lineable')
-    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: '/a.txt' }])).body.reason).toBe('bad-region')
-    expect((await repo.borrow('a1', 't1', [{ tag: 'nothing', region: 'a.txt' }])).body.reason).toBe('no-pointer-with-tag')
-  })
-
-  test('borrowing from an old base is refused when the borrowed lines changed since', async () => {
+  test('a change from an old version follows its lines when lines were added above them since', async () => {
     const repo = await Repo.create({ 'a.txt': lines(5) })
     const base = await repo.version()
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L2-2' }])
-    await repo.integrate('a1', 't1', base, { 'a.txt': lines(5).replace('line 2', 'two') })
-    await repo.task('a2', 't2')
-    const r = await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt#L1-3', base }])
-    expect(r.body.reason).toBe('stale-base')
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'a.txt', base }])).body.reason).toBe('stale-base')
+    await repo.integrate('a1', 't1', base, { 'a.txt': 'top\n' + lines(5) })
+    await repo.integrate('a1', 't1', base + 1, { 'a.txt': 'top\nmore\n' + lines(5) })
+    expect((await repo.integrate('a2', 't2', base, { 'a.txt': lines(5).replace('line 4', 'four') })).body.status).toBe('integrated')
+    expect(await repo.file('a.txt')).toBe('top\nmore\n' + lines(5).replace('line 4', 'four'))
   })
 })
 
@@ -174,11 +124,6 @@ describe('integrating', () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     const base = await repo.version()
     await repo.send('admin', 'freeze', { pointer: 'main' })
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [
-      { pointer: 'main', region: 'a.txt' },
-      { pointer: 'main', region: 'b.txt' },
-    ])
     expect((await repo.integrate('a1', 't1', base, { 'a.txt': 'A\n' }, 'main', 'op-1')).status).toBe(202)
     const second = await repo.integrate('a1', 't1', base, { 'b.txt': 'B\n' }, 'main', 'op-2')
     expect([second.status, second.body.reason]).toEqual([409, 'already-pending'])
@@ -189,11 +134,7 @@ describe('integrating', () => {
   test("an op another task already used is refused rather than answered with that task's outcome", async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     const base = await repo.version()
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     expect((await repo.integrate('a1', 't1', base, { 'a.txt': 'A\n' }, 'main', 'op-shared')).body.status).toBe('integrated')
-    await repo.task('a2', 't2')
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
     const r = await repo.integrate('a2', 't2', base, { 'b.txt': 'B\n' }, 'main', 'op-shared')
     expect([r.status, r.body.reason]).toEqual([409, 'op-in-use'])
     expect(await repo.file('b.txt')).toBe('b\n')
@@ -202,8 +143,6 @@ describe('integrating', () => {
   test('a commit message that is not a string, or is longer than 4096 characters, is refused', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const base = await repo.version()
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const changes = { 'a.txt': await repo.put('b\n') }
     for (const message of [42, 'x'.repeat(4097)]) {
       const r = await repo.send('a1', 'integrate', { task: 't1', op: crypto.randomUUID(), pointer: 'main', base, changes, message })
@@ -215,8 +154,6 @@ describe('integrating', () => {
   test('a push can record the version of another pointer it merges, which must exist', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const base = await repo.version()
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const changes = { 'a.txt': await repo.put('b\n') }
     for (const [merged, reason] of [[0, 'bad-merged'], ['1', 'bad-merged'], [999, 'no-such-version']] as const) {
       const r = await repo.send('a1', 'integrate', { task: 't1', op: crypto.randomUUID(), pointer: 'main', base, changes, merged })
@@ -228,61 +165,34 @@ describe('integrating', () => {
     expect((await repo.send('admin', 'version', { version: base })).body.merged).toBeNull()
   })
 
-  test('a change outside the borrowed lines is refused', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(5) })
+  test('a file added, deleted or not text goes in whole, refused as stale-path when someone changed it after the base', async () => {
+    const bin = new Uint8Array([0, 1, 2, 3])
+    const repo = await Repo.create({ 'a.txt': lines(3), 'b.bin': bin })
     const base = await repo.version()
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L1-2' }])
-    const r = await repo.integrate('a1', 't1', base, { 'a.txt': lines(5).replace('line 4', 'four') })
-    expect(r.status).toBe(409)
-    expect(r.body).toEqual({ status: 'rejected', reason: 'uncovered', detail: { pointer: 'main', path: 'a.txt' } })
+    expect((await repo.integrate('a1', 't1', base, { 'new.txt': 'n\n' })).body.status).toBe('integrated')
+    expect((await repo.integrate('a2', 't2', base, { 'new.txt': 'm\n' })).body).toEqual({ status: 'rejected', reason: 'stale-path', detail: { pointer: 'main', path: 'new.txt' } })
+    expect((await repo.integrate('a1', 't1', base, { 'b.bin': new Uint8Array([0, 9]) as unknown as string })).body.status).toBe('integrated')
+    expect((await repo.integrate('a2', 't2', base, { 'b.bin': new Uint8Array([0, 8]) as unknown as string })).body.reason).toBe('stale-path')
+    expect((await repo.integrate('a2', 't2', base + 2, { 'a.txt': null })).body.status).toBe('integrated')
+    expect((await repo.integrate('a1', 't1', base, { 'a.txt': lines(3).replace('line 1', 'one') })).body.reason).toBe('stale-path')
   })
 
-  test('creating or deleting a file needs the whole file, and an unborrowed file is refused', async () => {
-    const repo = await Repo.create({ 'a.txt': lines(3) })
-    const base = await repo.version()
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L1-3' }])
-    expect((await repo.integrate('a1', 't1', base, { 'a.txt': null })).body.reason).toBe('uncovered')
-    expect((await repo.integrate('a1', 't1', base, { 'new.txt': 'n\n' })).body.reason).toBe('uncovered')
-  })
-
-  test('a whole-file change is refused when the file changed on the pointer after the base', async () => {
+  test('a change is refused when the same line changed on the pointer after the base', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const base = await repo.version()
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     await repo.integrate('a1', 't1', base, { 'a.txt': 'b\n' })
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    expect((await repo.integrate('a1', 't1', base, { 'a.txt': 'c\n' })).body.reason).toBe('stale-path')
+    expect((await repo.integrate('a1', 't1', base, { 'a.txt': 'c\n' })).body.reason).toBe('stale-base')
   })
 
   test('a change identical to the pointer is refused as empty', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     expect((await repo.integrate('a1', 't1', await repo.version(), { 'a.txt': 'a\n' })).body.reason).toBe('no-changes')
-  })
-
-  test('a task whose & dependency changed cannot integrate until it reads again', async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
-    const base = await repo.version()
-    await repo.task('a1', 't1')
-    await repo.task('a2', 't2')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'b.txt' }], 'shared')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
-    await repo.integrate('a2', 't2', base, { 'b.txt': 'B\n' })
-    const r = await repo.integrate('a1', 't1', base, { 'a.txt': 'A\n' })
-    expect(r.body).toEqual({ status: 'rejected', reason: 'dependency-changed', detail: { regions: ['b.txt'] } })
   })
 
   test('a failed required check rejects the integration', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
     const base = await repo.version()
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const q = await repo.integrate('a1', 't1', base, { 'a.txt': 'b\n' })
     expect(q.body.reason).toBe('checks')
     await repo.send('ci', 'check', { tree: q.body.trees.main, name: 'ci', passed: false })
@@ -292,7 +202,6 @@ describe('integrating', () => {
 
   test('malformed integrations are refused before anything is checked', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await repo.task('a1', 't1')
     const send = (body: unknown) => repo.send('a1', 'integrate', { task: 't1', ...(body as object) })
     expect((await send({ pointer: 'main', base: 1, changes: {} })).body.reason).toBe('bad-op')
     expect((await send({ op: 'x', pointer: 'main', base: 1, changes: { 'a.txt#L1': null } })).body.reason).toBe('bad-path')
@@ -325,8 +234,6 @@ describe('pointers, tags and freezes', () => {
     await repo.send('admin', 'createPointer', { name: 'release', from: 'main' })
     await repo.send('admin', 'tag', { pointer: 'release', tag: 'protected' })
     await repo.send('admin', 'condition', { tag: 'protected', check: 'qa' })
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const v = (await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' })).body.versions.main
     const r = await repo.send('admin', 'move', { pointer: 'release', expect: 1, to: v })
     expect(r.body).toEqual({ reason: 'checks-required', detail: { missing: ['qa'], failed: [] } })
@@ -337,15 +244,6 @@ describe('pointers, tags and freezes', () => {
     expect((await repo.send('admin', 'tag', { pointer: 'main', tag: 'sys:freeze' })).body.reason).toBe('reserved-tag')
     expect((await repo.send('admin', 'createPointer', { name: 'a b', from: 'main' })).body.reason).toBe('bad-pointer-name')
     expect((await repo.send('admin', 'createPointer', { name: 'main', from: 'main' })).body.reason).toBe('pointer-exists')
-  })
-
-  test('a freeze that rejects borrows refuses &mut inside its paths only', async () => {
-    const repo = await Repo.create({ 'db/m.sql': 'm\n', 'a.txt': 'a\n' })
-    await repo.send('admin', 'freeze', { pointer: 'main', paths: ['db'], borrow: 'reject' })
-    await repo.task('a1', 't1')
-    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'db/m.sql' }])).body.reason).toBe('frozen')
-    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])).status).toBe(200)
-    expect((await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'db' }], 'shared')).status).toBe(200)
   })
 
   test('a frozen pointer cannot be frozen twice, moved without approval, or frozen on lines', async () => {
@@ -359,67 +257,22 @@ describe('pointers, tags and freezes', () => {
   })
 })
 
-describe('waiting for borrows', () => {
-  test("a req that another task already waits with is refused, and does not hand over that task's wait", async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
-    await repo.task('a1', 't0')
-    await repo.borrow('a1', 't0', [
-      { pointer: 'main', region: 'a.txt' },
-      { pointer: 'main', region: 'b.txt' },
-    ])
-    await repo.task('a2', 't1')
-    const first = await repo.send('a2', 'borrow', { task: 't1', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true, req: 'same' })
-    expect(first.status).toBe(202)
-    await repo.task('a1', 't2')
-    const second = await repo.send('a1', 'borrow', { task: 't2', targets: [{ pointer: 'main', region: 'b.txt' }], wait: true, req: 'same' })
-    expect([second.status, second.body.reason]).toEqual([409, 'req-in-use'])
-    expect((await repo.send('a1', 'task', { task: 't2' })).body.waits).toEqual([])
-  })
-
-  test('a task already waiting cannot borrow anything else until the wait ends', async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
-    await repo.task('a1', 't1')
-    await repo.task('a2', 't2')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    await repo.send('a2', 'borrow', { task: 't2', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
-    expect((await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])).body.reason).toBe('waiting')
-  })
-
-  test('a wait that would close a cycle of tasks waiting on each other is refused as a deadlock', async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
-    await repo.task('a1', 't1')
-    await repo.task('a2', 't2')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
-    await repo.borrow('a2', 't2', [{ pointer: 'main', region: 'b.txt' }])
-    const w1 = await repo.send('a1', 'borrow', { task: 't1', targets: [{ pointer: 'main', region: 'b.txt' }], wait: true })
-    expect(w1.status).toBe(202)
-    const w2 = await repo.send('a2', 'borrow', { task: 't2', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
-    expect(w2.status).toBe(409)
-    expect(w2.body.reason).toBe('deadlock')
-  })
-
-  test('a & never waits, and only an existing wait of the task can be cancelled', async () => {
-    const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await repo.task('a1', 't1')
-    const r = await repo.send('a1', 'borrow', { task: 't1', kind: 'shared', targets: [{ pointer: 'main', region: 'a.txt' }], wait: true })
-    expect(r.body.reason).toBe('shared-never-waits')
-    expect((await repo.send('a1', 'cancel', { task: 't1', wait: 99 })).body.reason).toBe('no-such-wait')
-  })
-
+describe('messages', () => {
   test('a message on the connection that is not JSON, of an unknown type or for no task is refused', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
-    await repo.task('a1', 't1')
     const s = await repo.connection('a1')
     expect(await s.request('not json')).toMatchObject({ status: 400, body: { reason: 'bad-message' } })
     expect(await s.request({ req: 'r1', type: 'dance', task: 't1' })).toMatchObject({ req: 'r1', status: 400, body: { reason: 'bad-message' } })
-    expect(await s.request({ req: 'r2', type: 'heartbeat' })).toMatchObject({ status: 400, body: { reason: 'bad-task' } })
-    expect(await s.request({ req: 'r3', type: 'heartbeat', task: 'nope' })).toMatchObject({ status: 404, body: { reason: 'no-such-task' } })
+    expect(await s.request({ req: 'r2', type: 'task' })).toMatchObject({ status: 400, body: { reason: 'bad-task' } })
+    expect(await s.request({ req: 'r3', type: 'task', task: 'nope' })).toMatchObject({ status: 404, body: { reason: 'no-such-task' } })
+    for (const type of ['open', 'heartbeat', 'borrow', 'cancel', 'release'])
+      expect(await s.request({ req: type, type, task: 't1' }), type).toMatchObject({ status: 400, body: { reason: 'bad-message' } })
   })
 
-  test('a checker cannot use the connection to borrow', async () => {
+  test('a checker cannot use the connection to integrate', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     const s = await repo.connection('ci')
-    expect(await s.request({ req: 'r1', type: 'heartbeat', task: 't1' })).toMatchObject({ status: 403 })
+    expect(await s.request({ req: 'r1', type: 'integrate', task: 't1' })).toMatchObject({ status: 403 })
   })
 })
 

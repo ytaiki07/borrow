@@ -174,32 +174,27 @@ pub fn integrate(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> Out
     if queued.is_some() || taken { fail refuse(409, "op-in-use") }
     // Outcomes stored before ops were kept per task are still answered as they were.
     if one("SELECT outcome FROM ops WHERE op = ?", [atext(op)])? is .Some(legacy) { return Outcome.stored(legacy.text("outcome")) }
-    // A task has at most one integration waiting (OnePendingPerTask in spec/Borrow.tla).
+    // A task has at most one integration waiting (OnePendingPerTask in spec/Integrate.tla).
     if one("SELECT * FROM pending WHERE task = ?", [atext(task)])? is .Some(w) {
         fail refuse_with(409, "already-pending", jo([("pending", ji(w.int("id")))]))
     }
-    touch(c, caller, task)?
+    claim(caller, task)?
     let parts = parse_message_parts(body)?
     for p in parts {
         if p.merged is .Some(v) {
             if !exists("SELECT 1 FROM versions WHERE id = ?", [aint(v)])? { fail refuse_with(404, "no-such-version", jo([("version", ji(v))])) }
         }
     }
-    // With `borrow: true`, the integration borrows what it changes in the same step, so nothing
-    // is held between borrowing and integrating (a Borrow then an Integrate in spec/Borrow.tla,
-    // with nothing in between); if it is refused, those borrows are given back.
     // The lines a refactoring's rewrites made are taken out of what it sends and applied again on
     // the pointer's version, so they never clash as text with what others changed meanwhile.
     let lifted: Vec<Part> = []
     for p in parts { lifted.push(lift_rewrites(p)?) }
     parts = lifted
-    let made: Vec<i64> = if is_true(field(body, "borrow")) { borrow_changes(c, task, caller.name, parts.view_of())? } else { [] }
     let outcome = attempt(op, task, caller.name, parts.view_of(), false)?
     if outcome.status == "queued" {
         look_ahead()?
         return outcome
     }
-    if outcome.status == "rejected" { give_back(made.view_of())? }
     remember_outcome(task, op, outcome)?
     outcome
 }
@@ -266,7 +261,7 @@ pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) ->
     for part in parts { watches.push(watches_on(part.pointer)?) }
     for i in 0..parts.len() {
         if !parts[i].symbols && parts[i].rewrites.len() == 0 { continue }
-        if settle_clashes(task, agent, parts[i], prints[i].clone(), mut plans[i])? is .Some(refused) { return refused }
+        if settle_clashes(parts[i], prints[i].clone(), mut plans[i])? is .Some(refused) { return refused }
         if plans[i].changed.len() == 0 { return Outcome.rejected("no-changes", .None) }
         if !parts[i].symbols { continue }
         if reserved_clash(task, prints[i].clone(), watches[i].view_of()) is .Some((owner, names)) {
@@ -297,8 +292,6 @@ pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) ->
     }
     let message: Option<str> = if parts.len() > 0 { parts[0].message.clone() } else { .None }
     let merged: Option<i64> = if parts.len() > 0 { parts[0].merged } else { .None }
-    let remaps: Vec<Vec<Remap>> = []
-    for pl in plans { remaps.push(remap_plan(pl.pointer, pl.changed.view_of(), .Some(task.clone()))?) }
     let versions = Dict.new()
     for i in 0..plans.len() {
         let pl = plans[i].clone_plan()
@@ -322,8 +315,8 @@ pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) ->
         ]))?
         record_footprint(id, pl.pointer, prints[i].clone(), parts[i].rewrites.view_of())?
         tell_watchers(task, pl.pointer, id, prints[i].writes.view_of(), watches[i].view_of())
-        release_borrows(task, .Some(pl.pointer.clone()), "integrated")?
-        apply_remap(remaps[i].view_of())?
+        // The task's watches on the pointer end with its integration.
+        exec("DELETE FROM watches WHERE task = ? AND pointer = ?", [atext(task), atext(pl.pointer)])?
     }
     let versions_json = jv(.Object { keys: buf_of(versions.keys.view_of()), values: buf_of_values(versions.values.view_of()) })
     Outcome { status: "integrated", json: jo([("status", jq("integrated")), ("versions", versions_json)]) }
@@ -451,33 +444,13 @@ priv fn plan(task: str, part: Part) -> Planned needs { bhost.Host } fails { Refu
 // or what it would hold once integrations ahead of this one went in).
 priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned needs { bhost.Host } fails { Refusal, Need, Broken } {
     let base_files = files_of(part.base)?
-    let mine = borrows_of("SELECT * FROM borrows WHERE task = ? AND pointer = ?", [atext(task), atext(part.pointer)])?
-    let stale: Vec<str> = []
-    for b in mine {
-        if b.kind == "shared" && b.stale == 1 { stale.push(jq(region_of(b))) }
-    }
-    if stale.len() > 0 { return .Refused { reason: "dependency-changed", detail: .Some(jo([("regions", ja(stale.view_of()))])) } }
-    let muts: Vec<Borrow> = []
-    for b in mine {
-        if b.kind == "mut" { muts.push(b.clone()) }
-    }
-    // The borrows by lines of each path, and an index of the whole ones, so that each change is
-    // checked against the borrows that can cover it, not against every borrow.
-    let by_path = std.Map.new<str, Vec<u64>>()
-    let whole_regions: Vec<str> = []
-    for k in 0..muts.len() {
-        if muts[k].start.is_some() { by_path.push_entry(muts[k].path.clone(), k) } else { whole_regions.push(muts[k].path.clone()) }
-    }
-    let whole_ix = bcore.RegionIndex.of(whole_regions.view_of())
-    // The texts of every file changed by lines, fetched at once.
+    // The texts of every changed file, before, after and now, fetched at once.
     let wanted: Vec<Option<str>> = []
     for i in 0..part.changes.len() {
         let path = part.changes.keys[i].clone()
-        let by_lines = by_path.contains(path)
-        // The footprint reads what every changed file was and is (whole ones included).
         wanted.push(base_files.get(path))
         wanted.push(as_str(.Some(part.changes.values[i].clone())))
-        if by_lines { wanted.push(cur_files.get(path)) }
+        wanted.push(cur_files.get(path))
     }
     for i in 0..part.lifted.len() {
         wanted.push(base_files.get(part.lifted.keys[i]))
@@ -500,50 +473,50 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
         let cur = cur_files.get(path)
         if next == base { continue }
         let lifted = part.lifted.get(path).is_some()
-        let whole = false
-        for k in whole_ix.near(path) {
-            if bcore.covers(whole_regions[k], path) { whole = true }
-        }
+        let base_text = text_of(base)?
+        let our_text = text_of(next)?
         let result: Option<str> = .None
-        if whole {
+        let .Some(bt) = base_text else {
+            // Not text by lines (added, binary, over 1 MiB, not UTF-8): the whole file, which
+            // goes in only if nobody changed it since the base.
             if cur != base { return .Refused { reason: "stale-path", detail: path_detail(part.pointer, path) } }
-            if !lifted { fb.change(text_of(base)?, text_of(next)?) }
+            if !lifted { fb.change(.None, our_text) }
             result = next.clone()
-        } else {
-            let ranges: Vec<bcore.Lines> = []
-            let any_stale = false
-            let base_text = text_of(base)?
-            for k in by_path.get_cloned(path) ?? [] {
-                let b = muts[k]
-                let r = bcore.Lines { start: (b.bstart ?? 0).to_u64(), end: (b.bend ?? 0).to_u64() }
-                if b.base == part.base {
-                    ranges.push(r)
-                    continue
-                }
-                // Borrowed in another version than the change was made on (lines held before the
-                // agent pulled): the range is mapped to the change's base when its lines are the
-                // same in both.
-                let held = text_of(files_of(b.base)?.get(path))?
-                let mapped: Option<(i64, i64)> = if held is .Some(h) { if base_text is .Some(bt) { moved_range(h.view_of(), bt.view_of(), r.start.to_i64(), r.end.to_i64()) } else { .None } } else { .None }
-                if mapped is .Some(m) { ranges.push(bcore.Lines { start: m.0.to_u64(), end: m.1.to_u64() }) } else { any_stale = true }
-            }
-            if ranges.len() == 0 && !any_stale || base.is_none() || next.is_none() {
-                return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) }
-            }
-            if any_stale { return .Refused { reason: "stale-base", detail: path_detail(part.pointer, path) } }
-            let our_text = text_of(next)?
-            let cur_text = text_of(cur)?
-            let .Some(bt) = base_text else { return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) } }
-            let .Some(ot) = our_text else { return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) } }
-            if !lifted { fb.change_views(bt.view_of(), ot.view_of()) }
-            if bcore.splice(bt.view_of(), ot.view_of(), bt.view_of(), ranges.view_of()).is_none() {
-                return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) }
-            }
-            let merged: Option<Vec<u8>> = if cur_text is .Some(ct) { bcore.splice(bt.view_of(), ot.view_of(), ct.view_of(), ranges.view_of()) } else { .None }
-            let .Some(m) = merged else { return .Refused { reason: "stale-path", detail: path_detail(part.pointer, path) } }
-            let same = if cur_text is .Some(ct) { ct.view_of() == m.view_of() } else { false }
-            result = if same { cur.clone() } else { .Some(store()?.put(m.view_of(), .None)?) }
+            if result == cur { continue }
+            if result is .Some(r) { files.set(path, r) } else { files.remove(path) }
+            changed.push(Change { path: path.clone(), before: cur.clone(), after: result.clone() })
+            continue
         }
+        let .Some(ot) = our_text else {
+            // Deleted, or no longer text: the whole file too.
+            if cur != base { return .Refused { reason: "stale-path", detail: path_detail(part.pointer, path) } }
+            if !lifted { fb.change(.Some(bt.clone()), .None) }
+            if next is .Some(r) { files.set(path, r) } else { files.remove(path) }
+            changed.push(Change { path: path.clone(), before: cur.clone(), after: next.clone() })
+            continue
+        }
+        if !lifted { fb.change_views(bt.view_of(), ot.view_of()) }
+        // The lines it changed, in the base's numbers: each hunk of the diff from the base. Each
+        // must be the same now as in the base (stale-base otherwise); the change is then spliced
+        // into the current text, which keeps everything else others changed meanwhile.
+        let ranges: Vec<bcore.Lines> = []
+        for h in bcore.hunks_of(bt.view_of(), ot.view_of()) { ranges.push(bcore.Lines { start: h.a0, end: h.a1 }) }
+        let cur_text = text_of(cur)?
+        let .Some(ct) = cur_text else { return .Refused { reason: "stale-path", detail: path_detail(part.pointer, path) } }
+        if cur != base {
+            let moved = bcore.hunks_of(bt.view_of(), ct.view_of())
+            for r in ranges {
+                if moved_in(moved.view_of(), r.start.to_i64(), r.end.to_i64()).is_none() {
+                    let lines = bcore.line_region(path, r.start, r.end) ?? path.clone()
+                    return .Refused { reason: "stale-base", detail: .Some(jo([("pointer", jq(part.pointer)), ("path", jq(path)), ("region", jq(lines))])) }
+                }
+            }
+        }
+        let .Some(m) = bcore.splice(bt.view_of(), ot.view_of(), ct.view_of(), ranges.view_of()) else {
+            return .Refused { reason: "stale-base", detail: path_detail(part.pointer, path) }
+        }
+        let same = ct.view_of() == m.view_of()
+        result = if same { cur.clone() } else { .Some(store()?.put(m.view_of(), .None)?) }
         if result == cur { continue }
         if result is .Some(r) { files.set(path, r) } else { files.remove(path) }
         changed.push(Change { path: path.clone(), before: cur.clone(), after: result.clone() })
@@ -553,130 +526,27 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
     .Ready(Plan { pointer: part.pointer.clone(), from, files, tree, changed, print: fb.finish() })
 }
 
-pub struct Remap {
-    b: Borrow,
-    start: i64,
-    end: i64,
-    revoke: Option<str>,
-    stale: bool,
-}
-
-// How the other tasks' borrows on `pointer` follow `changed`: line ranges move with the lines
-// around them, and are revoked when the lines inside change; `&` borrows become stale.
-pub fn remap_plan(pointer: str, changed: [Change], except: Option<str>) -> Vec<Remap> needs { bhost.Host } fails { Need, Broken } {
-    let candidates: Vec<str> = []
-    let seen = std.Map.new<str, bool>()
-    for ch in changed {
-        for p in covering_paths(ch.path) {
-            if seen.get_cloned(p).is_none() {
-                let _ = seen.replace(p.clone(), true)
-                candidates.push(p.clone())
-            }
-        }
-    }
-    let others = borrows_on(pointer, candidates.view_of(), except, false)?
-    let wanted: Vec<Option<str>> = []
-    for b in others {
-        if b.kind != "shared" && b.start.is_some() {
-            for ch in changed {
-                if ch.path == b.path {
-                    wanted.push(ch.before.clone())
-                    wanted.push(ch.after.clone())
-                }
-            }
-        }
-    }
-    prefetch_objects(store()?, wanted.view_of())?
-    // Each changed file is read and diffed once, however many borrows follow its lines.
-    let diffs = std.Map.new<str, Option<Vec<bcore.Hunk>>>()
-    let updates: Vec<Remap> = []
-    for b in others {
-        let touched = false
-        for ch in changed {
-            if bcore.covers(b.path, ch.path) { touched = true }
-        }
-        if !touched { continue }
-        if b.kind == "shared" {
-            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .None, stale: true })
-            continue
-        }
-        let .Some(start) = b.start else {
-            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
-            continue
-        }
-        let end = b.end ?? start
-        if diffs.get_cloned(b.path).is_none() {
-            let before_hash: Option<str> = .None
-            let after_hash: Option<str> = .None
-            for ch in changed {
-                if ch.path == b.path {
-                    before_hash = ch.before.clone()
-                    after_hash = ch.after.clone()
-                }
-            }
-            let before = text_of(before_hash)?
-            let after = text_of(after_hash)?
-            let d: Option<Vec<bcore.Hunk>> = if before is .Some(bt) { if after is .Some(at) { .Some(bcore.hunks_of(bt.view_of(), at.view_of())) } else { .None } } else { .None }
-            let _ = diffs.replace(b.path.clone(), d)
-        }
-        let .Some(hs) = diffs.get_cloned(b.path) ?? .None else {
-            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
-            continue
-        }
-        let .Some(m) = moved_in(hs.view_of(), start, end) else {
-            updates.push(Remap { b: b.clone(), start: 0, end: 0, revoke: .Some("overwritten"), stale: false })
-            continue
-        }
-        if m.0 != start || m.1 != end { updates.push(Remap { b: b.clone(), start: m.0, end: m.1, revoke: .None, stale: false }) }
-    }
-    updates
-}
-
-pub fn apply_remap(updates: [Remap]) needs { bhost.Host } fails { Broken } {
-    for u in updates {
-        if u.revoke is .Some(why) {
-            drop_borrow(u.b, why, true)?
-        } else if u.stale {
-            exec("UPDATE borrows SET stale = 1 WHERE id = ?", [aint(u.b.id)])?
-            log("stale", jo([("id", ji(u.b.id)), ("task", jq(u.b.task)), ("pointer", jq(u.b.pointer)), ("region", jq(region_of(u.b)))]))?
-            notify(u.b.agent, jo([("event", jq("changed")), ("task", jq(u.b.task)), ("pointer", jq(u.b.pointer)), ("region", jq(region_of(u.b)))]))
-        } else {
-            exec("UPDATE borrows SET start = ?, \"end\" = ? WHERE id = ?", [aint(u.start), aint(u.end), aint(u.b.id)])?
-            if u.b.start != .Some(u.start) || u.b.end != .Some(u.end) {
-                let moved = bcore.line_region(u.b.path, u.start.to_u64(), u.end.to_u64()) ?? u.b.path.clone()
-                log("remap", jo([("id", ji(u.b.id)), ("task", jq(u.b.task)), ("pointer", jq(u.b.pointer)), ("region", jq(moved))]))?
-            }
-        }
-    }
+// Where lines `start`..`end` of a text are after a change whose diff is `hs`, or .None when lines
+// inside them changed.
+pub fn moved_in(hs: [bcore.Hunk], start: i64, end: i64) -> Option<(i64, i64)> {
+    let r = bcore.Lines { start: start.to_u64(), end: end.to_u64() }
+    if bcore.any_touches_inside(hs, r) { return .None }
+    let .Some(m) = bcore.map_range(r, hs, false) else { return .None }
+    .Some((m.start.to_i64(), m.end.to_i64()))
 }
 
 pub fn move_pointer(pointer: str, expect: i64, to: i64, approved: bool) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
     let from = pointer_version(pointer)?
     if from != expect { fail refuse_with(409, "moved", jo([("version", ji(from))])) }
     let target_tree = version_tree(to)?
-    let target_files = tree_files(target_tree)?
+    let _ = tree_files(target_tree)?
     if frozen(pointer)?.is_some() && !approved { fail refuse(409, "frozen") }
     let state = check_state(pointer, target_tree)?
     if state.failed.len() > 0 || state.missing.len() > 0 {
         fail refuse_with(409, "checks-required", jo([("missing", jstrings(state.missing.view_of())), ("failed", jstrings(state.failed.view_of()))]))
     }
-    let before = files_of(from)?
-    let paths: Vec<str> = []
-    for i in 0..before.len() { paths.push(before.path(i)) }
-    for i in 0..target_files.len() {
-        let p = target_files.path(i)
-        if before.get(p).is_none() { paths.push(p) }
-    }
-    let changed: Vec<Change> = []
-    for p in paths {
-        let b = before.get(p)
-        let a = target_files.get(p)
-        if b != a { changed.push(Change { path: p.clone(), before: b, after: a }) }
-    }
-    let remap = remap_plan(pointer, changed.view_of(), .None)?
     exec("UPDATE pointers SET version = ? WHERE name = ?", [aint(to), atext(pointer)])?
-    log("move", jo([("pointer", jq(pointer)), ("from", ji(from)), ("version", ji(to))]))?
-    apply_remap(remap.view_of())?
+    log("move", jo([("pointer", jq(pointer)), ("from", ji(from)), ("version", ji(to)), ("approved", jb(approved))]))?
     drain()?
     pointer_info(pointer)?
 }
@@ -706,8 +576,7 @@ pub fn list_pending() -> str needs { bhost.Host } fails { Broken } {
 
 // What became of the caller's integration `op`: the outcome it settled with, `queued` while it
 // waits, or `404` when the server never took it. A client whose connection dropped before the
-// answer came asks this before it does anything else, so it neither integrates twice nor borrows
-// lines its own integration already rewrote.
+// answer came asks this before it does anything else, so it never integrates twice.
 pub fn outcome_of(caller: Caller, task: str, op: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
     if one("SELECT agent FROM tasks WHERE task = ?", [atext(task)])? is .Some(t) {
         if t.text("agent") != caller.name { fail refuse(403, "not-your-task") }
@@ -721,7 +590,7 @@ pub fn outcome_of(caller: Caller, task: str, op: str) -> str needs { bhost.Host 
 }
 
 // Takes back a waiting integration of the caller's own task. It is settled as rejected
-// (withdrawn), so a resend with the same op answers that, and the borrows stay with the task.
+// (withdrawn), so a resend with the same op answers that.
 pub fn withdraw(caller: Caller, task: str, op: str) -> str needs { bhost.Host } fails { Refusal, Need, Broken } {
     let _ = own_task(caller.name, task)?
     let .Some(row) = one("SELECT * FROM pending WHERE task = ? AND op = ?", [atext(task), atext(op)])? else { fail refuse(404, "no-such-pending") }

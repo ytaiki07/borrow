@@ -118,16 +118,6 @@ export class Repo {
     return hash === undefined ? undefined : this.text(hash)
   }
 
-  async task(token: Token, task: string) {
-    const r = await this.send(token, 'open', { task })
-    if (r.status !== 200) throw new Error(`open failed: ${JSON.stringify(r.body)}`)
-    return r.body
-  }
-
-  borrow(token: Token, task: string, targets: unknown[], kind: 'mut' | 'shared' = 'mut') {
-    return this.send(token, 'borrow', { task, targets, kind })
-  }
-
   async integrate(token: Token, task: string, base: number, edits: Record<string, string | null>, pointer = 'main', op: string = crypto.randomUUID(), extra: Record<string, unknown> = {}) {
     const changes: Record<string, string | null> = {}
     for (const [p, data] of Object.entries(edits)) changes[p] = data === null ? null : await this.put(data)
