@@ -454,10 +454,11 @@ pub fn cmd_push(argv: [str]) -> u8
             }
         }
     }
-    let current = pointer_version(mut s, pointer)?
-    // Regions already held (by `borrow hold`) are not borrowed again.
+    // Regions already held (by `borrow hold`) are not borrowed again. The pointer's version is
+    // asked for only when something is held.
     let held: Vec<str> = []
     if jget(info, "borrows") is .Some(.List { items }) {
+        let current: u64 = if items.len() > 0 { pointer_version(mut s, pointer)? } else { 0 }
         for k in 0..items.len() {
             let b = items[k]
             if jtext(b, "pointer") == .Some(pointer.clone()) && jtext(b, "kind") == .Some("mut") && jint(b, "base") == .Some(base) && current == base {
@@ -472,7 +473,11 @@ pub fn cmd_push(argv: [str]) -> u8
         if !covered { missing.push(reg.clone()) }
     }
     let borrowed = missing.len() > 0
-    if borrowed {
+    // Without --wait, the integration borrows the changed lines itself, in the same step: nothing
+    // is held while the contents upload, and a refusal gives back only what it borrowed, so a
+    // `borrow hold` stays.
+    let in_integrate = borrowed && !wait
+    if borrowed && !in_integrate {
         if !take_borrows(mut s, task, pointer, base, missing.view_of(), "mut", wait, watch, "borrow push --wait")? {
             give_back(mut s, task)?
             warn("stopped; nothing was pushed, and what this push held was given back")
@@ -539,8 +544,15 @@ pub fn cmd_push(argv: [str]) -> u8
     o.push("changes", edits.finish())
     if message is .Some(m) { o.push("message", jstr(m)) }
     if w.state.merging is .Some((_p, n)) { o.push("merged", jnum(n)) }
+    if in_integrate { o.push("borrow", jbool(true)) }
     w.save_push(op, base)?
     let reply = s.send("integrate", move o)?
+    // Refused while borrowing (someone holds the lines, or rewrote them since your version):
+    // nothing was integrated or kept.
+    if in_integrate && reply.status == 409 && jtext(reply.body, "status").is_none() {
+        w.clear_push()
+        fail explain_borrow(409, reply.body, pointer, base, "borrow push --wait")
+    }
     let outcome = reply.body.clone()
     if reply.status == 202 {
         let why = if jtext(reply.body, "reason") == .Some("frozen") { "the freeze to be lifted or an approval" } else { "required checks" }
@@ -567,7 +579,7 @@ pub fn cmd_push(argv: [str]) -> u8
     }
     if jtext(outcome, "status") != .Some("integrated") {
         w.clear_push()
-        if borrowed {
+        if borrowed && !in_integrate {
             let rel = std.json.object()
             rel.push("task", jstr(task))
             rel.push("pointer", jstr(pointer))
@@ -575,7 +587,7 @@ pub fn cmd_push(argv: [str]) -> u8
         }
         let reason = jtext(outcome, "reason") ?? "unknown"
         let detail = if jget(outcome, "detail") is .Some(d) { detail_text(d) } else { "" }
-        let ended = if borrowed { held_words(info, pointer) } else { [] }
+        let ended = if borrowed && !in_integrate { held_words(info, pointer) } else { [] }
         let note = if ended.len() > 0 { "\nthis also gave back what `borrow hold` held (${std.text.join(ended, ", ")}); hold it again if you still need it." } else { "" }
         fail oops("the push was refused: ${reason_text(reason)}$detail$note")
     }

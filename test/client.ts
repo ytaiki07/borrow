@@ -128,9 +128,9 @@ export class Repo {
     return this.send(token, 'borrow', { task, targets, kind })
   }
 
-  async integrate(token: Token, task: string, base: number, edits: Record<string, string | null>, pointer = 'main', op: string = crypto.randomUUID()) {
+  async integrate(token: Token, task: string, base: number, edits: Record<string, string | null>, pointer = 'main', op: string = crypto.randomUUID(), extra: Record<string, unknown> = {}) {
     const changes: Record<string, string | null> = {}
     for (const [p, data] of Object.entries(edits)) changes[p] = data === null ? null : await this.put(data)
-    return this.send(token, 'integrate', { task, op, pointer, base, changes })
+    return this.send(token, 'integrate', { task, op, pointer, base, changes, ...extra })
   }
 }

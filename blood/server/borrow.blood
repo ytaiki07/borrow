@@ -354,7 +354,9 @@ pub fn Wait.clone_wait(w: Wait) -> Wait {
 
 // Stores the borrows in `rows`, leaving out any the task already holds as they are (asking again
 // for what you hold is not a second borrow).
-priv fn insert_rows(rows: [Borrow]) needs { bhost.Host } fails { Broken } {
+// Inserts `rows` and answers the ids of the new ones (a row the task already holds is skipped).
+priv fn insert_rows(rows: [Borrow]) -> Vec<i64> needs { bhost.Host } fails { Broken } {
+    let ids: Vec<i64> = []
     for r in rows {
         let same = exists(
             "SELECT 1 FROM borrows WHERE task = ? AND pointer = ? AND kind = ? AND path = ? AND start IS ? AND \"end\" IS ?",
@@ -378,7 +380,77 @@ priv fn insert_rows(rows: [Borrow]) needs { bhost.Host } fails { Broken } {
                 aint(r.since),
             ],
         )?
-        log("borrow", jo([("id", ji(last_id()?)), ("task", jq(r.task)), ("agent", jq(r.agent)), ("pointer", jq(r.pointer)), ("kind", jq(r.kind)), ("region", jq(region_of(r))), ("base", ji(r.base))]))?
+        let id = last_id()?
+        ids.push(id)
+        log("borrow", jo([("id", ji(id)), ("task", jq(r.task)), ("agent", jq(r.agent)), ("pointer", jq(r.pointer)), ("kind", jq(r.kind)), ("region", jq(region_of(r))), ("base", ji(r.base))]))?
+    }
+    ids
+}
+
+// The regions an integration of `part` changes, as `borrow push` would borrow them: the lines of
+// each hunk of a text file changed by lines, and the whole path of any other change.
+priv fn changed_regions(part: Part) -> Vec<Resolved> needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let base_files = files_of(part.base)?
+    let wanted: Vec<Option<str>> = []
+    for i in 0..part.changes.len() {
+        let before = base_files.get(part.changes.keys[i])
+        let after = as_str(.Some(part.changes.values[i].clone()))
+        if before.is_some() && after.is_some() && before != after {
+            wanted.push(before)
+            wanted.push(after)
+        }
+    }
+    prefetch_objects(store()?, wanted.view_of())?
+    let out: Vec<Resolved> = []
+    for i in 0..part.changes.len() {
+        let path = part.changes.keys[i].clone()
+        let before = base_files.get(path)
+        let after = as_str(.Some(part.changes.values[i].clone()))
+        if before == after { continue }
+        let regions: Vec<str> = []
+        if before.is_some() && after.is_some() {
+            if text_of(before)? is .Some(bt) {
+                if text_of(after)? is .Some(at) {
+                    for h in bcore.hunks_of(bt.view_of(), at.view_of()) {
+                        if bcore.line_region(path, h.a0, h.a1) is .Some(reg) { regions.push(reg) }
+                    }
+                }
+            }
+        }
+        if regions.len() == 0 { regions.push(path.clone()) }
+        for reg in regions { out.push(Resolved { pointer: part.pointer.clone(), reg: reg.clone(), base: .Some(part.base), follow: false }) }
+    }
+    out
+}
+
+// Borrows `&mut` what `parts` change, for an integration that borrows as it goes in (`borrow:
+// true`), all or nothing and without waiting: `busy` when another task holds or waits first for
+// any of it, `stale-base` when its lines were rewritten since the change's base. Answers the ids
+// of the borrows it made, to give back if the integration is refused.
+pub fn borrow_changes(c: Ctx, task: str, agent: str, parts: [Part]) -> Vec<i64> needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let targets: Vec<Resolved> = []
+    for p in parts { for t in changed_regions(p)? { targets.push(t.clone()) } }
+    if targets.len() == 0 { return [] }
+    let rows = resolve(task, agent, "mut", targets.view_of())?
+    let graph = wait_graph()?
+    let blockers = blockers_of(task, rows.view_of(), graph.view_of())?
+    if blockers.len() > 0 {
+        let holders: Vec<Blocker> = []
+        let queued: Vec<Blocker> = []
+        for b in blockers {
+            let copy = Blocker { pointer: b.pointer.clone(), reg: b.reg.clone(), task: b.task.clone(), agent: b.agent.clone(), waiting: b.waiting }
+            if b.waiting { queued.push(copy) } else { holders.push(copy) }
+        }
+        tell_holders(c, holders.view_of(), graph.view_of(), .None)?
+        fail refuse_with(409, "busy", jo([("holders", blockers_json(holders.view_of())), ("waiting", blockers_json(queued.view_of()))]))
+    }
+    insert_rows(rows.view_of())?
+}
+
+// Gives back the borrows `ids` that are still held (those an integration made for itself).
+pub fn give_back(ids: [i64]) needs { bhost.Host } fails { Broken } {
+    for id in ids {
+        for b in borrows_of("SELECT * FROM borrows WHERE id = ?", [aint(id)])? { drop_borrow(b, "released", false)? }
     }
 }
 
@@ -419,7 +491,7 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
     let graph: Vec<Waiting> = if kind == "mut" { wait_graph()? } else { [] }
     let blockers: Vec<Blocker> = if kind == "mut" { blockers_of(task, rows.view_of(), graph.view_of())? } else { [] }
     if blockers.len() == 0 {
-        insert_rows(rows.view_of())?
+        let _ = insert_rows(rows.view_of())?
         let info = task_info(caller.name, task)?.json
         remember(task, req, 200, info)?
         return (200, info)
@@ -628,7 +700,7 @@ pub fn grant() needs { bhost.Host } fails { Refusal, Need, Broken } {
             continue
         }
         exec("DELETE FROM waits WHERE id = ?", [aint(w.id)])?
-        insert_rows(rows.view_of())?
+        let _ = insert_rows(rows.view_of())?
         let info = task_info(w.agent, w.task)?
         remember(w.task, w.req, 200, info.json)?
         log("grant", jo([("task", jq(w.task)), ("wait", ji(w.id))]))?
