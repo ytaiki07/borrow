@@ -664,6 +664,7 @@ pub fn sweep(c: Ctx, always: bool) -> bool needs { bhost.Host } fails { Need, Br
             exec("DELETE FROM waits WHERE id = ?", [aint(w.id)])?
             remember(task, w.req, 409, jo([("reason", jq("expired"))]))?
         }
+        exec("DELETE FROM watches WHERE task = ?", [atext(task)])?
         exec("DELETE FROM tasks WHERE task = ?", [atext(task)])?
         log("expire", jo([("task", jq(task))]))?
     }

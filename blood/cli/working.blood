@@ -402,10 +402,11 @@ priv fn reason_text(reason: str) -> str {
 pub fn cmd_push(argv: [str]) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Signals }
     fails { Fail } {
-    let a = parse_args(argv, ["-m", "--message"], ["--wait"])?
-    if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait]") }
+    let a = parse_args(argv, ["-m", "--message"], ["--wait", "--no-symbols"])?
+    if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait] [--no-symbols]") }
     let given = a.flag("-m", "--message")
     let wait = a.has("--wait")
+    let symbols = !a.has("--no-symbols")
     let w = Workdir.find(".")?
     let pointer = w.state.pointer.clone()
     let base = w.state.version
@@ -545,6 +546,9 @@ pub fn cmd_push(argv: [str]) -> u8
     if message is .Some(m) { o.push("message", jstr(m)) }
     if w.state.merging is .Some((_p, n)) { o.push("merged", jnum(n)) }
     if in_integrate { o.push("borrow", jbool(true)) }
+    // Refused if someone changed a name this change uses or declares since `base` (see
+    // blood/server/footprint.blood).
+    if symbols { o.push("symbols", jbool(true)) }
     w.save_push(op, base)?
     let reply = s.send("integrate", move o)?
     // Refused while borrowing (someone holds the lines, or rewrote them since your version):
@@ -586,6 +590,15 @@ pub fn cmd_push(argv: [str]) -> u8
             let _ = s.send("release", move rel)?
         }
         let reason = jtext(outcome, "reason") ?? "unknown"
+        if reason == "symbol-changed" {
+            let names: Vec<str> = []
+            let d = jget(outcome, "detail") ?? std.json.Value.Null
+            if jget(d, "symbols") is .Some(.List { items }) {
+                for k in 0..items.len() { if items.get(k) is .Str { value } { names.push(value.clone()) } }
+            }
+            let at = jint(d, "version") ?? 0
+            fail oops("the push was refused: v$at, pushed after your v$base, changed what your change relies on or declares: ${std.text.join(names, ", ")}. The lines do not overlap, but the code may no longer fit together.\nrun `borrow pull`, check your change against theirs, and push again (or `borrow push --no-symbols` if they are unrelated names).")
+        }
         let detail = if jget(outcome, "detail") is .Some(d) { detail_text(d) } else { "" }
         let ended = if borrowed && !in_integrate { held_words(info, pointer) } else { [] }
         let note = if ended.len() > 0 { "\nthis also gave back what `borrow hold` held (${std.text.join(ended, ", ")}); hold it again if you still need it." } else { "" }

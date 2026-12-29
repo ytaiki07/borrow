@@ -750,6 +750,7 @@ pub fn cancel_wait(caller: Caller, task: str, id: i64) -> str needs { bhost.Host
 }
 
 pub fn release_borrows(task: str, pointer: Option<str>, why: str) needs { bhost.Host } fails { Broken } {
+    exec("DELETE FROM watches WHERE task = ? AND (? IS NULL OR pointer = ?)", [atext(task), aopt_text(pointer), aopt_text(pointer)])?
     let rows = borrows_of("SELECT * FROM borrows WHERE task = ? AND (? IS NULL OR pointer = ?)", [atext(task), aopt_text(pointer), aopt_text(pointer)])?
     for b in rows { drop_borrow(b, why, false)? }
 }

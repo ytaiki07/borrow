@@ -34,6 +34,9 @@ pub struct Part {
     message: Option<str>,
     // The version of another pointer this one brings in (`borrow merge`), recorded on the new version.
     merged: Option<i64>,
+    // Refuse the integration when a version after `base` wrote a name it reads or writes, or read
+    // a name it writes (`symbols: true`; see footprint.blood).
+    symbols: bool,
 }
 
 pub fn Part.to_json(p: Part) -> str {
@@ -44,6 +47,7 @@ pub fn Part.to_json(p: Part) -> str {
     let fields: Vec<(str, str)> = [("pointer", jq(p.pointer)), ("base", ji(p.base)), ("changes", jo(changes.view_of()))]
     if p.message is .Some(m) { fields.push(("message", jq(m))) }
     if p.merged is .Some(v) { fields.push(("merged", ji(v))) }
+    if p.symbols { fields.push(("symbols", "true")) }
     jo(fields.view_of())
 }
 
@@ -65,6 +69,7 @@ pub fn parse_parts(text: str) -> Vec<Part> {
                 changes: Dict.from_value(field(o, "changes") ?? .Null),
                 message: as_str(field(o, "message")),
                 merged: as_int(field(o, "merged")),
+                symbols: is_true(field(o, "symbols")),
             })
         }
     }
@@ -97,6 +102,7 @@ priv fn parse_message_parts(body: std.json.Value) -> Vec<Part> fails { Refusal }
     } else {
         .None
     }
+    let symbols = is_true(field(body, "symbols"))
     let seen: Vec<str> = []
     let out: Vec<Part> = []
     for p in raw {
@@ -117,7 +123,7 @@ priv fn parse_message_parts(body: std.json.Value) -> Vec<Part> fails { Refusal }
         }
         let base = req_int(field(p, "base"), "base")?
         let m: Option<str> = if message is .Some(t) { if t == "" { .None } else { .Some(t.clone()) } } else { .None }
-        out.push(Part { pointer, base, changes, message: m, merged })
+        out.push(Part { pointer, base, changes, message: m, merged, symbols })
     }
     out
 }
@@ -224,6 +230,19 @@ pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) ->
             .Refused { reason, detail } => return Outcome.rejected(reason, detail),
         }
     }
+    // What each part reads and writes by name, kept with its version; a part sent with
+    // `symbols: true` is refused when a version after its base clashes with it.
+    let prints: Vec<Footprint> = []
+    for part in parts { prints.push(footprint_of(part)?) }
+    for i in 0..parts.len() {
+        if !parts[i].symbols { continue }
+        if footprint_clash(parts[i].pointer, parts[i].base, prints[i].clone())? is .Some((version, names)) {
+            return Outcome.rejected("symbol-changed", .Some(jo([("pointer", jq(parts[i].pointer)), ("version", ji(version)), ("symbols", jstrings(names.view_of()))])))
+        }
+        if reserved_clash(task, parts[i].pointer, prints[i].clone())? is .Some((owner, names)) {
+            return Outcome.rejected("symbol-reserved", .Some(jo([("pointer", jq(parts[i].pointer)), ("task", jq(owner)), ("symbols", jstrings(names.view_of()))])))
+        }
+    }
     let is_frozen = false
     for pl in plans {
         if frozen(pl.pointer)? is .Some(f) {
@@ -271,6 +290,8 @@ pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) ->
             ("version", ji(id)),
             ("paths", jstrings(paths.view_of())),
         ]))?
+        record_footprint(id, pl.pointer, prints[i].clone())?
+        tell_watchers(task, pl.pointer, id, prints[i].writes.view_of())?
         release_borrows(task, .Some(pl.pointer.clone()), "integrated")?
         apply_remap(remaps[i].view_of())?
     }

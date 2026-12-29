@@ -9,7 +9,7 @@ pub const COMMANDS: [(str, str, str); 16] = [
     ("status", "borrow status", "show what changed here since the version you have"),
     ("diff", "borrow diff [<path>...]", "show the changed lines"),
     ("pull", "borrow pull", "bring the working copy up to the pointer's latest version"),
-    ("push", "borrow push [-m <message>] [--wait]", "borrow exactly what you changed, integrate it, and update; with --wait, wait for borrows others hold"),
+    ("push", "borrow push [-m <message>] [--wait] [--no-symbols]", "borrow exactly what you changed, integrate it, and update; refused if someone changed a name it uses or declares since your version (--no-symbols skips that); with --wait, wait for borrows others hold"),
     ("hold", "borrow hold <region>... [--read] [--wait] [--background]", "borrow regions (path or path#L10-20) before editing them and keep them until pushed; --read borrows them only to read, so a push is refused if someone changes them first; --background returns at once and keeps them in the background"),
     ("release", "borrow release", "give back everything this working copy holds"),
     ("restore", "borrow restore <path>...", "throw away local changes under these paths"),

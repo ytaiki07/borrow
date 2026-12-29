@@ -25,17 +25,24 @@ pub fn schema() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS waits (id INTEGER PRIMARY KEY AUTOINCREMENT, req TEXT UNIQUE, task TEXT NOT NULL UNIQUE, agent TEXT NOT NULL, targets TEXT NOT NULL, at INTEGER NOT NULL)",
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)",
+        // What each version's integration read and wrote, by name (see footprint.blood).
+        "CREATE TABLE IF NOT EXISTS footprints (version INTEGER PRIMARY KEY, pointer TEXT NOT NULL, reads TEXT NOT NULL, writes TEXT NOT NULL)",
+        // Names a task watches: it hears `symbol-changed` when an integration writes one. A
+        // `write` watch also reserves the name: other tasks' integrations checked by names that
+        // read or write it wait their turn (`symbol-reserved`) until the task integrates.
+        "CREATE TABLE IF NOT EXISTS watches (task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'read', PRIMARY KEY (task, pointer, name))",
         // Indexes for the queries each message makes, so that they cost the rows they need and not
         // the whole table.
         "CREATE INDEX IF NOT EXISTS borrows_by_place ON borrows (pointer, path)",
         "CREATE INDEX IF NOT EXISTS borrows_by_task ON borrows (task)",
         "CREATE INDEX IF NOT EXISTS tasks_by_lease ON tasks (lease_until)",
         "CREATE INDEX IF NOT EXISTS pending_by_task ON pending (task)",
+        "CREATE INDEX IF NOT EXISTS footprints_by_pointer ON footprints (pointer, version)",
     ]
 }
 
 priv fn tables() -> Vec<str> {
-    ["trees", "tree_nodes", "versions", "pointers", "tags", "freezes", "conditions", "checks", "tasks", "borrows", "pending", "ops", "waits", "meta", "log"]
+    ["trees", "tree_nodes", "versions", "pointers", "tags", "freezes", "conditions", "checks", "tasks", "borrows", "pending", "ops", "waits", "meta", "log", "footprints", "watches"]
 }
 
 // The schema's version, kept in meta under 'schema'. Each migration takes a database from the
@@ -43,7 +50,7 @@ priv fn tables() -> Vec<str> {
 // run, in order, in the same attempt (so it happens whole or not at all). A database whose
 // version is newer than SCHEMA was written by a newer borrow; this one refuses it rather than
 // guess at tables it does not know.
-pub const SCHEMA: i64 = 6
+pub const SCHEMA: i64 = 7
 
 priv fn column_exists(table: str, column: str) -> bool needs { bhost.Host } fails { Broken } {
     exists("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [atext(table), atext(column)])?
@@ -82,6 +89,14 @@ priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
     if version == 6 {
         // Versions gained the version of another pointer they merged (`borrow merge`).
         if !column_exists("versions", "merged")? { exec("ALTER TABLE versions ADD COLUMN merged INTEGER", [])? }
+        return
+    }
+    if version == 7 {
+        // Versions gained footprints: the names each integration read and wrote. Versions made
+        // before have none, so an integration checked by names sees no clash with them.
+        exec("CREATE TABLE IF NOT EXISTS footprints (version INTEGER PRIMARY KEY, pointer TEXT NOT NULL, reads TEXT NOT NULL, writes TEXT NOT NULL)", [])?
+        exec("CREATE INDEX IF NOT EXISTS footprints_by_pointer ON footprints (pointer, version)", [])?
+        exec("CREATE TABLE IF NOT EXISTS watches (task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'read', PRIMARY KEY (task, pointer, name))", [])?
         return
     }
     fail Broken { message: "no migration to schema $version" }
@@ -537,6 +552,10 @@ priv fn message(c: Ctx, caller: Caller, m: std.json.Value) -> (u64, str) needs {
     if kind == "cancel" { return ok(cancel_wait(caller, task, req_int(field(m, "wait"), "wait")?)?) }
     if kind == "withdraw" { return ok(withdraw(caller, task, req_str(field(m, "op"), "op")?)?) }
     if kind == "outcome" { return ok(outcome_of(caller, task, req_str(field(m, "op"), "op")?)?) }
+    if kind == "watch" {
+        touch(c, caller, task)?
+        return ok(watch(caller, task, m)?)
+    }
     if kind == "release" {
         touch(c, caller, task)?
         let pointer: Option<str> = as_str(field(m, "pointer"))

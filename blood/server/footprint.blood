@@ -1,0 +1,360 @@
+namespace bserver
+
+// Footprints: what each integration read and wrote, by name, worked out from its diff.
+//
+// Borrows protect lines; two changes to different lines still go in together even when one
+// changes what the other relies on (a function's parameters changed in one file, a new call with
+// the old ones added in another). An integration's footprint is worked out from the diff between
+// the version it was made on (`base`) and what it sends, with no help from the agent:
+//
+// - it reads the names used on the lines it adds;
+// - it writes the names declared on the lines it adds or removes (a declaration is a line that
+//   starts with `function`, `class`, `def`, `fn`, `type`, `const` and the like, at the start of
+//   the line, or `def`, `fn`, `func`, `function` indented, as methods are).
+//
+// Every integration's footprint is kept with its version. An integration sent with
+// `symbols: true` is refused with `symbol-changed` when a version integrated into the pointer after
+// its base wrote a name it reads or writes, or read a name it writes: the same check as optimistic
+// concurrency control with read and write sets, on names instead of rows. The refusal names the
+// names and the version, so the agent knows what to read again.
+//
+// Names are matched as words in any language, without parsing: a false match costs a retry, and
+// a declaration the rules miss is not checked.
+
+pub struct Footprint {
+    reads: Vec<str>,
+    writes: Vec<str>,
+}
+
+priv fn is_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+priv fn is_part(c: u8) -> bool {
+    is_start(c) || (c >= '0' && c <= '9')
+}
+
+// The words of a line that can be names, in order.
+pub fn words_of(line: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        if is_start(c) && (i == 0 || !is_part(line[i - 1])) {
+            let j = i + 1
+            while j < line.len() && is_part(line[j]) { j = j + 1 }
+            out.push(std.text.from_utf8_slice(line[i..j]) ?? "")
+            i = j
+        } else {
+            i = i + 1
+        }
+    }
+    out
+}
+
+priv fn one_of(w: str, list: [str]) -> bool {
+    for x in list {
+        if x == w { return true }
+    }
+    false
+}
+
+priv fn modifiers() -> Vec<str> {
+    ["export", "default", "async", "pub", "priv", "public", "private", "protected", "static", "abstract", "unsafe", "extern", "inline", "declare", "final", "override", "open", "internal", "sealed", "data", "virtual"]
+}
+
+priv fn top_keywords() -> Vec<str> {
+    ["function", "class", "interface", "type", "enum", "struct", "trait", "union", "def", "fn", "func", "const", "let", "var", "namespace", "module", "macro", "val", "object", "record", "typedef"]
+}
+
+priv fn method_keywords() -> Vec<str> {
+    ["def", "fn", "func", "function"]
+}
+
+// The name a line declares, if it is a declaration. A dotted name (`fn Outcome.rejected`)
+// declares its last part, which is what its callers write.
+pub fn declared(line: [u8]) -> Option<str> {
+    if line.len() == 0 { return .None }
+    let indented = line[0] == ' ' || line[0] == '\t'
+    let words = words_of(line)
+    let k: u64 = 0
+    while k < words.len() && one_of(words[k], modifiers().view_of()) { k = k + 1 }
+    if k >= words.len() { return .None }
+    let keyword = words[k]
+    let fits = if indented { one_of(keyword, method_keywords().view_of()) } else { one_of(keyword, top_keywords().view_of()) }
+    if !fits { return .None }
+    // The keyword has to be a leading word: `x = function (` is not a declaration of `x`.
+    let first = first_word_at(line)
+    if first != words[0] { return .None }
+    let rest = after_word(line, keyword)
+    if rest.len() == 0 { return .None }
+    // `const { a, b } =` and `let [x] =` declare several names; take the first.
+    let names = words_of(rest.view_of())
+    if names.len() == 0 { return .None }
+    // Skip a following keyword (`async function`, `type class`), then follow a dotted chain.
+    let at: u64 = 0
+    while at < names.len() && (one_of(names[at], modifiers().view_of()) || one_of(names[at], top_keywords().view_of())) { at = at + 1 }
+    if at >= names.len() { return .None }
+    let name = names[at].clone()
+    let dotted = dotted_last(rest.view_of(), name)
+    .Some(dotted)
+}
+
+priv fn first_word_at(line: [u8]) -> str {
+    let i: u64 = 0
+    while i < line.len() && (line[i] == ' ' || line[i] == '\t') { i = i + 1 }
+    let words = words_of(line[i..line.len()])
+    if words.len() == 0 { return "" }
+    words[0].clone()
+}
+
+// The bytes after the first whole word `w` of `line`.
+priv fn after_word(line: [u8], w: str) -> Vec<u8> {
+    let wb = std.bytes.of_str(w)
+    let n = wb.len()
+    let i: u64 = 0
+    while i + n <= line.len() {
+        let starts = i == 0 || !is_part(line[i - 1])
+        let ends = i + n == line.len() || !is_part(line[i + n])
+        if starts && ends && std.bytes.eq(line[i..i + n], wb.view_of()) {
+            let out: Vec<u8> = []
+            for j in i + n..line.len() { out.push(line[j]) }
+            return out
+        }
+        i = i + 1
+    }
+    []
+}
+
+// For `Outcome.rejected(` starting at the name `first`, the last part of the dotted chain.
+priv fn dotted_last(rest: [u8], first: str) -> str {
+    let fb = std.bytes.of_str(first)
+    let i: u64 = 0
+    while i + fb.len() <= rest.len() && !std.bytes.eq(rest[i..i + fb.len()], fb.view_of()) { i = i + 1 }
+    let j = i + fb.len()
+    let last = first.clone()
+    while j < rest.len() && rest[j] == '.' {
+        let k = j + 1
+        while k < rest.len() && is_part(rest[k]) { k = k + 1 }
+        if k == j + 1 { break }
+        last = std.text.from_utf8_slice(rest[j + 1..k]) ?? last
+        j = k
+    }
+    last
+}
+
+priv fn add_unique(mut out: Vec<str>, mut seen: std.Map<str, bool>, w: str) {
+    if !seen.contains(w) {
+        seen.insert(w.clone(), true)
+        out.push(w.clone())
+    }
+}
+
+pub struct FootprintBuilder {
+    reads: Vec<str>,
+    writes: Vec<str>,
+    seen_r: std.Map<str, bool>,
+    seen_w: std.Map<str, bool>,
+}
+
+pub fn FootprintBuilder.new() -> FootprintBuilder {
+    FootprintBuilder { reads: [], writes: [], seen_r: std.Map.new<str, bool>(), seen_w: std.Map.new<str, bool>() }
+}
+
+priv fn FootprintBuilder.added(mut fb: FootprintBuilder, line: [u8]) {
+    for w in words_of(line) { add_unique(mut fb.reads, mut fb.seen_r, w) }
+    if declared(line) is .Some(d) { add_unique(mut fb.writes, mut fb.seen_w, d) }
+}
+
+priv fn FootprintBuilder.removed(mut fb: FootprintBuilder, line: [u8]) {
+    if declared(line) is .Some(d) { add_unique(mut fb.writes, mut fb.seen_w, d) }
+}
+
+// Adds the change from `before` to `after` (either may be absent: a new or deleted file).
+pub fn FootprintBuilder.change(mut fb: FootprintBuilder, before: Option<Vec<u8>>, after: Option<Vec<u8>>) {
+    match (before, after) {
+        (.Some(a), .Some(b)) => {
+            let la = bcore.split_lines(a.view_of())
+            let lb = bcore.split_lines(b.view_of())
+            for h in bcore.hunks_of(a.view_of(), b.view_of()) {
+                for i in h.a0..h.a1 { fb.removed(a.view_of()[la[i].start..la[i].end]) }
+                for j in h.b0..h.b1 { fb.added(b.view_of()[lb[j].start..lb[j].end]) }
+            }
+        },
+        (.None, .Some(b)) => {
+            for s in bcore.split_lines(b.view_of()) { fb.added(b.view_of()[s.start..s.end]) }
+        },
+        (.Some(a), .None) => {
+            for s in bcore.split_lines(a.view_of()) { fb.removed(a.view_of()[s.start..s.end]) }
+        },
+        (.None, .None) => {},
+    }
+}
+
+pub fn FootprintBuilder.finish(fb: FootprintBuilder) -> Footprint {
+    Footprint { reads: fb.reads.clone(), writes: fb.writes.clone() }
+}
+
+// The footprint of `part`: its files at `part.base` against what it sends. Files that cannot be
+// read as text (binary, over 1 MiB) add nothing.
+pub fn footprint_of(part: Part) -> Footprint needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let base_files = files_of(part.base)?
+    let wanted: Vec<Option<str>> = []
+    for i in 0..part.changes.len() {
+        wanted.push(base_files.get(part.changes.keys[i]))
+        wanted.push(as_str(.Some(part.changes.values[i].clone())))
+    }
+    prefetch_objects(store()?, wanted.view_of())?
+    let fb = FootprintBuilder.new()
+    for i in 0..part.changes.len() {
+        let before = base_files.get(part.changes.keys[i])
+        let after: Option<str> = as_str(.Some(part.changes.values[i].clone()))
+        if before == after { continue }
+        fb.change(text_of(before)?, text_of(after)?)
+    }
+    fb.finish()
+}
+
+priv fn strings_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = parse_json(std.bytes.of_str(text).view_of()) else { return out }
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if as_str(.Some(items.get(i).clone())) is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+pub fn record_footprint(version: i64, pointer: str, f: Footprint) needs { bhost.Host } fails { Broken } {
+    exec(
+        "INSERT OR REPLACE INTO footprints (version, pointer, reads, writes) VALUES (?, ?, ?, ?)",
+        [aint(version), atext(pointer), atext(jstrings(f.reads.view_of())), atext(jstrings(f.writes.view_of()))],
+    )?
+}
+
+priv fn set_of(v: [str]) -> std.Map<str, bool> {
+    let m = std.Map.new<str, bool>()
+    for s in v { m.insert(s.clone(), true) }
+    m
+}
+
+// The first version integrated into `pointer` after `base` whose footprint clashes with `f`, and
+// the names they share; .None when none does.
+pub fn footprint_clash(pointer: str, base: i64, f: Footprint) -> Option<(i64, Vec<str>)> needs { bhost.Host } fails { Broken } {
+    if f.reads.len() == 0 && f.writes.len() == 0 { return .None }
+    let my_reads = set_of(f.reads.view_of())
+    let my_writes = set_of(f.writes.view_of())
+    for row in sql("SELECT version, reads, writes FROM footprints WHERE pointer = ? AND version > ? ORDER BY version", [atext(pointer), aint(base)])? {
+        let shared: Vec<str> = []
+        let seen = std.Map.new<str, bool>()
+        for w in strings_of(row.text("writes")) {
+            if my_reads.contains(w) || my_writes.contains(w) { add_unique(mut shared, mut seen, w) }
+        }
+        for r in strings_of(row.text("reads")) {
+            if my_writes.contains(r) { add_unique(mut shared, mut seen, r) }
+        }
+        if shared.len() > 0 { return .Some((row.int("version"), shared)) }
+    }
+    .None
+}
+
+// Watching names: `{ task, pointer, names, base, write? }` keeps the names for the task until it
+// integrates into the pointer or gives its borrows back, and answers which of them versions after
+// `base` already wrote, and which another task has reserved. Watching holds nothing and refuses
+// no one; an agent that watches the names its change will use hears `symbol-changed` as soon as
+// another integration writes one, so it can read again before it finishes, rather than being
+// refused at the end.
+//
+// With `write: true` the task also reserves the names, for a change to their declarations that
+// would otherwise be refused again and again (every new call to a function made after a
+// refactoring of it began makes the refactoring stale). While a name is reserved, other tasks'
+// integrations checked by names that read or write it are refused with `symbol-reserved`, so the
+// short changes that call it go after the long one that changes it instead of the other way
+// round. Only one task reserves a name at a time (`busy`, naming the task). A task that holds a
+// reservation is never refused for another's, so no two tasks wait on each other's reservations.
+pub fn watch(caller: Caller, task: str, m: std.json.Value) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let pointer = req_str(field(m, "pointer"), "pointer")?
+    let base = req_int(field(m, "base"), "base")?
+    let write = is_true(field(m, "write"))
+    let .Some(list) = field(m, "names") else { fail refuse(400, "bad-names") }
+    let names: Vec<str> = []
+    if list is .List { items } {
+        for i in 0..items.len() {
+            let .Some(n) = as_str(.Some(items.get(i).clone())) else { fail refuse(400, "bad-names") }
+            if n == "" || words_of(std.bytes.of_str(n).view_of()).len() != 1 { fail refuse_with(400, "bad-name", jo([("name", jq(n))])) }
+            names.push(n)
+        }
+    } else {
+        fail refuse(400, "bad-names")
+    }
+    if names.len() > 1000 { fail refuse(400, "too-many-names") }
+    let reserved: Vec<str> = []
+    let seen = std.Map.new<str, bool>()
+    for n in names {
+        if one("SELECT task FROM watches WHERE pointer = ? AND name = ? AND kind = 'write' AND task != ?", [atext(pointer), atext(n), atext(task)])? is .Some(r) {
+            if write { fail refuse_with(409, "busy", jo([("name", jq(n)), ("task", jq(r.text("task")))])) }
+            add_unique(mut reserved, mut seen, n)
+        }
+    }
+    let kind = if write { "write" } else { "read" }
+    for n in names {
+        exec(
+            "INSERT INTO watches (task, agent, pointer, name, kind) VALUES (?, ?, ?, ?, ?) ON CONFLICT (task, pointer, name) DO UPDATE SET kind = CASE WHEN watches.kind = 'write' THEN 'write' ELSE excluded.kind END",
+            [atext(task), atext(caller.name), atext(pointer), atext(n), atext(kind)],
+        )?
+    }
+    let wanted = set_of(names.view_of())
+    let changed: Vec<str> = []
+    for row in sql("SELECT version, writes FROM footprints WHERE pointer = ? AND version > ? ORDER BY version", [atext(pointer), aint(base)])? {
+        let hit: Vec<str> = []
+        for w in strings_of(row.text("writes")) {
+            if wanted.contains(w) { hit.push(w.clone()) }
+        }
+        if hit.len() > 0 { changed.push(jo([("version", ji(row.int("version"))), ("symbols", jstrings(hit.view_of()))])) }
+    }
+    jo([("watching", ji(names.len().to_i64())), ("changed", ja(changed.view_of())), ("reserved", jstrings(reserved.view_of()))])
+}
+
+// The names of `f` that another task has reserved on `pointer`, and the first such task; nothing
+// when `task` holds a reservation of its own there.
+pub fn reserved_clash(task: str, pointer: str, f: Footprint) -> Option<(str, Vec<str>)> needs { bhost.Host } fails { Broken } {
+    if exists("SELECT 1 FROM watches WHERE task = ? AND pointer = ? AND kind = 'write'", [atext(task), atext(pointer)])? { return .None }
+    let mine = set_of(f.reads.view_of())
+    for w in f.writes { mine.insert(w.clone(), true) }
+    let hit: Vec<str> = []
+    let seen = std.Map.new<str, bool>()
+    let owner: Option<str> = .None
+    for row in sql("SELECT task, name FROM watches WHERE pointer = ? AND kind = 'write' AND task != ? ORDER BY name", [atext(pointer), atext(task)])? {
+        let n = row.text("name")
+        if mine.contains(n) {
+            add_unique(mut hit, mut seen, n)
+            if owner.is_none() { owner = .Some(row.text("task")) }
+        }
+    }
+    let .Some(o) = owner else { return .None }
+    .Some((o, hit))
+}
+
+// Tells the tasks watching any of `writes` on `pointer` (other than `task`, which wrote them).
+pub fn tell_watchers(task: str, pointer: str, version: i64, writes: [str]) needs { bhost.Host } fails { Broken } {
+    if writes.len() == 0 { return }
+    let mine = set_of(writes)
+    let by_task = std.Map.new<str, Vec<str>>()
+    let agents = std.Map.new<str, str>()
+    let order: Vec<str> = []
+    for row in sql("SELECT task, agent, name FROM watches WHERE pointer = ? AND task != ? ORDER BY task, name", [atext(pointer), atext(task)])? {
+        let n = row.text("name")
+        if !mine.contains(n) { continue }
+        let t = row.text("task")
+        if !agents.contains(t) {
+            agents.insert(t.clone(), row.text("agent"))
+            order.push(t.clone())
+        }
+        by_task.push_entry(t, n)
+    }
+    for t in order {
+        let hit = by_task.get_cloned(t) ?? []
+        notify(agents.get_cloned(t) ?? "", jo([("event", jq("symbol-changed")), ("task", jq(t)), ("pointer", jq(pointer)), ("version", ji(version)), ("symbols", jstrings(hit.view_of()))]))
+    }
+}

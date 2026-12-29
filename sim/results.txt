@@ -39,3 +39,44 @@ repo-ahead       1     2.5 s    1.0x     0       1 ms
 repo-ahead       5    12.3 s    1.0x     0    1154 ms
 repo-ahead      10    24.8 s    1.0x     0    2612 ms
 repo-ahead      20    50.0 s    1.0x     0    5566 ms
+
+# sim/semantic.sim.ts, 2026-12-29 (20 agents, 3 seeds; footprints branch)
+
+semantic, spread (any of 10 files): 8 tasks per agent, 300 ms each, 10% change an API function's parameters, 3 seeds
+mode          agents   wall  speed  redone  wait/task  msgs  broken  lost  sigre  max  refused
+crdt           20     3.8 s   12.8x     0.0       0 ms    3.1    24.0   13.3    0.0     1    stale-base:13.3
+merge          20     4.7 s   10.3x    14.0       0 ms    3.4    27.7    0.0    6.0     4    stale-base:14.0
+lock           20    12.6 s    3.8x    19.7     520 ms    8.0     7.7    0.0   19.0     7    uncovered:18.0
+lock-read      20    21.1 s    2.3x   273.3     716 ms   21.7     1.7    0.0    3.3    18    dependency-changed:268.7 uncovered:3.3
+names          20     8.1 s    5.9x    46.0       0 ms    4.0     0.0    0.0   33.7     9    stale-base:18.3 symbol-changed:27.7
+names-patch    20     6.1 s    7.8x    39.3       0 ms    3.9     0.0    0.0   21.0     6    stale-base:15.0 symbol-changed:24.3
+names-watch    20     8.6 s    5.6x    43.3       0 ms    5.2     0.0    0.0   30.3    11    stale-base:16.7 symbol-changed:20.7 watched:6.0
+names-reserve   20     6.3 s    7.6x    21.7      78 ms    4.9     0.0    0.0    3.3     4    symbol-reserved:12.3 stale-base:7.7 watched:0.3 symbol-changed:1.3
+
+semantic, hot (half the tasks in 2 of 10 files): 8 tasks per agent, 300 ms each, 10% change an API function's parameters, 3 seeds
+mode          agents   wall  speed  redone  wait/task  msgs  broken  lost  sigre  max  refused
+crdt           20     4.0 s   12.0x     0.0       0 ms    3.1    25.7   20.0    0.0     1    stale-base:20.0
+merge          20     5.4 s    8.9x    27.3       0 ms    3.6    27.0    0.0    9.0     4    stale-base:27.3
+lock           20    16.1 s    3.0x    17.7     897 ms    7.8     6.7    0.0   15.0     6    uncovered:13.7
+lock-read      20    35.5 s    1.4x   242.0    1576 ms   20.1     2.0    0.0    1.3    19    dependency-changed:240.0 uncovered:1.3
+names          20     8.3 s    5.8x    56.3       0 ms    4.2     0.0    0.0   35.7     9    symbol-changed:26.0 stale-base:30.3
+names-patch    20     6.8 s    7.0x    55.3       0 ms    4.2     0.0    0.0   27.3     6    symbol-changed:28.3 stale-base:27.0
+names-watch    20     8.9 s    5.4x    60.7       0 ms    5.6     0.0    0.0   38.3     9    symbol-changed:22.3 stale-base:29.0 watched:9.3
+names-reserve   20     6.8 s    7.1x    30.3     127 ms    5.5     0.0    0.0    9.0     5    symbol-reserved:11.3 stale-base:17.3 symbol-changed:1.3 watched:0.3
+
+
+semantic, spread (any of 10 files): 8 tasks per agent, 300 ms each, 2% change an API function's parameters, 3 seeds
+mode          agents   wall  speed  redone  wait/task  msgs  broken  lost  sigre  max  refused
+crdt           20     3.8 s   12.5x     0.0       0 ms    3.1     3.3    5.0    0.0     1    stale-base:5.0
+merge          20     4.1 s   11.6x     8.3       0 ms    3.3     3.3    0.0    1.7     3    stale-base:8.3
+lock           20     5.9 s    8.1x     4.3     141 ms    7.3     3.0    0.0    2.0     4    uncovered:2.0
+names          20     4.8 s   10.1x    13.0       0 ms    3.4     0.0    0.0    4.7     7    stale-base:9.0 symbol-changed:4.0
+names-reserve   20     4.6 s   10.3x     7.0      11 ms    4.4     0.0    0.0    1.0     3    stale-base:5.7 symbol-reserved:1.3
+
+semantic, hot (half the tasks in 2 of 10 files): 8 tasks per agent, 300 ms each, 2% change an API function's parameters, 3 seeds
+mode          agents   wall  speed  redone  wait/task  msgs  broken  lost  sigre  max  refused
+crdt           20     3.7 s   12.9x     0.0       0 ms    3.1     3.0   14.7    0.0     1    stale-base:14.7
+merge          20     4.6 s   10.4x    16.7       0 ms    3.5     1.3    0.0    1.0     4    stale-base:16.7
+lock           20     7.1 s    6.8x     2.3     230 ms    7.2     0.7    0.0    0.7     2    uncovered:0.7
+names          20     4.9 s    9.9x    20.7       0 ms    3.5     0.0    0.0    4.3     7    stale-base:18.7 symbol-changed:2.0
+names-reserve   20     4.9 s    9.7x    17.7      17 ms    4.6     0.0    0.0    1.7     4    stale-base:16.3 symbol-reserved:1.0 symbol-changed:0.3
