@@ -33,7 +33,7 @@ pub fn is_repo_name(s: str) -> bool {
     true
 }
 
-// The text of a file that can be borrowed by lines: not binary (no NUL in the first 8000 bytes),
+// The text of a file that can be changed by lines: not binary (no NUL in the first 8000 bytes),
 // at most 1 MiB, and UTF-8. A leading byte order mark stays part of the text.
 pub fn as_text(data: [u8]) -> bool {
     if data.len() > MAX_LINE_BYTES { return false }

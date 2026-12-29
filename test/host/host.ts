@@ -16,16 +16,14 @@ export interface Env {
   REPO: DurableObjectNamespace
   OBJECTS: R2Bucket
   // The settings, as the tests' config gives them; one that is not set may be null.
-  LEASE_MS?: string | null
-  MAX_BORROW_MS?: string | null
+  WATCH_MS?: string | null
   GC_GRACE_MS?: string | null
   MAX_OBJECT_BYTES?: string | null
   GC_INTERVAL_MS?: string | null
   ALLOW_DESTROY?: string | null
-  CONTENDED_IDLE_MS?: string | null
 }
 
-const VARS = ['LEASE_MS', 'MAX_BORROW_MS', 'GC_GRACE_MS', 'MAX_OBJECT_BYTES', 'GC_INTERVAL_MS', 'ALLOW_DESTROY', 'CONTENDED_IDLE_MS'] as const
+const VARS = ['WATCH_MS', 'GC_GRACE_MS', 'MAX_OBJECT_BYTES', 'GC_INTERVAL_MS', 'ALLOW_DESTROY'] as const
 
 export interface Exports {
   memory: WebAssembly.Memory

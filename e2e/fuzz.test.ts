@@ -6,7 +6,7 @@ import { Repo } from '../test/client.ts'
 // Random messages and requests, with wrong types, huge numbers and odd paths: the server may
 // refuse them, but never answers 5xx or stops answering.
 
-const kinds = ['approve', 'borrow', 'cancel', 'check', 'condition', 'freeze', 'gc', 'heartbeat', 'init', 'integrate', 'log', 'move', 'open', 'outcome', 'pending', 'pointer', 'pointers', 'release', 'tag', 'task', 'tree', 'unfreeze', 'untag', 'verify', 'version', 'withdraw', 'nonsense', '']
+const kinds = ['approve', 'check', 'condition', 'freeze', 'gc', 'init', 'integrate', 'log', 'move', 'outcome', 'pending', 'pointer', 'pointers', 'tag', 'task', 'unwatch', 'watch', 'tree', 'unfreeze', 'untag', 'verify', 'version', 'withdraw', 'nonsense', '']
 const fields = ['task', 'op', 'pointer', 'base', 'changes', 'regions', 'region', 'version', 'tree', 'name', 'passed', 'check', 'paths', 'until', 'tag', 'from', 'to', 'hash', 'files', 'graceMs', 'confirm', 'message', 'wait', 'since', 'limit', 'reason', 'id', 'pending', 'parts']
 
 function random(seed: number) {
@@ -28,7 +28,6 @@ describe('fuzzing', () => {
       return pick<unknown>(['main', 'a.txt', 't1', 1, { 'a.txt': null }, [{ pointer: 'main', region: 'a.txt' }]])
     }
     const repo = await Repo.create({ 'a.txt': 'a\nb\nc\n', 'd/e.txt': 'e\n' })
-    await repo.task('a1', 't1')
     const broken: string[] = []
     for (let i = 0; i < 1500; i++) {
       const kind = pick(kinds)

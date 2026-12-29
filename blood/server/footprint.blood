@@ -2,10 +2,11 @@ namespace bserver
 
 // Footprints: what each integration read and wrote, by name, worked out from its diff.
 //
-// Borrows protect lines; two changes to different lines still go in together even when one
-// changes what the other relies on (a function's parameters changed in one file, a new call with
-// the old ones added in another). An integration's footprint is worked out from the diff between
-// the version it was made on (`base`) and what it sends, with no help from the agent:
+// The check by lines keeps two changes off the same lines; two changes to different lines still
+// go in together even when one changes what the other relies on (a function's parameters changed
+// in one file, a new call with the old ones added in another). An integration's footprint is
+// worked out from the diff between the version it was made on (`base`) and what it sends, with
+// no help from the agent:
 //
 // - it reads the names used on the lines it adds;
 // - it writes the names declared on the lines it adds or removes (a declaration is a line that
@@ -422,10 +423,10 @@ priv fn uses_covered(line: [u8], names: std.Map<str, bool>, rs: [Rewrite]) -> bo
     true
 }
 
-// Applies `rs` to the files `paths` of `pl`, storing what changed (and noting it in `touched`).
+// Applies `rs` to the files `paths` of `pl`, storing what changed.
 // Answers false when the rewrites leave a use they should have covered: an old form (`from`)
 // still there, or a use of `names` on a line added since `against` that is not in a new form.
-priv fn rewrite_files(mut pl: Plan, mut touched: Dict, paths: [str], rs: [Rewrite], against: Files, names: [str]) -> bool needs { bhost.Host } fails { Need, Broken } {
+priv fn rewrite_files(mut pl: Plan, paths: [str], rs: [Rewrite], against: Files, names: [str]) -> bool needs { bhost.Host } fails { Need, Broken } {
     let wanted: Vec<Option<str>> = []
     for p in paths {
         wanted.push(pl.files.get(p))
@@ -459,7 +460,6 @@ priv fn rewrite_files(mut pl: Plan, mut touched: Dict, paths: [str], rs: [Rewrit
         if out == text { continue }
         let nh = store()?.put(ob.view_of(), .None)?
         pl.files.set(p, nh)
-        touched.set(p, .Str { value: nh.clone() })
         let found = false
         for k in 0..pl.changed.len() {
             if pl.changed[k].path == p {
@@ -476,10 +476,8 @@ priv fn rewrite_files(mut pl: Plan, mut touched: Dict, paths: [str], rs: [Rewrit
 // clash every shared name of which a refactoring's rewrites cover (the other version's, or this
 // part's own) is moved across: the other version's rewrites are applied to the files this part
 // changes, and this part's rewrites to the files changed since its base, so that the calls made
-// meanwhile take the new form. The lines the rewrites change are borrowed for the task like
-// the rest of its change, so a task holding them refuses it (`busy`). Answers the refusal, or
-// nothing when the part may go in.
-pub fn settle_clashes(task: str, agent: str, part: Part, f: Footprint, mut pl: Plan) -> Option<Outcome> needs { bhost.Host } fails { Refusal, Need, Broken } {
+// meanwhile take the new form. Answers the refusal, or nothing when the part may go in.
+pub fn settle_clashes(part: Part, f: Footprint, mut pl: Plan) -> Option<Outcome> needs { bhost.Host } fails { Refusal, Need, Broken } {
     // Made on the pointer's version: nothing came after it to clash with.
     if part.base == pl.from && part.rewrites.len() == 0 { return .None }
     let kept_from = footprints_from()?
@@ -503,13 +501,12 @@ pub fn settle_clashes(task: str, agent: str, part: Part, f: Footprint, mut pl: P
         settled_any = true
     }
     if !settled_any && mine.len() == 0 { return .None }
-    let touched = Dict.new()
     if theirs.len() > 0 {
         let paths: Vec<str> = []
         for ch in pl.changed { paths.push(ch.path.clone()) }
         // The lines this part adds, rewritten, must use the names only in their new forms.
         let cur = files_of(pl.from)?
-        if !rewrite_files(mut pl, mut touched, paths.view_of(), theirs.view_of(), cur, covered.view_of())? { return .Some(changed_outcome(part.pointer, pl.from, covered.view_of())) }
+        if !rewrite_files(mut pl, paths.view_of(), theirs.view_of(), cur, covered.view_of())? { return .Some(changed_outcome(part.pointer, pl.from, covered.view_of())) }
     }
     if mine.len() > 0 {
         // The files someone else changed since the base, where calls in the old form may have
@@ -523,14 +520,7 @@ pub fn settle_clashes(task: str, agent: str, part: Part, f: Footprint, mut pl: P
             if base_files.get(p) != .Some(now.hash(i)) || part.lifted.get(p).is_some() || part.changes.get(p).is_some() { add_unique(mut paths, mut seen, p) }
         }
         // The lines others added since the base, rewritten, must use the names only in new forms.
-        if !rewrite_files(mut pl, mut touched, paths.view_of(), mine.view_of(), base_files, covered.view_of())? { return .Some(changed_outcome(part.pointer, pl.from, covered.view_of())) }
-    }
-    // Borrow what the rewrites changed, in the numbers of the pointer's version (the rest of the
-    // part's changes are borrowed against its base already).
-    if touched.len() > 0 {
-        if borrow_rewritten(task, agent, part.pointer, pl.from, touched)? is .Some(holders) {
-            return .Some(Outcome.rejected("busy", .Some(jo([("holders", holders)]))))
-        }
+        if !rewrite_files(mut pl, paths.view_of(), mine.view_of(), base_files, covered.view_of())? { return .Some(changed_outcome(part.pointer, pl.from, covered.view_of())) }
     }
     pl.tree = store_tree(pl.files)?
     .None
@@ -541,7 +531,8 @@ priv fn changed_outcome(pointer: str, version: i64, names: [str]) -> Outcome {
 }
 
 // Watching names: `{ task, pointer, names, base, write? }` keeps the names for the task until it
-// integrates into the pointer or gives its borrows back, and answers which of them versions after
+// integrates into the pointer, sends `unwatch`, or lets WATCH_MS pass without sending `watch` again
+// (which renews all its watches on the pointer), and answers which of them versions after
 // `base` already wrote, and which another task has reserved. Watching holds nothing and refuses
 // no one; an agent that watches the names its change will use hears `symbol-changed` as soon as
 // another integration writes one, so it can read again before it finishes, rather than being
@@ -554,7 +545,7 @@ priv fn changed_outcome(pointer: str, version: i64, names: [str]) -> Outcome {
 // short changes that call it go after the long one that changes it instead of the other way
 // round. Only one task reserves a name at a time (`busy`, naming the task). A task that holds a
 // reservation is never refused for another's, so no two tasks wait on each other's reservations.
-pub fn watch(caller: Caller, task: str, m: std.json.Value) -> str needs { bhost.Host } fails { Refusal, Broken } {
+pub fn watch(caller: Caller, task: str, m: std.json.Value, watch_ms: i64) -> str needs { bhost.Host } fails { Refusal, Broken } {
     let pointer = req_str(field(m, "pointer"), "pointer")?
     let base = req_int(field(m, "base"), "base")?
     let write = is_true(field(m, "write"))
@@ -579,12 +570,14 @@ pub fn watch(caller: Caller, task: str, m: std.json.Value) -> str needs { bhost.
         }
     }
     let kind = if write { "write" } else { "read" }
+    let until = now() + watch_ms
     for n in names {
         exec(
-            "INSERT INTO watches (task, agent, pointer, name, kind) VALUES (?, ?, ?, ?, ?) ON CONFLICT (task, pointer, name) DO UPDATE SET kind = CASE WHEN watches.kind = 'write' THEN 'write' ELSE excluded.kind END",
-            [atext(task), atext(caller.name), atext(pointer), atext(n), atext(kind)],
+            "INSERT INTO watches (task, agent, pointer, name, kind, until) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (task, pointer, name) DO UPDATE SET kind = CASE WHEN watches.kind = 'write' THEN 'write' ELSE excluded.kind END",
+            [atext(task), atext(caller.name), atext(pointer), atext(n), atext(kind), aint(until)],
         )?
     }
+    exec("UPDATE watches SET until = ? WHERE task = ? AND pointer = ?", [aint(until), atext(task), atext(pointer)])?
     let wanted = set_of(names.view_of())
     let changed: Vec<str> = []
     for row in sql("SELECT version, writes FROM footprints WHERE pointer = ? AND version > ? ORDER BY version", [atext(pointer), aint(base)])? {
@@ -594,7 +587,13 @@ pub fn watch(caller: Caller, task: str, m: std.json.Value) -> str needs { bhost.
         }
         if hit.len() > 0 { changed.push(jo([("version", ji(row.int("version"))), ("symbols", jstrings(hit.view_of()))])) }
     }
-    jo([("watching", ji(names.len().to_i64())), ("changed", ja(changed.view_of())), ("reserved", jstrings(reserved.view_of()))])
+    jo([("watching", ji(names.len().to_i64())), ("changed", ja(changed.view_of())), ("reserved", jstrings(reserved.view_of())), ("until", ji(until))])
+}
+
+// Ends the task's watches (on `pointer`, or on every pointer).
+pub fn unwatch(task: str, pointer: Option<str>) -> str needs { bhost.Host } fails { Broken } {
+    exec("DELETE FROM watches WHERE task = ? AND (? IS NULL OR pointer = ?)", [atext(task), aopt_text(pointer), aopt_text(pointer)])?
+    jo([("task", jq(task)), ("watching", "0")])
 }
 
 // The names of `f` that another task has reserved on `pointer`, and the first such task; nothing

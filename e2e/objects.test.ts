@@ -49,8 +49,6 @@ describe('collecting garbage', () => {
   test('contents nothing refers to are deleted, and contents of versions and waiting integrations are kept', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
     await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const waiting = await repo.integrate('a1', 't1', 1, { 'a.txt': 'waiting\n' })
     expect(waiting.body.reason).toBe('checks')
     const loose = await repo.put('uploaded but never used\n')
@@ -63,8 +61,6 @@ describe('collecting garbage', () => {
   test('the tree and contents of an integration that failed its check are collected', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.send('admin', 'condition', { pointer: 'main', check: 'ci' })
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const q = await repo.integrate('a1', 't1', 1, { 'a.txt': 'broken\n' })
     await repo.send('ci', 'check', { tree: q.body.trees.main, name: 'ci', passed: false })
     const r = await repo.send('admin', 'gc', { graceMs: 0 })

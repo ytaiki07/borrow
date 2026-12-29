@@ -150,7 +150,7 @@ pub const MERGE_LIMIT: u64 = 33554432
 
 // Merges the local `path`, changed from `base`, with `theirs`, when all three are text files of
 // at most MERGE_LIMIT: the local bytes and the merge, or nothing. Files over 1 MiB, which the
-// server borrows only whole, are merged here like the rest.
+// server takes only whole, are merged here like the rest.
 pub fn Workdir.merge_one(w: Workdir, r: Remote, path: str, base: Option<str>, theirs: Option<str>) -> Option<(Vec<u8>, bcore.Merged)> needs { std.sys.Fs, http.Client } fails { Fail } {
     let .Some(bh) = base else { return .None }
     let .Some(th) = theirs else { return .None }

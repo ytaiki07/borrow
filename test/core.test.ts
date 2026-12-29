@@ -47,15 +47,15 @@ describe('regions', () => {
 describe('splice', () => {
   const base = '1\n2\n3\n4\n5\n'
 
-  test('refuses a change outside the borrowed lines', () => {
+  test('refuses a change outside the given lines', () => {
     expect(splice(base, '1\n2\n3\nX\n5\n', base, [1, 2])).toBeUndefined()
   })
 
-  test('refuses when the latest version changed inside the borrowed lines', () => {
+  test('refuses when the latest version changed inside the given lines', () => {
     expect(splice(base, '1\nX\n3\n4\n5\n', '1\nY\n3\n4\n5\n', [1, 2])).toBeUndefined()
   })
 
-  test('accepts a change that ends exactly at the edge of the borrowed lines', () => {
+  test('accepts a change that ends exactly at the edge of the given lines', () => {
     expect(splice(base, '1\nX\nY\n4\n5\n', base, [1, 3])).toBe('1\nX\nY\n4\n5\n')
   })
 

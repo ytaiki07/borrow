@@ -151,7 +151,7 @@ pub fn require_objects(hashes: [str]) needs { bhost.Host } fails { Refusal, Need
     }
 }
 
-// The text of an object that can be borrowed by lines, or .None (no object, binary, too large,
+// The text of an object that can be changed by lines, or .None (no object, binary, too large,
 // not UTF-8).
 pub fn text_of(hash: Option<str>) -> Option<Vec<u8>> needs { bhost.Host } fails { Need, Broken } {
     let .Some(h) = hash else { return .None }
@@ -175,7 +175,7 @@ pub fn init(pointer: str, files: Files, agent: str) -> str needs { bhost.Host } 
 pub fn pointer_info(name: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
     let version = pointer_version(name)?
     let freeze = if frozen(name)? is .Some(f) {
-        jo([("paths", jstrings(f.path_list().view_of())), ("borrow", jq(f.borrow)), ("until", jopt_i(f.until))])
+        jo([("paths", jstrings(f.path_list().view_of())), ("until", jopt_i(f.until))])
     } else {
         "null"
     }
@@ -221,12 +221,6 @@ pub fn set_tag(pointer: str, tag: str, on: bool) -> str needs { bhost.Host } fai
     pointer_info(pointer)?
 }
 
-pub fn agents_on(pointer: str) -> Vec<str> needs { bhost.Host } fails { Broken } {
-    let out: Vec<str> = []
-    for r in sql("SELECT DISTINCT agent FROM borrows WHERE pointer = ?", [atext(pointer)])? { out.push(r.text("agent")) }
-    out
-}
-
 pub fn freeze(pointer: str, body: std.json.Value) -> str needs { bhost.Host } fails { Refusal, Broken } {
     let _ = pointer_version(pointer)?
     if frozen(pointer)?.is_some() { fail refuse(409, "already-frozen") }
@@ -240,13 +234,6 @@ pub fn freeze(pointer: str, body: std.json.Value) -> str needs { bhost.Host } fa
     } else {
         paths.push("")
     }
-    let policy_value = field(body, "borrow")
-    let policy: str = if policy_value is .Some(v) {
-        if v is .Null { "allow" } else { as_str(.Some(v)) ?? "?" }
-    } else {
-        "allow"
-    }
-    if policy != "allow" && policy != "reject" { fail refuse(400, "bad-borrow-policy") }
     let until: Option<i64> = if field(body, "until") is .Some(u) {
         let .Some(text) = as_str(.Some(u)) else { fail refuse(400, "bad-until") }
         let .Some(ms) = instant_ms(text) else { fail refuse(400, "bad-until") }
@@ -256,14 +243,12 @@ pub fn freeze(pointer: str, body: std.json.Value) -> str needs { bhost.Host } fa
     }
     let paths_json = jstrings(paths.view_of())
     exec(
-        "INSERT INTO freezes (pointer, paths, borrow, until, since) VALUES (?, ?, ?, ?, ?)",
-        [atext(pointer), atext(paths_json), atext(policy), aopt_int(until), aint(now())],
+        "INSERT INTO freezes (pointer, paths, until, since) VALUES (?, ?, ?, ?)",
+        [atext(pointer), atext(paths_json), aopt_int(until), aint(now())],
     )?
     exec("INSERT OR IGNORE INTO tags (pointer, tag) VALUES (?, ?)", [atext(pointer), atext(SYS_FREEZE)])?
-    log("freeze", jo([("pointer", jq(pointer)), ("paths", paths_json.clone()), ("borrow", jq(policy)), ("until", jopt_i(until))]))?
-    for agent in agents_on(pointer)? {
-        notify(agent, jo([("event", jq("frozen")), ("pointer", jq(pointer)), ("paths", paths_json.clone())]))
-    }
+    log("freeze", jo([("pointer", jq(pointer)), ("paths", paths_json.clone()), ("until", jopt_i(until))]))?
+    notify_role("agent", jo([("event", jq("frozen")), ("pointer", jq(pointer)), ("paths", paths_json.clone())]))
     pointer_info(pointer)?
 }
 
@@ -275,14 +260,10 @@ pub fn unfreeze(pointer: str) -> str needs { bhost.Host } fails { Refusal, Need,
 }
 
 pub fn thaw(f: Freeze) needs { bhost.Host } fails { Broken } {
-    let t = now()
-    exec("UPDATE borrows SET frozen_ms = frozen_ms + (? - MAX(since, ?)) WHERE pointer = ?", [aint(t), aint(f.since), atext(f.pointer)])?
     exec("DELETE FROM freezes WHERE pointer = ?", [atext(f.pointer)])?
     exec("DELETE FROM tags WHERE pointer = ? AND tag = ?", [atext(f.pointer), atext(SYS_FREEZE)])?
     log("unfreeze", jo([("pointer", jq(f.pointer))]))?
-    for agent in agents_on(f.pointer)? {
-        notify(agent, jo([("event", jq("unfrozen")), ("pointer", jq(f.pointer))]))
-    }
+    notify_role("agent", jo([("event", jq("unfrozen")), ("pointer", jq(f.pointer))]))
 }
 
 pub fn condition(body: std.json.Value) -> str needs { bhost.Host } fails { Refusal, Broken } {
@@ -367,68 +348,35 @@ pub fn version_tree(id: i64) -> str needs { bhost.Host } fails { Refusal, Broken
 // ---------------------------------------------------------------------------------------------
 // Tasks.
 
-pub fn open_task(c: Ctx, caller: Caller, task: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
-    let t = one("SELECT agent FROM tasks WHERE task = ?", [atext(task)])?
-    if t is .Some(row) {
+// A task belongs to the agent that first names it in `integrate` or `watch`; another agent
+// naming it is refused, so one agent cannot settle or withdraw another's integration.
+pub fn claim(caller: Caller, task: str) needs { bhost.Host } fails { Refusal, Broken } {
+    if task == "" { fail refuse(400, "bad-task") }
+    if one("SELECT agent FROM tasks WHERE task = ?", [atext(task)])? is .Some(row) {
         if row.text("agent") != caller.name { fail refuse(409, "task-owned-by-another-agent") }
+        exec("UPDATE tasks SET at = ? WHERE task = ?", [aint(now()), atext(task)])?
+        return
     }
-    exec(
-        "INSERT INTO tasks (task, agent, lease_until) VALUES (?, ?, ?) ON CONFLICT (task) DO UPDATE SET lease_until = excluded.lease_until",
-        [atext(task), atext(caller.name), aint(now() + c.settings.lease_ms)],
-    )?
-    if t.is_none() { log("open", jo([("task", jq(task)), ("agent", jq(caller.name))]))? }
-    task_info(caller.name, task)?.json
+    exec("INSERT INTO tasks (task, agent, at) VALUES (?, ?, ?)", [atext(task), atext(caller.name), aint(now())])?
 }
 
-pub struct OwnTask {
-    agent: str,
-    lease_until: i64,
-}
-
-pub fn own_task(agent: str, task: str) -> OwnTask needs { bhost.Host } fails { Refusal, Broken } {
-    let .Some(t) = one("SELECT agent, lease_until FROM tasks WHERE task = ?", [atext(task)])? else { fail refuse(404, "no-such-task") }
+pub fn own_task(agent: str, task: str) needs { bhost.Host } fails { Refusal, Broken } {
+    let .Some(t) = one("SELECT agent FROM tasks WHERE task = ?", [atext(task)])? else { fail refuse(404, "no-such-task") }
     if t.text("agent") != agent { fail refuse(403, "not-your-task") }
-    OwnTask { agent: t.text("agent"), lease_until: t.int("lease_until") }
 }
 
-pub fn touch(c: Ctx, caller: Caller, task: str) needs { bhost.Host } fails { Refusal, Broken } {
-    let _ = own_task(caller.name, task)?
-    exec("UPDATE tasks SET lease_until = ? WHERE task = ?", [aint(now() + c.settings.lease_ms), atext(task)])?
-}
-
-pub struct TaskInfo {
-    json: str,
-    borrows: str,
-}
-
-pub fn task_info(agent: str, task: str) -> TaskInfo needs { bhost.Host } fails { Refusal, Broken } {
-    let t = own_task(agent, task)?
-    let borrows: Vec<str> = []
-    for b in borrows_of("SELECT * FROM borrows WHERE task = ? ORDER BY id", [atext(task)])? {
-        borrows.push(jo([("pointer", jq(b.pointer)), ("kind", jq(b.kind)), ("region", jq(region_of(b))), ("base", ji(b.base)), ("stale", jb(b.stale == 1))]))
-    }
+// The task's waiting integration and its watches.
+pub fn task_info(agent: str, task: str) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    own_task(agent, task)?
     let pending: Vec<str> = []
     for p in pendings_of("SELECT * FROM pending WHERE task = ? ORDER BY id", [atext(task)])? {
-        pending.push(jo([("id", ji(p.id)), ("reason", jq(p.reason))]))
+        pending.push(jo([("id", ji(p.id)), ("op", jq(p.op)), ("reason", jq(p.reason))]))
     }
-    let waits: Vec<str> = []
-    for w in waits_of("SELECT * FROM waits WHERE task = ?", [atext(task)])? {
-        let targets: Vec<str> = []
-        for r in resolved_list(w.targets) { targets.push(r.to_json()) }
-        waits.push(jo([("id", ji(w.id)), ("req", jopt_q(w.req)), ("targets", ja(targets.view_of()))]))
+    let watches: Vec<str> = []
+    for r in sql("SELECT pointer, name, kind, until FROM watches WHERE task = ? ORDER BY pointer, name", [atext(task)])? {
+        watches.push(jo([("pointer", jq(r.text("pointer"))), ("name", jq(r.text("name"))), ("kind", jq(r.text("kind"))), ("until", ji(r.int("until")))]))
     }
-    let borrows_json = ja(borrows.view_of())
-    TaskInfo {
-        json: jo([
-            ("task", jq(task)),
-            ("agent", jq(t.agent)),
-            ("leaseUntil", ji(t.lease_until)),
-            ("borrows", borrows_json.clone()),
-            ("pending", ja(pending.view_of())),
-            ("waits", ja(waits.view_of())),
-        ]),
-        borrows: borrows_json,
-    }
+    jo([("task", jq(task)), ("agent", jq(agent)), ("pending", ja(pending.view_of())), ("watches", ja(watches.view_of()))])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -509,6 +457,10 @@ pub fn gc(grace_ms: i64) -> str needs { bhost.Host } fails { Refusal, Need, Brok
     }
     s.delete(doomed.view_of())
     forget_footprints(t - grace_ms)?
+    // Tasks with nothing waiting and nothing watched, idle for the grace period, are forgotten (an
+    // agent that names one again claims it afresh). Their outcomes stay, so a resent op still
+    // answers what it did.
+    exec("DELETE FROM tasks WHERE at < ? AND task NOT IN (SELECT task FROM pending) AND task NOT IN (SELECT task FROM watches)", [aint(t - grace_ms)])?
     exec("INSERT INTO meta (key, value) VALUES ('gc_at', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [atext(ji(t))])?
     log("gc", jo([("graceMs", ji(grace_ms)), ("objects", ji(doomed.len().to_i64())), ("trees", ji(trees))]))?
     jo([("deleted", ji(doomed.len().to_i64())), ("kept", ji(kept)), ("freedBytes", ji(freed)), ("trees", ji(trees))])
@@ -630,10 +582,10 @@ pub fn destroy() -> str needs { bhost.Host } fails { Need, Broken } {
     jo([("destroyed", "true"), ("objects", ji(all.len().to_i64()))])
 }
 
-// Lifts freezes whose time has come, and takes back what dead tasks and stalled borrows hold.
-// Answers whether it changed anything. The alarm is set for the first of these times, so before
-// it nothing is due and, unless `always`, nothing is read.
-pub fn sweep(c: Ctx, always: bool) -> bool needs { bhost.Host } fails { Need, Broken } {
+// Lifts freezes whose time has come and ends watches past their time. Answers whether it changed
+// anything. The alarm is set for the first of these times, so before it nothing is due and, unless
+// `always`, nothing is read.
+pub fn sweep(always: bool) -> bool needs { bhost.Host } fails { Need, Broken } {
     let t = now()
     if !always {
         if one("SELECT value FROM meta WHERE key = 'alarm'", [])? is .Some(r) {
@@ -649,34 +601,8 @@ pub fn sweep(c: Ctx, always: bool) -> bool needs { bhost.Host } fails { Need, Br
         drain()?
         changed = true
     }
-    let dead: Vec<str> = []
-    for r in sql("SELECT task FROM tasks WHERE lease_until < ?", [aint(t)])? { dead.push(r.text("task")) }
-    let frozen_pointers: Vec<str> = []
-    for r in sql("SELECT pointer FROM freezes", [])? { frozen_pointers.push(r.text("pointer")) }
-    for task in dead {
-        changed = true
-        for b in borrows_of("SELECT * FROM borrows WHERE task = ?", [atext(task)])? { drop_borrow(b, "expired", true)? }
-        for p in pendings_of("SELECT * FROM pending WHERE task = ?", [atext(task)])? {
-            exec("DELETE FROM pending WHERE id = ?", [aint(p.id)])?
-            remember_outcome(task, p.op, Outcome.rejected("expired", .None))?
-            log("settle", jo([("op", jq(p.op)), ("task", jq(task)), ("outcome", jq("rejected"))]))?
-        }
-        for w in waits_of("SELECT * FROM waits WHERE task = ?", [atext(task)])? {
-            exec("DELETE FROM waits WHERE id = ?", [aint(w.id)])?
-            remember(task, w.req, 409, jo([("reason", jq("expired"))]))?
-        }
-        exec("DELETE FROM watches WHERE task = ?", [atext(task)])?
-        exec("DELETE FROM tasks WHERE task = ?", [atext(task)])?
-        log("expire", jo([("task", jq(task))]))?
-    }
-    for b in borrows_of("SELECT * FROM borrows WHERE since + frozen_ms < ?", [aint(t - c.settings.max_borrow_ms)])? {
-        if !contains_str(frozen_pointers.view_of(), b.pointer) && t - b.since - b.frozen_ms > c.settings.max_borrow_ms {
-            drop_borrow(b, "stalled", true)?
-            changed = true
-        }
-    }
-    for b in contended_idle(c)?.due {
-        drop_borrow(b, "idle", true)?
+    if exists("SELECT 1 FROM watches WHERE until <= ?", [aint(t)])? {
+        exec("DELETE FROM watches WHERE until <= ?", [aint(t)])?
         changed = true
     }
     changed
@@ -706,21 +632,17 @@ pub fn auto_gc(c: Ctx) needs { bhost.Host } fails { Need, Broken } {
     }
 }
 
-// Sets the alarm for the next lease, freeze end, stall or `gc`, when that time has changed since
+// Sets the alarm for the next freeze end, watch end or `gc`, when that time has changed since
 // it was last set (`always` sets it anyway, as when the alarm has just gone off).
-pub fn schedule(c: Ctx, always: bool) needs { bhost.Host } fails { Need, Broken } {
+pub fn schedule(c: Ctx, always: bool) needs { bhost.Host } fails { Broken } {
     let best: Option<i64> = .None
     if next_gc(c)? is .Some(v) { best = earliest(best, v) }
-    if one("SELECT MIN(lease_until) AS t FROM tasks", [])? is .Some(r) {
-        if r.opt_int("t") is .Some(v) { best = earliest(best, v + 1) }
+    if one("SELECT MIN(until) AS t FROM watches", [])? is .Some(r) {
+        if r.opt_int("t") is .Some(v) { best = earliest(best, v) }
     }
     if one("SELECT MIN(until) AS t FROM freezes", [])? is .Some(r) {
         if r.opt_int("t") is .Some(v) { best = earliest(best, v) }
     }
-    if one("SELECT MIN(since + frozen_ms) AS t FROM borrows WHERE pointer NOT IN (SELECT pointer FROM freezes)", [])? is .Some(r) {
-        if r.opt_int("t") is .Some(v) { best = earliest(best, v + c.settings.max_borrow_ms + 1) }
-    }
-    if contended_idle(c)?.next is .Some(v) { best = earliest(best, v) }
     let at = jopt_i(best)
     let last = one("SELECT value FROM meta WHERE key = 'alarm'", [])?
     if !always && last is .Some(r) { if r.text("value") == at { return } }

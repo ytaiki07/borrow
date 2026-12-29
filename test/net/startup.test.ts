@@ -4,8 +4,6 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { netTarget } from '../targets/net.ts'
 import { buildServer, cli, start, tempDir } from './server.ts'
 import { Repo } from '../client.ts'
-import { readFile } from 'node:fs/promises'
-import { createServer, type AddressInfo } from 'node:net'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => {
@@ -37,8 +35,8 @@ const health = async (url: string) => {
 
 describe('a server whose settings are wrong', () => {
   test('with a setting it cannot use, answers that it is misconfigured', async () => {
-    const s = await server(await dir(), { server: await built({ LEASE_MS: 'soon' }) })
-    expect(await health(s.url)).toEqual({ status: 500, body: { reason: 'misconfigured', error: 'LEASE_MS must be a whole number, not "soon"' } })
+    const s = await server(await dir(), { server: await built({ WATCH_MS: 'soon' }) })
+    expect(await health(s.url)).toEqual({ status: 500, body: { reason: 'misconfigured', error: 'WATCH_MS must be a whole number, not "soon"' } })
   })
 
   test('with a limit on objects, refuses an object larger than it', async () => {
@@ -88,82 +86,4 @@ describe('a server that does not allow destroy', () => {
     expect([r.status, r.body.reason]).toEqual([403, 'destroy-disabled'])
     expect((await ask(s.url, '/repos/p', admin, { type: 'pointer', pointer: 'main' })).status).toBe(200)
   })
-})
-
-describe('a server that takes back idle borrows others wait for', () => {
-  test('a hold in the background says that others wait, and why its borrow was taken back', async () => {
-    const data = await dir()
-    const s = await server(data, { server: await built({ CONTENDED_IDLE_MS: '1500' }) })
-    const repo = await Repo.create({ 'a.txt': 'a\nb\n' }, 'main', netTarget(s.url, data))
-    const parent = await dir()
-    expect((await cli(parent, ['clone', `${s.url}${repo.path}`, 'wc'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
-    const wc = join(parent, 'wc')
-    expect((await cli(wc, ['hold', '--background', 'a.txt#L1-1'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
-    await repo.task('a2', 't2')
-    expect((await repo.send('a2', 'borrow', { task: 't2', targets: [{ pointer: 'main', region: 'a.txt#L1-1' }], wait: true })).status).toBe(202)
-    const st = await cli(wc, ['status'], { BORROW_NAME: 'agent-1' })
-    expect(st.output).toMatch(/holding a\.txt#L1-1 on main \(a task waits for it; taken back in [12] s unless this working copy pushes, borrows or releases\)/)
-    let log = ''
-    for (let i = 0; i < 50 && !log.includes('nothing is held any more'); i++) {
-      await new Promise((r) => setTimeout(r, 200))
-      log = await readFile(join(wc, '.borrow', 'hold.log'), 'utf8')
-    }
-    expect(log).toMatch(/a task waits for a\.txt#L1-1; push or run `borrow release` when you can \(it is taken back in [12] s if this task does nothing but wait\)/)
-    expect(log).toContain('a.txt#L1-1 was taken back (idle: others waited for it while this task only sent heartbeats)')
-    expect(log).toContain('nothing is held any more')
-  }, 60_000)
-})
-
-describe('a hold in the background when the connection drops', () => {
-  const freePort = () =>
-    new Promise<number>((ok) => {
-      const srv = createServer()
-      srv.listen(0, '127.0.0.1', () => {
-        const port = (srv.address() as AddressInfo).port
-        srv.close(() => ok(port))
-      })
-    })
-
-  async function holdLog(wc: string, until: string) {
-    let log = ''
-    for (let i = 0; i < 100 && !log.includes(until); i++) {
-      await new Promise((r) => setTimeout(r, 200))
-      log = await readFile(join(wc, '.borrow', 'hold.log'), 'utf8')
-    }
-    return log
-  }
-
-  async function holding(server?: string) {
-    const data = await dir()
-    const port = await freePort()
-    const first = await start(data, { port, server })
-    const repo = await Repo.create({ 'a.txt': 'a\n' }, 'main', netTarget(first.url, data))
-    const parent = await dir()
-    expect((await cli(parent, ['clone', `${first.url}${repo.path}`, 'wc'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
-    const wc = join(parent, 'wc')
-    expect((await cli(wc, ['hold', '--background', 'a.txt'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
-    return { data, port, first, wc }
-  }
-
-  test('connects again after the server restarts, and says it still holds the region', async () => {
-    const { data, port, first, wc } = await holding()
-    await first.stop('SIGKILL')
-    await new Promise((r) => setTimeout(r, 1500))
-    const again = await server(data, { port })
-    const log = await holdLog(wc, 'connected again')
-    expect(log).toContain('the connection to the server dropped; connecting again...')
-    expect(log).toContain('connected again; still holding a.txt')
-    expect((await cli(wc, ['status'], { BORROW_NAME: 'agent-1' })).output).toContain('holding a.txt on main')
-    expect((await cli(wc, ['release'], { BORROW_NAME: 'agent-1' })).code).toBe(0)
-    void again
-  }, 60_000)
-
-  test('says plainly that nothing is held when the lease ran out while the server was away', async () => {
-    const { data, port, first, wc } = await holding(await built({ LEASE_MS: '1000' }))
-    await first.stop('SIGKILL')
-    await new Promise((r) => setTimeout(r, 2500))
-    await server(data, { port, server: await built({ LEASE_MS: '1000' }) })
-    const log = await holdLog(wc, 'nothing is held any more')
-    expect(log).toContain('connected again, but nothing is held any more')
-  }, 90_000)
 })

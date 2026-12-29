@@ -37,10 +37,8 @@ describe('a repository across restarts of its host', () => {
     const first = await server(data)
     const repo = await Repo.create({ 'a.txt': 'one\n' }, 'main', netTarget(first.url, data))
     await repo.send('admin', 'createPointer', { name: 'release', from: 'main' })
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     expect((await repo.integrate('a1', 't1', 1, { 'a.txt': 'two\n' })).body.status).toBe('integrated')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt#L1-1' }])
+    await repo.send('a1', 'watch', { task: 't1', pointer: 'main', base: 2, names: ['f'] })
     await first.stop()
 
     const second = await server(data)
@@ -48,7 +46,7 @@ describe('a repository across restarts of its host', () => {
     expect(await again.version()).toBe(2)
     expect(await again.file('a.txt')).toBe('two\n')
     expect(await again.version('release')).toBe(1)
-    expect((await again.send('a1', 'task', { task: 't1' })).body.borrows).toHaveLength(1)
+    expect((await again.send('a1', 'task', { task: 't1' })).body.watches).toHaveLength(1)
     expect(await repositoryFiles(data)).toHaveLength(1)
   })
 
@@ -66,8 +64,6 @@ describe('a repository across restarts of its host', () => {
     const second = await server(data)
     const again = at(second, repo.name)
     expect((await again.send('a1', 'version', { version: 1 })).body.message).toBeNull()
-    await again.task('a1', 't1')
-    await again.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const changes = { 'a.txt': await again.put('b\n') }
     const r = await again.send('a1', 'integrate', { task: 't1', op: 'op-1', pointer: 'main', base: 1, changes, message: 'after the upgrade' })
     expect((await again.send('a1', 'version', { version: r.body.versions.main })).body.message).toBe('after the upgrade')
@@ -77,8 +73,6 @@ describe('a repository across restarts of its host', () => {
     const data = await dir()
     const first = await server(data)
     const repo = await Repo.create({ 'a.txt': 'a\n' }, 'main', netTarget(first.url, data))
-    await repo.task('a1', 't1')
-    await repo.borrow('a1', 't1', [{ pointer: 'main', region: 'a.txt' }])
     const until = new Date(Date.now() + 4000).toISOString()
     await repo.send('admin', 'freeze', { pointer: 'main', until })
     expect((await repo.integrate('a1', 't1', 1, { 'a.txt': 'b\n' }, 'main', 'op-1')).body.reason).toBe('frozen')
@@ -90,6 +84,7 @@ describe('a repository across restarts of its host', () => {
     expect(await agent.next((e) => e.event === 'settled')).toMatchObject({ op: 'op-1', outcome: { status: 'integrated' } })
     expect(await again.version()).toBe(2)
   })
+
   test('borrow verify finds the contents a lost bucket no longer has, and --repair sends them back from a working copy', async () => {
     const data = await dir()
     const first = await server(data)

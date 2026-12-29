@@ -6,8 +6,8 @@ namespace bserver
 
 @derive(Copy)
 pub struct Settings {
-    lease_ms: i64,
-    max_borrow_ms: i64,
+    // How long a watch lasts unless the task sends `watch` again.
+    watch_ms: i64,
     gc_grace_ms: i64,
     max_object_bytes: i64,
     // How often each repository runs `gc` by itself; 0 turns that off.
@@ -15,13 +15,10 @@ pub struct Settings {
     // Whether `destroy` may run at all. Roles are only claimed, so it is off unless the
     // deployer turns it on (ALLOW_DESTROY).
     allow_destroy: bool,
-    // How long a borrow that others wait for may sit with no borrow, integrate or release from
-    // its task (heartbeats do not count) before it is taken back; 0 turns that off.
-    contended_idle_ms: i64,
 }
 
 pub fn Settings.defaults() -> Settings {
-    Settings { lease_ms: 30000, max_borrow_ms: 3600000, gc_grace_ms: 86400000, max_object_bytes: 8388608, gc_interval_ms: 86400000, allow_destroy: false, contended_idle_ms: 0 }
+    Settings { watch_ms: 600000, gc_grace_ms: 86400000, max_object_bytes: 8388608, gc_interval_ms: 86400000, allow_destroy: false }
 }
 
 pub struct SettingsError {
@@ -61,25 +58,21 @@ priv fn flag(raw: Option<str>, name: str, fallback: bool) -> bool fails { Settin
 pub fn read_settings(env: std.json.Value) -> Settings fails { SettingsError } {
     let d = Settings.defaults()
     Settings {
-        lease_ms: whole(as_str(field(env, "LEASE_MS")), "LEASE_MS", d.lease_ms, 1, MAX_SAFE_INTEGER)?,
-        max_borrow_ms: whole(as_str(field(env, "MAX_BORROW_MS")), "MAX_BORROW_MS", d.max_borrow_ms, 1, MAX_SAFE_INTEGER)?,
+        watch_ms: whole(as_str(field(env, "WATCH_MS")), "WATCH_MS", d.watch_ms, 1, MAX_SAFE_INTEGER)?,
         gc_grace_ms: whole(as_str(field(env, "GC_GRACE_MS")), "GC_GRACE_MS", d.gc_grace_ms, 0, MAX_SAFE_INTEGER)?,
         max_object_bytes: whole(as_str(field(env, "MAX_OBJECT_BYTES")), "MAX_OBJECT_BYTES", d.max_object_bytes, 1, 2147483647)?,
         gc_interval_ms: whole(as_str(field(env, "GC_INTERVAL_MS")), "GC_INTERVAL_MS", d.gc_interval_ms, 0, MAX_SAFE_INTEGER)?,
         allow_destroy: flag(as_str(field(env, "ALLOW_DESTROY")), "ALLOW_DESTROY", d.allow_destroy)?,
-        contended_idle_ms: whole(as_str(field(env, "CONTENDED_IDLE_MS")), "CONTENDED_IDLE_MS", d.contended_idle_ms, 0, MAX_SAFE_INTEGER)?,
     }
 }
 
 pub fn Settings.to_json(s: Settings) -> str {
     jo([
-        ("leaseMs", ji(s.lease_ms)),
-        ("maxBorrowMs", ji(s.max_borrow_ms)),
+        ("watchMs", ji(s.watch_ms)),
         ("gcGraceMs", ji(s.gc_grace_ms)),
         ("maxObjectBytes", ji(s.max_object_bytes)),
         ("gcIntervalMs", ji(s.gc_interval_ms)),
         ("allowDestroy", if s.allow_destroy { "true" } else { "false" }),
-        ("contendedIdleMs", ji(s.contended_idle_ms)),
     ])
 }
 
