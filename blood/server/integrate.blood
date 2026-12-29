@@ -37,6 +37,11 @@ pub struct Part {
     // Refuse the integration when a version after `base` wrote a name it reads or writes, or read
     // a name it writes (`symbols: true`; see footprint.blood).
     symbols: bool,
+    // The refactoring this change makes, as literal rewrites (see footprint.blood).
+    rewrites: Vec<Rewrite>,
+    // The changes as sent, for the files whose rewritten lines the server took out of `changes`
+    // to apply them again on the pointer's version (see lift_rewrites).
+    lifted: Dict,
 }
 
 pub fn Part.to_json(p: Part) -> str {
@@ -48,6 +53,12 @@ pub fn Part.to_json(p: Part) -> str {
     if p.message is .Some(m) { fields.push(("message", jq(m))) }
     if p.merged is .Some(v) { fields.push(("merged", ji(v))) }
     if p.symbols { fields.push(("symbols", "true")) }
+    if p.rewrites.len() > 0 { fields.push(("rewrites", rewrites_json(p.rewrites.view_of()))) }
+    if p.lifted.len() > 0 {
+        let lifted: Vec<(str, str)> = []
+        for i in 0..p.lifted.len() { lifted.push((p.lifted.keys[i].clone(), jopt_q(as_str(.Some(p.lifted.values[i].clone()))))) }
+        fields.push(("lifted", jo(lifted.view_of())))
+    }
     jo(fields.view_of())
 }
 
@@ -70,6 +81,8 @@ pub fn parse_parts(text: str) -> Vec<Part> {
                 message: as_str(field(o, "message")),
                 merged: as_int(field(o, "merged")),
                 symbols: is_true(field(o, "symbols")),
+                rewrites: rewrites_of(field(o, "rewrites")),
+                lifted: Dict.from_value(field(o, "lifted") ?? .Null),
             })
         }
     }
@@ -103,6 +116,7 @@ priv fn parse_message_parts(body: std.json.Value) -> Vec<Part> fails { Refusal }
         .None
     }
     let symbols = is_true(field(body, "symbols"))
+    let rewrites = parse_rewrites(field(body, "rewrites"))?
     let seen: Vec<str> = []
     let out: Vec<Part> = []
     for p in raw {
@@ -123,7 +137,7 @@ priv fn parse_message_parts(body: std.json.Value) -> Vec<Part> fails { Refusal }
         }
         let base = req_int(field(p, "base"), "base")?
         let m: Option<str> = if message is .Some(t) { if t == "" { .None } else { .Some(t.clone()) } } else { .None }
-        out.push(Part { pointer, base, changes, message: m, merged, symbols })
+        out.push(Part { pointer, base, changes, message: m, merged, symbols, rewrites: rewrites.clone(), lifted: Dict.new() })
     }
     out
 }
@@ -168,6 +182,11 @@ pub fn integrate(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> Out
     // With `borrow: true`, the integration borrows what it changes in the same step, so nothing
     // is held between borrowing and integrating (a Borrow then an Integrate in spec/Borrow.tla,
     // with nothing in between); if it is refused, those borrows are given back.
+    // The lines a refactoring's rewrites made are taken out of what it sends and applied again on
+    // the pointer's version, so they never clash as text with what others changed meanwhile.
+    let lifted: Vec<Part> = []
+    for p in parts { lifted.push(lift_rewrites(p)?) }
+    parts = lifted
     let made: Vec<i64> = if is_true(field(body, "borrow")) { borrow_changes(c, task, caller.name, parts.view_of())? } else { [] }
     let outcome = attempt(op, task, caller.name, parts.view_of(), false)?
     if outcome.status == "queued" {
@@ -191,12 +210,15 @@ pub struct Plan {
     files: Files,
     tree: str,
     changed: Vec<Change>,
+    // What the part reads and writes by name (footprint.blood), worked out from the texts the
+    // plan reads anyway.
+    print: Footprint,
 }
 
 pub fn Plan.clone_plan(p: Plan) -> Plan {
     let changed: Vec<Change> = []
     for ch in p.changed { changed.push(Change { path: ch.path.clone(), before: ch.before.clone(), after: ch.after.clone() }) }
-    Plan { pointer: p.pointer.clone(), from: p.from, files: Files { d: Dict.of(p.files.d.keys.view_of(), p.files.d.values.view_of()) }, tree: p.tree.clone(), changed }
+    Plan { pointer: p.pointer.clone(), from: p.from, files: Files { d: Dict.of(p.files.d.keys.view_of(), p.files.d.values.view_of()) }, tree: p.tree.clone(), changed, print: p.print.clone() }
 }
 
 pub enum Planned {
@@ -233,13 +255,15 @@ pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) ->
     // What each part reads and writes by name, kept with its version; a part sent with
     // `symbols: true` is refused when a version after its base clashes with it.
     let prints: Vec<Footprint> = []
-    for part in parts { prints.push(footprint_of(part)?) }
+    for pl in plans { prints.push(pl.print.clone()) }
+    let watches: Vec<Vec<WatchRow>> = []
+    for part in parts { watches.push(watches_on(part.pointer)?) }
     for i in 0..parts.len() {
+        if !parts[i].symbols && parts[i].rewrites.len() == 0 { continue }
+        if settle_clashes(task, agent, parts[i], prints[i].clone(), mut plans[i])? is .Some(refused) { return refused }
+        if plans[i].changed.len() == 0 { return Outcome.rejected("no-changes", .None) }
         if !parts[i].symbols { continue }
-        if footprint_clash(parts[i].pointer, parts[i].base, prints[i].clone())? is .Some((version, names)) {
-            return Outcome.rejected("symbol-changed", .Some(jo([("pointer", jq(parts[i].pointer)), ("version", ji(version)), ("symbols", jstrings(names.view_of()))])))
-        }
-        if reserved_clash(task, parts[i].pointer, prints[i].clone())? is .Some((owner, names)) {
+        if reserved_clash(task, prints[i].clone(), watches[i].view_of()) is .Some((owner, names)) {
             return Outcome.rejected("symbol-reserved", .Some(jo([("pointer", jq(parts[i].pointer)), ("task", jq(owner)), ("symbols", jstrings(names.view_of()))])))
         }
     }
@@ -290,8 +314,8 @@ pub fn attempt(op: str, task: str, agent: str, parts: [Part], approved: bool) ->
             ("version", ji(id)),
             ("paths", jstrings(paths.view_of())),
         ]))?
-        record_footprint(id, pl.pointer, prints[i].clone())?
-        tell_watchers(task, pl.pointer, id, prints[i].writes.view_of())?
+        record_footprint(id, pl.pointer, prints[i].clone(), parts[i].rewrites.view_of())?
+        tell_watchers(task, pl.pointer, id, prints[i].writes.view_of(), watches[i].view_of())
         release_borrows(task, .Some(pl.pointer.clone()), "integrated")?
         apply_remap(remaps[i].view_of())?
     }
@@ -444,21 +468,32 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
     for i in 0..part.changes.len() {
         let path = part.changes.keys[i].clone()
         let by_lines = by_path.contains(path)
-        if by_lines {
-            wanted.push(base_files.get(path))
-            wanted.push(as_str(.Some(part.changes.values[i].clone())))
-            wanted.push(cur_files.get(path))
-        }
+        // The footprint reads what every changed file was and is (whole ones included).
+        wanted.push(base_files.get(path))
+        wanted.push(as_str(.Some(part.changes.values[i].clone())))
+        if by_lines { wanted.push(cur_files.get(path)) }
+    }
+    for i in 0..part.lifted.len() {
+        wanted.push(base_files.get(part.lifted.keys[i]))
+        wanted.push(as_str(.Some(part.lifted.values[i].clone())))
     }
     prefetch_objects(store()?, wanted.view_of())?
     let files = Files { d: Dict.of(cur_files.d.keys.view_of(), cur_files.d.values.view_of()) }
     let changed: Vec<Change> = []
+    let fb = FootprintBuilder.new()
+    // A file whose rewritten lines were lifted (lift_rewrites) counts as the agent sent it.
+    for i in 0..part.lifted.len() {
+        let before = base_files.get(part.lifted.keys[i])
+        let after: Option<str> = as_str(.Some(part.lifted.values[i].clone()))
+        if before != after { fb.change(text_of(before)?, text_of(after)?) }
+    }
     for i in 0..part.changes.len() {
         let path = part.changes.keys[i].clone()
         let next: Option<str> = as_str(.Some(part.changes.values[i].clone()))
         let base = base_files.get(path)
         let cur = cur_files.get(path)
         if next == base { continue }
+        let lifted = part.lifted.get(path).is_some()
         let whole = false
         for k in whole_ix.near(path) {
             if bcore.covers(whole_regions[k], path) { whole = true }
@@ -466,6 +501,7 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
         let result: Option<str> = .None
         if whole {
             if cur != base { return .Refused { reason: "stale-path", detail: path_detail(part.pointer, path) } }
+            if !lifted { fb.change(text_of(base)?, text_of(next)?) }
             result = next.clone()
         } else {
             let ranges: Vec<bcore.Lines> = []
@@ -493,6 +529,7 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
             let cur_text = text_of(cur)?
             let .Some(bt) = base_text else { return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) } }
             let .Some(ot) = our_text else { return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) } }
+            if !lifted { fb.change_views(bt.view_of(), ot.view_of()) }
             if bcore.splice(bt.view_of(), ot.view_of(), bt.view_of(), ranges.view_of()).is_none() {
                 return .Refused { reason: "uncovered", detail: path_detail(part.pointer, path) }
             }
@@ -505,9 +542,9 @@ priv fn plan_on(task: str, part: Part, from: i64, cur_files: Files) -> Planned n
         if result is .Some(r) { files.set(path, r) } else { files.remove(path) }
         changed.push(Change { path: path.clone(), before: cur.clone(), after: result.clone() })
     }
-    if changed.len() == 0 { return .Refused { reason: "no-changes", detail: .None } }
+    if changed.len() == 0 && part.rewrites.len() == 0 { return .Refused { reason: "no-changes", detail: .None } }
     let tree = store_tree(files)?
-    .Ready(Plan { pointer: part.pointer.clone(), from, files, tree, changed })
+    .Ready(Plan { pointer: part.pointer.clone(), from, files, tree, changed, print: fb.finish() })
 }
 
 pub struct Remap {

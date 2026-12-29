@@ -333,6 +333,21 @@ describe('pushing', () => {
     await ok(one, ['push', '--no-symbols'], 'a1')
   })
 
+  test('push --rewrite carries a refactoring across a call someone else just added, instead of being refused', async () => {
+    const api = 'export function total(items) {\n  return items.length\n}\n'
+    const use = 'import { total } from "./api"\n\nconsole.log("start")\n'
+    const repo = await Repo.create({ 'api.ts': api, 'use.ts': use })
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    await writeFile(join(one, 'use.ts'), use.replace('console.log("start")', 'console.log(total(items))'))
+    await ok(one, ['push'], 'a1')
+    await writeFile(join(two, 'api.ts'), api.replace('total(items)', 'total(items, 0)'))
+    expect((await cli(two, ['push', '--rewrite', 'total(items)'], as('a2'))).output).toContain("--rewrite takes '<from> => <to>'")
+    await ok(two, ['push', '--rewrite', 'total(items) => total(items, 0)'], 'a2')
+    expect(await repo.file('use.ts')).toBe(use.replace('console.log("start")', 'console.log(total(items, 0))'))
+    expect(await read(two, 'use.ts')).toBe(use.replace('console.log("start")', 'console.log(total(items, 0))'))
+  })
+
   test('hold --read makes a push fail when someone changes what was read, and release gives it back', async () => {
     const repo = await Repo.create({ 'api.txt': 'v1\n', 'use.txt': 'calls v1\n' })
     const one = await cloned(repo, 'a1')

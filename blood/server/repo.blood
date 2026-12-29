@@ -26,7 +26,7 @@ pub fn schema() -> Vec<str> {
         "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS log (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL)",
         // What each version's integration read and wrote, by name (see footprint.blood).
-        "CREATE TABLE IF NOT EXISTS footprints (version INTEGER PRIMARY KEY, pointer TEXT NOT NULL, reads TEXT NOT NULL, writes TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS footprints (version INTEGER PRIMARY KEY, pointer TEXT NOT NULL, reads TEXT NOT NULL, writes TEXT NOT NULL, rewrites TEXT NOT NULL DEFAULT '[]')",
         // Names a task watches: it hears `symbol-changed` when an integration writes one. A
         // `write` watch also reserves the name: other tasks' integrations checked by names that
         // read or write it wait their turn (`symbol-reserved`) until the task integrates.
@@ -94,7 +94,7 @@ priv fn migrate_to(version: i64) needs { bhost.Host } fails { Broken } {
     if version == 7 {
         // Versions gained footprints: the names each integration read and wrote. Versions made
         // before have none, so an integration checked by names sees no clash with them.
-        exec("CREATE TABLE IF NOT EXISTS footprints (version INTEGER PRIMARY KEY, pointer TEXT NOT NULL, reads TEXT NOT NULL, writes TEXT NOT NULL)", [])?
+        exec("CREATE TABLE IF NOT EXISTS footprints (version INTEGER PRIMARY KEY, pointer TEXT NOT NULL, reads TEXT NOT NULL, writes TEXT NOT NULL, rewrites TEXT NOT NULL DEFAULT '[]')", [])?
         exec("CREATE INDEX IF NOT EXISTS footprints_by_pointer ON footprints (pointer, version)", [])?
         exec("CREATE TABLE IF NOT EXISTS watches (task TEXT NOT NULL, agent TEXT NOT NULL, pointer TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'read', PRIMARY KEY (task, pointer, name))", [])?
         return

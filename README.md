@@ -100,7 +100,7 @@ borrow push -m "use the new api"                    # ends both holds
 | `borrow status` | Changes since your version (M, A, D), whether the pointer has moved on, and what this working copy holds |
 | `borrow diff [<path>...]` | The changed lines |
 | `borrow pull` | Bring the working copy to the pointer's latest version. A text file changed both here and on the server is merged, and lines both changed keep the server's version; any other file changed on both sides gets the server's version. Your file is kept under `.borrow/rejected/` and pull says what to make again (see below) |
-| `borrow push [-m <message>] [--wait] [--no-symbols]` | Without `-m`, the message names the changed files. Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files, and integrate, in one step (`borrow: true`), so nothing is held while the contents upload; give the borrows back. Refused if another task holds them (with `--wait`, borrow first and wait). Also refused when a push since your version changed a name your change uses or declares (`symbols: true`, see "Checking names"); `--no-symbols` skips that. A refused push keeps what `borrow hold` holds |
+| `borrow push [-m <message>] [--wait] [--no-symbols] [--rewrite '<from> => <to>']...` | Without `-m`, the message names the changed files. Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files, and integrate, in one step (`borrow: true`), so nothing is held while the contents upload; give the borrows back. Refused if another task holds them (with `--wait`, borrow first and wait). Also refused when a push since your version changed a name your change uses or declares (`symbols: true`, see "Checking names"); `--no-symbols` skips that. `--rewrite` (any number of times) says the push is a refactoring made of these rewrites, which the server applies again on the latest version and to calls others write meanwhile (see "Checking names"). A refused push keeps what `borrow hold` holds |
 | `borrow hold <region>... [--read] [--wait] [--background]` | Borrow regions before editing and keep them. `--read` borrows `&` (others may still write; your `push` is refused with `dependency-changed` if they do). `--background` keeps them from a process in the background and returns once they are held, writing what it reports to `.borrow/hold.log` (Unix only). A `push` from the same working copy ends the hold; Ctrl-C gives them back at once |
 | `borrow release` | Give back everything this working copy holds, and stop a hold in the background |
 | `borrow restore <path>...` | Throw away local changes (new files are left alone) |
@@ -152,13 +152,30 @@ Each task took 2 seconds to edit and each agent did 4. Taking whole files falls 
 
 | How agents work | 10% of tasks refactor | 2% refactor |
 | --- | --- | --- |
-| Text merge, lines borrowed in the integration (`borrow push --no-symbols`) | 10.3x, 27.7 broken calls | 11.6x, 3.3 broken |
-| Lines held before editing (`borrow hold`) | 3.8x, 7.7 broken | 8.1x, 3.0 broken |
-| Everything merged, as a CRDT would (nothing refused) | 12.8x, 24.0 broken, and 13.3 edits interleaved on lines someone else changed | 12.5x, 3.3 broken, 5.0 interleaved |
-| Checked by names (`borrow push`) | 5.9x, **none broken** | 10.1x, **none broken** |
-| Checked by names, refactorings reserving the name they change (`watch` with `write: true`) | **7.6x, none broken** | **10.3x, none broken** |
+| Text merge, lines borrowed in the integration (`borrow push --no-symbols`) | 10.4x, 34.0 broken calls | 12.8x, 3.3 broken |
+| Lines held before editing (`borrow hold`) | 4.3x, 7.7 broken | 7.8x, 1.7 broken |
+| Everything merged, as a CRDT would (nothing refused) | 12.5x, 25.7 broken, and 12.7 edits interleaved on lines someone else changed | 14.3x, 2.3 broken, 6.0 interleaved |
+| Checked by names (`borrow push`) | 6.5x, none broken | 9.6x, none broken |
+| Checked by names, refactorings reserving the name they change (`watch` with `write: true`) | 8.6x, none broken | 10.3x, none broken |
+| Checked by names, refactorings sending their rewrites (`borrow push --rewrite`) | **11.2x, none broken** | **12.6x, none broken** |
 
-With half the tasks in 2 files the numbers are close (10%: 8.9x and 27.0 broken against 7.1x and none). Holding lines falls behind here because a refactoring holds lines in every file and others wait for it, and `hold --read` on the files that declare what a change calls (2.3x, 273 tasks done over) is refused by any change to those files. Checking by names alone lets a refactoring be refused again and again (one needed 9 tries), since every call added meanwhile makes it stale; reserving the name sends the short changes that call it after it instead (at most 4 tries, refactorings done over 34 times down to 3). Keeping every integration's footprint costs nothing measurable: `sim/agents.sim.ts`, where no change declares anything, gives 10.4x on main and 10.6x with footprints (lines in the integration, spread). The agents are still simulated, and a real refactoring also misses calls for other reasons, so tests stay needed; what the check removes is the breakage that comes only from working at the same time.
+With half the tasks in 2 files: text merge 9.3x and 28.3 broken, rewrites 10.4x and none (10%); 11.5x and 1.7 broken against 10.6x and none (2%). Holding lines falls behind because a refactoring holds lines in every file and others wait for it, and `hold --read` on the files that declare what a change calls (2.1x, 288 tasks done over) is refused by any change to those files. Checking by names alone refuses the calls made at the same time as a refactoring, or the refactoring itself, and they are done again; reserving the name sends the short changes after the long one. Sending the rewrites refuses neither: the server applies the refactoring again on the latest version and to the calls made meanwhile, so fewer tasks are done over than with text merge (10.3 against 13.7) and none is broken.
+
+What it costs (`sim/cost.sim.ts`, the server's CPU time per integration on the tests' host; `sim/push.sim.ts` and `sim/memory.sim.ts` for the command), main against this:
+
+| | main | checked by names |
+| --- | --- | --- |
+| `borrow push` by 1 agent, by 10 at once | 11 ms, 76 ms | 10 ms, 77 ms |
+| 2 lines of a 2,000-line file | 9.2 ms | 9.6 ms |
+| 20 agents at once, 2 lines each | 18.1 ms | 16.6 ms |
+| 1 line of a 770 KiB file | 60 ms | 61 ms |
+| A tenth of the lines of a 770 KiB file | 13.4 s | 1.9 s |
+| Half the lines of a 195 KiB file | 4.9 s | 1.7 s |
+| From a base 500 versions old | 5.5 ms | 5.5 ms |
+| Server memory after all of these | 217 MiB | 214 MiB with a pause between the large diffs, 267 MiB without (garbage not yet collected) |
+| Command's memory, clone and push of 2,000 files | 11 MiB | 11 MiB |
+
+The large diffs are faster because a borrow of many line ranges of one file now reads, counts and diffs the file once rather than once per range. Footprints take about 200 bytes per version; `gc` drops those older than its grace period, and an integration checked by names from a base older than that is refused with `old-base`. The agents are still simulated, and a real refactoring also misses calls for other reasons, so tests stay needed; what the check removes is the breakage that comes only from working at the same time.
 
 ## API
 
@@ -263,6 +280,14 @@ An integration sent with `symbols: true` (as `borrow push` does) is refused with
 
 Names are matched as words, in any language, without parsing. A word that only looks like a name (a comment that mentions `total`) costs a retry; a declaration the rules do not recognize is not checked. Files that cannot be borrowed by lines (binary, over 1 MiB) add nothing. Changing only a function's body is not a change to its name.
 
+A refactoring can say what it does as literal rewrites, `rewrites: [{ from: "total(items)", to: "total(items, 0)" }]` (`borrow push --rewrite 'total(items) => total(items, 0)'`). The server then treats it as an operation it can apply again rather than a fixed set of lines, as operational transformation does for edits:
+
+- the lines of the refactoring that the rewrites alone make (each hunk's new lines are its old lines rewritten) are taken out of what it sends and made again on the pointer's version, so a call line someone changed meanwhile takes the rewrite instead of refusing the refactoring as `stale-base`;
+- the rewrites are applied to the files changed since its base, so calls in the old form added meanwhile take the new one;
+- a later integration from a base before the refactoring that clashes with it only on names its rewrites cover has the rewrites applied to what it changes, instead of being refused.
+
+A clash is settled this way only when, after rewriting, every use of the clashing names on the lines added meanwhile is in a new form (`to`) and no old form (`from`) is left; otherwise it is refused with `symbol-changed` as before. The lines the rewrites change are borrowed for the integration like the rest of it (`busy` if another task holds them). A rewrite whose `to` contains its `from` is refused (`bad-rewrite`), so applying rewrites always ends.
+
 `watch` lets an agent hear about such a change while it works rather than at `push`: it names the functions its change will call, and gets `symbol-changed` as soon as another integration writes one, so it can read again before it finishes.
 
 ### Freezes
@@ -274,6 +299,8 @@ Names are matched as words, in any language, without parsing. A word that only l
 ### Cleaning up
 
 `gc` deletes trees that no version and no waiting integration reaches, then deletes from the bucket the objects that no remaining tree and no waiting integration's changes point to. Objects stored less than `graceMs` ago (default `GC_GRACE_MS`, else 24 hours) are kept, to protect contents stored but not yet integrated.
+
+It also drops the footprints of versions integrated before the grace period (see "Checking names"), except those a waiting integration may still be checked against.
 
 Each repository runs `gc` by itself, by alarm, `GC_INTERVAL_MS` (1 day by default) after the last one. You can also send `gc` by hand.
 

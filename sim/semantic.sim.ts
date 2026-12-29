@@ -22,6 +22,13 @@ import { connect } from '../test/session.ts'
 // A call is broken when it names parameters its function no longer has. Text merges never notice
 // this: a body change made before a signature change went in still adds a call with the old
 // parameters, on lines nobody else touched.
+//
+// Modes: crdt (nothing refused; clashing edits counted as lost), merge (lines borrowed in the
+// integration, as `borrow push --no-symbols`), lock (lines held before editing), lock-read (and
+// `&` on the files that declare what a change calls), names (checked by names, `symbols: true`),
+// names-patch (the same, with a retry after `symbol-changed` costing PATCH of a task),
+// names-watch (watching the names a change calls), names-reserve (refactorings reserve the name
+// they change) and names-rewrite (refactorings send the rewrite they make, `rewrites`).
 
 const FILES = 10
 const FUNCS = 10
@@ -35,8 +42,8 @@ const AGENTS = (process.env.SIM_AGENTS ?? '20').split(',').map(Number)
 // the function), for the `names-patch` mode: the agent reads that function and fixes its calls.
 const PATCH = Number(process.env.SIM_PATCH ?? 0.25)
 
-type Mode = 'crdt' | 'merge' | 'lock' | 'lock-read' | 'names' | 'names-patch' | 'names-watch' | 'names-reserve'
-const MODES = (process.env.SIM_MODES ?? 'crdt,merge,lock,lock-read,names,names-patch,names-watch,names-reserve').split(',') as Mode[]
+type Mode = 'crdt' | 'merge' | 'lock' | 'lock-read' | 'names' | 'names-patch' | 'names-watch' | 'names-reserve' | 'names-rewrite'
+const MODES = (process.env.SIM_MODES ?? 'crdt,merge,lock,lock-read,names,names-patch,names-watch,names-reserve,names-rewrite').split(',') as Mode[]
 
 const say = (...parts: unknown[]) => appendFileSync(process.env.SIM_OUT ?? 'sim/results.txt', parts.join(' ') + '\n')
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -190,6 +197,8 @@ interface Edit {
   changes: Record<string, string>
   // Line regions (1-based) the edit changes, in the numbers of the version it was made on.
   regions: string[]
+  // For a refactoring, the rewrite that describes it (sent in `names-rewrite`).
+  rewrites?: { from: string; to: string }[]
 }
 
 function edit(files: Record<string, string>, t: Task, who: string): Edit {
@@ -224,7 +233,7 @@ function edit(files: Record<string, string>, t: Task, who: string): Edit {
     }
     if (changed) changes[path] = lines.join('\n')
   }
-  return { changes, regions }
+  return { changes, regions, rewrites: [{ from: `${name}(a, v${old})`, to: `${name}(a, v${old + 1})` }] }
 }
 
 // The regions a task holds before editing, in the lock modes: a body task its function's lines;
@@ -339,7 +348,7 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
           const e = edit(files, t, `sim-${i}`)
           const changes: Record<string, string> = {}
           for (const [p, text] of Object.entries(e.changes)) changes[p] = await repo.put(text)
-          const extra = locking ? {} : { borrow: true, ...(mode.startsWith('names') ? { symbols: true } : {}) }
+          const extra = locking ? {} : { borrow: true, ...(mode.startsWith('names') ? { symbols: true } : {}), ...(mode === 'names-rewrite' && e.rewrites ? { rewrites: e.rewrites } : {}) }
           const out = await a.send('integrate', { task, op: crypto.randomUUID(), pointer: 'main', base: v, changes, ...extra })
           if (locking) await a.send('release', { task })
           if (out.status === 200 && out.body.status === 'integrated') break

@@ -392,6 +392,7 @@ priv fn reason_text(reason: str) -> str {
     if reason == "stale-path" { return "a file you replaced, added or deleted as a whole was changed on the server after your version; run `borrow pull` and push again" }
     if reason == "uncovered" { return "some changes were not covered by your borrows (the file may have changed while pushing); push again" }
     if reason == "dependency-changed" { return "a file you read was changed by someone else; run `borrow pull` and push again" }
+    if reason == "old-base" { return "your version is older than what the server keeps for checking names; run `borrow pull` and push again" }
     if reason == "check-failed" { return "a required check failed for the new tree" }
     if reason == "expired" { return "the task lease ran out while waiting" }
     if reason == "no-changes" { return "the server already has these changes" }
@@ -402,8 +403,27 @@ priv fn reason_text(reason: str) -> str {
 pub fn cmd_push(argv: [str]) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.sys.Signals }
     fails { Fail } {
-    let a = parse_args(argv, ["-m", "--message"], ["--wait", "--no-symbols"])?
-    if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait] [--no-symbols]") }
+    // `--rewrite '<from> => <to>'` may come more than once: the refactoring this push makes.
+    let rewrites = std.buf.new<std.json.Value>()
+    let others: Vec<str> = []
+    let k: u64 = 0
+    while k < argv.len() {
+        if argv[k] == "--rewrite" {
+            if k + 1 >= argv.len() { fail usage("--rewrite needs a value: '<from> => <to>'") }
+            let parts = argv[k + 1].split(" => ")
+            if parts.len() != 2 || parts[0] == "" { fail usage("--rewrite takes '<from> => <to>', for example 'total(items) => total(items, 0)'") }
+            let r = std.json.object()
+            r.push("from", jstr(parts[0]))
+            r.push("to", jstr(parts[1]))
+            rewrites.push(r.finish())
+            k = k + 2
+        } else {
+            others.push(argv[k].clone())
+            k = k + 1
+        }
+    }
+    let a = parse_args(others.view_of(), ["-m", "--message"], ["--wait", "--no-symbols"])?
+    if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait] [--no-symbols] [--rewrite '<from> => <to>']...") }
     let given = a.flag("-m", "--message")
     let wait = a.has("--wait")
     let symbols = !a.has("--no-symbols")
@@ -549,6 +569,7 @@ pub fn cmd_push(argv: [str]) -> u8
     // Refused if someone changed a name this change uses or declares since `base` (see
     // blood/server/footprint.blood).
     if symbols { o.push("symbols", jbool(true)) }
+    if rewrites.len() > 0 { o.push("rewrites", .List { items: rewrites }) }
     w.save_push(op, base)?
     let reply = s.send("integrate", move o)?
     // Refused while borrowing (someone holds the lines, or rewrote them since your version):

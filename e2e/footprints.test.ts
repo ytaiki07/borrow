@@ -158,4 +158,74 @@ describe('integrations checked by names (`symbols: true`)', () => {
     // The reservation ended with the integration; the call is made again on top of it.
     expect((await push(repo, 'a2', 't2', base + 2, { 'app.ts': app.replace('console.log("start")', 'console.log(total([1], 0))') })).body.status).toBe('integrated')
   })
+
+  test('a refactoring sent with rewrites carries the calls made at the same time across, in either order', async () => {
+    const repo = await Repo.create({ 'api.ts': api, 'app.ts': app, 'more.ts': 'x\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    const rewrites = [{ from: 'total(items)', to: 'total(items, 0)' }]
+    const refactor = { 'api.ts': api.replace('total(items)', 'total(items, 0)') }
+    // A call made before the refactoring lands is rewritten by it.
+    expect((await push(repo, 'a2', 't2', base, { 'app.ts': app.replace('console.log("start")', 'console.log(total(items))') })).body.status).toBe('integrated')
+    const r = await repo.integrate('a1', 't1', base, refactor, 'main', crypto.randomUUID(), { borrow: true, symbols: true, rewrites })
+    expect(r.body.status).toBe('integrated')
+    expect(await repo.file('app.ts')).toBe(app.replace('console.log("start")', 'console.log(total(items, 0))'))
+    // A call made from before the refactoring, landing after it, is rewritten too.
+    const late = await push(repo, 'a2', 't2', base + 1, { 'more.ts': 'total(items)\n' })
+    expect(late.body.status).toBe('integrated')
+    expect(await repo.file('more.ts')).toBe('total(items, 0)\n')
+    // A use the rewrites do not cover is still refused.
+    expect((await push(repo, 'a2', 't2', base + 1, { 'other.ts': 'total(other)\n' })).body.reason).toBe('symbol-changed')
+  })
+
+  test('rewrites that would not end are refused', async () => {
+    const repo = await Repo.create({ 'api.ts': api })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    const r = await repo.integrate('a1', 't1', base, { 'api.ts': api + '\n' }, 'main', crypto.randomUUID(), { borrow: true, symbols: true, rewrites: [{ from: 'a', to: 'aa' }] })
+    expect([r.status, r.body.reason]).toEqual([400, 'bad-rewrite'])
+  })
+
+  test('a refactoring\'s rewritten lines are applied again on the latest version, so a call line changed meanwhile does not refuse it', async () => {
+    const use = 'console.log(total(items)) // one\nconst b = 2\n'
+    const repo = await Repo.create({ 'api.ts': api, 'use.ts': use })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    // Someone edits the very line the refactoring rewrites.
+    expect((await push(repo, 'a2', 't2', base, { 'use.ts': use.replace('// one', '// first') })).body.status).toBe('integrated')
+    const r = await repo.integrate('a1', 't1', base, { 'api.ts': api.replace('total(items)', 'total(items, 0)'), 'use.ts': use.replace('total(items)', 'total(items, 0)') }, 'main', crypto.randomUUID(), {
+      borrow: true,
+      symbols: true,
+      rewrites: [{ from: 'total(items)', to: 'total(items, 0)' }],
+    })
+    expect(r.body.status).toBe('integrated')
+    expect(await repo.file('use.ts')).toBe('console.log(total(items, 0)) // first\nconst b = 2\n')
+    expect(await repo.file('api.ts')).toBe(api.replace('total(items)', 'total(items, 0)'))
+  })
+
+  test('gc drops footprints older than its grace, and an integration checked from before them is refused as old-base', async () => {
+    const repo = await Repo.create({ 'api.ts': api, 'app.ts': app })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await push(repo, 'a1', 't1', base, { 'api.ts': api.replace('label(x)', 'label(x, unit)') })
+    await push(repo, 'a1', 't1', base + 1, { 'api.ts': api.replace('label(x)', 'label(x, unit, k)') })
+    expect((await repo.send('admin', 'gc', { graceMs: 0 })).status).toBe(200)
+    const old = await push(repo, 'a2', 't2', base, { 'app.ts': app.replace('console.log("start")', 'console.log(1)') })
+    expect(old.body).toEqual({ status: 'rejected', reason: 'old-base', detail: { pointer: 'main', base, oldest: base + 1 } })
+    // From the newest version, or without the check, it goes in.
+    expect((await push(repo, 'a2', 't2', base + 2, { 'app.ts': app.replace('console.log("start")', 'console.log(1)') })).body.status).toBe('integrated')
+    expect((await push(repo, 'a2', 't2', base, { 'app.ts': app.replace('import', 'import /* x */') }, false)).body.status).toBe('integrated')
+  })
+
+  test('a declaration on the last line, with no newline after it, is found when it changes', async () => {
+    const repo = await Repo.create({ 'a.ts': 'const x = 1\nexport function last(a) {}', 'b.ts': 'b\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await push(repo, 'a1', 't1', base, { 'a.ts': 'const x = 1\nexport function last(a, b) {}' })
+    expect((await push(repo, 'a2', 't2', base, { 'b.ts': 'last(1)\n' })).body.detail.symbols).toEqual(['last'])
+  })
 })
