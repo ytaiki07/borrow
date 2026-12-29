@@ -328,7 +328,7 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
         return oops("waiting for $them would deadlock: its holder waits for something this working copy holds.\nrun `borrow release` (or push what you hold first) so that both can go on, then push again; `borrow status` lists what you hold.")
     }
     if reason == "waiting" { return oops("this working copy already waits for a borrow (is `borrow hold --wait` running?)") }
-    refusal("borrow", Reply { status, body: body.clone() })
+    refusal(if retry.starts_with("borrow push") { "push" } else { "hold" }, Reply { status, body: body.clone() })
 }
 
 // Borrows `regions`, waiting for them when `wait` says so. Answers false when Ctrl-C stopped the
