@@ -120,6 +120,9 @@ describe('cloning and pulling', () => {
     await ok(main, ['push'], 'a2')
     expect(await ok(main, ['merge', 'feat'], 'a2')).toContain('merged feat (v2, from v1) into your working copy')
     expect(await ok(main, ['status'], 'a2')).toContain('merging feat (v2)')
+    expect(await ok(main, ['restore', '.'], 'a2')).toContain('nothing is left of the merge of feat')
+    expect(await ok(main, ['status'], 'a2')).not.toContain('merging')
+    await ok(main, ['merge', 'feat'], 'a2')
     await ok(main, ['push'], 'a2')
     expect(await repo.file('f.txt')).toBe('main0\na\nb\nc\nd\nfeat1\n')
     expect(await ok(main, ['log', '-n', '1'], 'a2')).toContain('merge feat (v2)')
@@ -142,6 +145,14 @@ describe('cloning and pulling', () => {
     expect(await ok(src, ['push'], 'admin')).toContain('pushed 1 file(s)')
     expect(await repo.file('.borrow-exec')).toBeUndefined()
     expect(await repo.send('admin', 'version', { version: await repo.version() }).then((r) => r.body.message)).toBe('change .borrow-exec')
+  })
+
+  test('clone says plainly when there is no repository at the URL, or no such pointer', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const none = await cli(await dir(), ['clone', url(new Repo()), 'x'], as('a1'))
+    expect(none.output).toContain('yet; check the URL, or make one there with `borrow init`')
+    const wrong = await cli(await dir(), ['clone', url(repo), 'x', '-p', 'dev'], as('a1'))
+    expect(wrong.output).toMatch(/has no pointer dev; it has main/)
   })
 
   test('refusals read as words, with no raw JSON', async () => {

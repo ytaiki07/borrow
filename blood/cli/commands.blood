@@ -247,6 +247,14 @@ pub fn cmd_clone(argv: [str]) -> u8
     let name = if a.args.len() == 2 { a.args[1].clone() } else { r.address.repo.clone() }
     if !empty_dir(name) { fail oops("$name already exists and is not empty") }
     // Ask the server first, so a refused clone leaves no empty directory behind.
+    // A wrong URL, or a pointer that is not there, said plainly before anything is made.
+    let listed = call(r, "pointers", std.json.object())?
+    if listed.status == 200 && listed.body is .List { items } {
+        let names: Vec<str> = []
+        for k in 0..items.len() { if jtext(items.get(k), "name") is .Some(n) { names.push(n) } }
+        if names.len() == 0 { fail oops("there is no repository at ${r.address.url} yet; check the URL, or make one there with `borrow init`") }
+        if !names.contains(pointer) { fail oops("${r.address.repo} has no pointer $pointer; it has ${std.text.join(names, ", ")}") }
+    }
     let (version, files) = fetch_pointer(r, pointer)?
     try { std.sys.Fs.make_dir_all(name)? } catch { e => fail io_fail(e) }
     let dir = try { std.sys.Fs.resolve(name)? } catch { e => fail io_fail(e) }

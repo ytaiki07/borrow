@@ -17,7 +17,7 @@ pub fn cmd_status(argv: [str]) -> u8
         .Some(v) => if v == w.state.version { " (up to date)" } else { " (the pointer is now at v$v; run borrow pull)" },
     }
     say("on ${w.state.pointer} at v${w.state.version}$behind")
-    if w.state.merging is .Some((p, n)) { say("merging $p (v$n): push to finish it, or `borrow restore .` and push nothing to drop it") }
+    if w.state.merging is .Some((p, n)) { say("merging $p (v$n): push to finish it, or `borrow restore .` to drop it") }
     let ch = changes(w.state.files, scan.files)
     if ch.len() == 0 { say("nothing changed") }
     for c in ch {
@@ -885,6 +885,14 @@ pub fn cmd_restore(argv: [str]) -> u8
         n = n + 1
     }
     say("restored $n file(s) to v${w.state.version}")
+    let merging_name: Option<str> = if w.state.merging is .Some((p, _v)) { .Some(p.clone()) } else { .None }
+    if merging_name is .Some(p) {
+        if changes(w.state.files, w.scan()?.files).len() == 0 {
+            w.state.merging = .None
+            w.save()?
+            say("nothing is left of the merge of $p")
+        }
+    }
     0
 }
 
