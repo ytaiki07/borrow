@@ -17,7 +17,11 @@ describe('waiting for borrows on the connection', () => {
     await repo.integrate('a1', 't1', 1, { 'a.txt': lines(4).replace('line 1', 'one') })
     const granted = await s.next((e) => e.event === 'granted')
     expect(granted).toMatchObject({ task: 't2', req: 'w1', borrows: [{ pointer: 'main', kind: 'mut', region: 'a.txt#L2-3', base: 2 }] })
+    // What it was granted on, so the agent can start editing without asking for it.
+    expect(granted.at).toEqual({ main: { version: 2, files: { 'a.txt': await repo.put(lines(4).replace('line 1', 'one')) } } })
     expect((await repo.send('a2', 'task', { task: 't2' })).body.waits).toEqual([])
+    // A resend of the same req answers the grant, with the same `at`.
+    expect((await s.request(wait('t2', 'w1', [{ pointer: 'main', region: 'a.txt#L2-3' }]))).body.at).toEqual(granted.at)
   })
 
   test('heartbeats on the connection keep the task alive', async () => {

@@ -387,6 +387,35 @@ priv fn insert_rows(rows: [Borrow]) -> Vec<i64> needs { bhost.Host } fails { Bro
     ids
 }
 
+// What a borrow was granted on, so that the borrower can start editing without asking again: for
+// each pointer of `rows`, its version now and the hash there of each path borrowed (null for a
+// path that is not a file in it, such as a directory or a file still to be made).
+priv fn at_of(rows: [Borrow]) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let pointers: Vec<str> = []
+    for r in rows { if !contains_str(pointers.view_of(), r.pointer) { pointers.push(r.pointer.clone()) } }
+    let out: Vec<(str, str)> = []
+    for p in pointers {
+        let v = pointer_version(p)?
+        let files = files_of(v)?
+        let paths: Vec<str> = []
+        let hashes: Vec<(str, str)> = []
+        for r in rows {
+            if r.pointer == p && !contains_str(paths.view_of(), r.path) {
+                paths.push(r.path.clone())
+                hashes.push((r.path.clone(), jopt_q(files.get(r.path))))
+            }
+        }
+        out.push((p.clone(), jo([("version", ji(v)), ("files", jo(hashes.view_of()))])))
+    }
+    jo(out.view_of())
+}
+
+// A task's info (a JSON object) with `at` for `rows` added.
+priv fn with_at(info: str, rows: [Borrow]) -> str needs { bhost.Host } fails { Refusal, Broken } {
+    let body = info[0..info.len() - 1].clone()
+    "$body,\"at\":${at_of(rows)?}}"
+}
+
 // The regions an integration of `part` changes, as `borrow push` would borrow them: the lines of
 // each hunk of a text file changed by lines, and the whole path of any other change.
 priv fn changed_regions(part: Part) -> Vec<Resolved> needs { bhost.Host } fails { Refusal, Need, Broken } {
@@ -492,7 +521,7 @@ pub fn borrow(c: Ctx, caller: Caller, task: str, body: std.json.Value) -> (u64, 
     let blockers: Vec<Blocker> = if kind == "mut" { blockers_of(task, rows.view_of(), graph.view_of())? } else { [] }
     if blockers.len() == 0 {
         let _ = insert_rows(rows.view_of())?
-        let info = task_info(caller.name, task)?.json
+        let info = with_at(task_info(caller.name, task)?.json, rows.view_of())?
         remember(task, req, 200, info)?
         return (200, info)
     }
@@ -702,9 +731,11 @@ pub fn grant() needs { bhost.Host } fails { Refusal, Need, Broken } {
         exec("DELETE FROM waits WHERE id = ?", [aint(w.id)])?
         let _ = insert_rows(rows.view_of())?
         let info = task_info(w.agent, w.task)?
-        remember(w.task, w.req, 200, info.json)?
+        let at = at_of(rows.view_of())?
+        let body = info.json[0..info.json.len() - 1].clone()
+        remember(w.task, w.req, 200, "$body,\"at\":$at}")?
         log("grant", jo([("task", jq(w.task)), ("wait", ji(w.id))]))?
-        notify(w.agent, jo([("event", jq("granted")), ("task", jq(w.task)), ("wait", ji(w.id)), ("req", jopt_q(w.req)), ("borrows", info.borrows)]))
+        notify(w.agent, jo([("event", jq("granted")), ("task", jq(w.task)), ("wait", ji(w.id)), ("req", jopt_q(w.req)), ("borrows", info.borrows), ("at", at)]))
     }
 }
 

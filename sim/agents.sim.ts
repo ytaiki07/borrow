@@ -122,17 +122,25 @@ interface Result {
   waitMs: number
 }
 
-async function hold(a: Agent, task: string, region: string, base: number) {
+// Borrows `region` and answers what it was granted on (`at`: the pointer's version then and the
+// file's hash there), or undefined when it was refused.
+async function hold(a: Agent, task: string, region: string, base: number): Promise<{ version: number; files: Record<string, string> } | undefined> {
   const r = await a.send('borrow', { task, targets: [{ pointer: 'main', region, base }], kind: 'mut', wait: true })
-  if (r.status === 200) return true
+  if (r.status === 200) return r.body.at.main
   if (r.status !== 202) {
     count(r)
     if (process.env.SIM_DEBUG) say('borrow', task, region, 'base', base, r.status, JSON.stringify(r.body))
-    return false
+    return undefined
   }
   const e = await a.take((x) => (x.event === 'granted' || x.event === 'refused') && x.task === task)
   if (e.event === 'refused') count({ body: { reason: `waited, then ${e.reason ?? e.why}` } })
-  return e.event === 'granted'
+  return e.event === 'granted' ? e.at.main : undefined
+}
+
+async function textOf(repo: Repo, hash: string) {
+  let text = texts.get(hash)
+  if (text === undefined) texts.set(hash, (text = await repo.text(hash)))
+  return text
 }
 
 async function run(mode: Mode, agents: number, hot: boolean, seed: number): Promise<Result> {
@@ -168,7 +176,9 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
               redone++
               continue
             }
-            ;({ v, text } = await read(repo, a, path))
+            // The grant says which version it was granted on, so the file is not asked for again.
+            v = got.version
+            text = await textOf(repo, got.files[path]!)
           }
           await sleep(THINK_MS)
           const c = change(text, f, fn, `sim-${i}`)
