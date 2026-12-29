@@ -676,19 +676,24 @@ priv fn lines_text(t: [u8], ls: [bcore.Span], from: u64, to: u64) -> str {
 pub fn lift_rewrites(part: Part) -> Part needs { bhost.Host } fails { Refusal, Need, Broken } {
     let out = Part {
         pointer: part.pointer.clone(), base: part.base, changes: Dict.of(part.changes.keys.view_of(), part.changes.values.view_of()), message: part.message.clone(),
-        merged: part.merged, symbols: part.symbols, rewrites: part.rewrites.clone(), lifted: Dict.new(),
+        merged: part.merged, symbols: part.symbols, rewrites: part.rewrites.clone(), lifted: Dict.new(), infer: part.infer,
     }
-    if part.rewrites.len() == 0 { return out }
-    let base_files = files_of(part.base)?
+    if part.rewrites.len() == 0 && part.symbols && part.infer { out.rewrites = infer_rewrites(part)? }
+    if out.rewrites.len() == 0 { return out }
+    let lifting = Part {
+        pointer: out.pointer.clone(), base: out.base, changes: Dict.of(out.changes.keys.view_of(), out.changes.values.view_of()), message: out.message.clone(),
+        merged: out.merged, symbols: out.symbols, rewrites: out.rewrites.clone(), lifted: Dict.new(), infer: out.infer,
+    }
+    let base_files = files_of(lifting.base)?
     let wanted: Vec<Option<str>> = []
-    for i in 0..part.changes.len() {
-        wanted.push(base_files.get(part.changes.keys[i]))
-        wanted.push(as_str(.Some(part.changes.values[i].clone())))
+    for i in 0..lifting.changes.len() {
+        wanted.push(base_files.get(lifting.changes.keys[i]))
+        wanted.push(as_str(.Some(lifting.changes.values[i].clone())))
     }
     prefetch_objects(store()?, wanted.view_of())?
-    for i in 0..part.changes.len() {
-        let path = part.changes.keys[i].clone()
-        let next: Option<str> = as_str(.Some(part.changes.values[i].clone()))
+    for i in 0..lifting.changes.len() {
+        let path = lifting.changes.keys[i].clone()
+        let next: Option<str> = as_str(.Some(lifting.changes.values[i].clone()))
         let .Some(bt) = text_of(base_files.get(path))? else { continue }
         let .Some(nt) = text_of(next)? else { continue }
         let la = bcore.split_lines(bt.view_of())
@@ -699,7 +704,7 @@ pub fn lift_rewrites(part: Part) -> Part needs { bhost.Host } fails { Refusal, N
         for h in hunks {
             let old = lines_text(bt.view_of(), la.view_of(), h.a0, h.a1)
             let new = lines_text(nt.view_of(), lb.view_of(), h.b0, h.b1)
-            let d = h.a1 - h.a0 == h.b1 - h.b0 && old != new && apply_all(old, part.rewrites.view_of()) == new
+            let d = h.a1 - h.a0 == h.b1 - h.b0 && old != new && apply_all(old, lifting.rewrites.view_of()) == new
             derived.push(d)
             if d { any = true }
         }
@@ -714,7 +719,7 @@ pub fn lift_rewrites(part: Part) -> Part needs { bhost.Host } fails { Refusal, N
             at = h.b1
         }
         kept.push(lines_text(nt.view_of(), lb.view_of(), at, lb.len()))
-        out.lifted.set(path, part.changes.values[i].clone())
+        out.lifted.set(path, lifting.changes.values[i].clone())
         let kb = std.bytes.of_str(kept)
         if kb.view_of() == bt.view_of() {
             out.changes.set(path, .Str { value: base_files.get(path) ?? "" })
@@ -747,4 +752,102 @@ pub fn forget_footprints(before: i64) needs { bhost.Host } fails { Broken } {
 pub fn footprints_from() -> i64 needs { bhost.Host } fails { Broken } {
     let .Some(r) = one("SELECT value FROM meta WHERE key = 'footprints_from'", [])? else { return 0 }
     try { std.num.parse_i64(r.text("value"))? } catch { _ => fail Broken { message: "meta.footprints_from is not a number" } }
+}
+
+// The end of the call that starts at `at` in `line` (`name(...)`, the brackets balanced), or the
+// end of the name when no bracket follows it.
+priv fn call_end(line: [u8], at: u64) -> u64 {
+    let i = at
+    while i < line.len() && is_part(line[i]) { i = i + 1 }
+    if i >= line.len() || line[i] != '(' { return i }
+    let depth: u64 = 0
+    while i < line.len() {
+        if line[i] == '(' { depth = depth + 1 }
+        if line[i] == ')' {
+            depth = depth - 1
+            if depth == 0 { return i + 1 }
+        }
+        i = i + 1
+    }
+    i
+}
+
+// Where the word `w` stands in `line`, as a whole word, from `from` on.
+priv fn word_at(line: [u8], w: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + w.len() <= line.len() {
+        let starts = i == 0 || !is_part(line[i - 1])
+        let ends = i + w.len() == line.len() || !is_part(line[i + w.len()])
+        if starts && ends && std.bytes.eq(line[i..i + w.len()], w) { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+// The rewrites a refactoring makes, worked out from its own diff, so that an agent need not
+// send them: for each name whose declaration it changes, the calls of that name it changed the
+// same way on every call line it changed (`total(items)` to `total(items, 0)`). A rewrite is
+// kept only when every changed call line with the name changed its call into the same new form,
+// at least one did, and the new form does not contain the old one; the rest of the change goes
+// in as text. Lines are paired within hunks that replace as many lines as they remove.
+pub fn infer_rewrites(part: Part) -> Vec<Rewrite> needs { bhost.Host } fails { Refusal, Need, Broken } {
+    let base_files = files_of(part.base)?
+    let wanted: Vec<Option<str>> = []
+    for i in 0..part.changes.len() {
+        wanted.push(base_files.get(part.changes.keys[i]))
+        wanted.push(as_str(.Some(part.changes.values[i].clone())))
+    }
+    prefetch_objects(store()?, wanted.view_of())?
+    // Pairs of changed lines, and the names whose declarations changed.
+    let olds: Vec<Vec<u8>> = []
+    let news: Vec<Vec<u8>> = []
+    let declared_names = std.Map.new<str, bool>()
+    for i in 0..part.changes.len() {
+        let .Some(bt) = text_of(base_files.get(part.changes.keys[i]))? else { continue }
+        let .Some(nt) = text_of(as_str(.Some(part.changes.values[i].clone())))? else { continue }
+        let la = bcore.split_lines(bt.view_of())
+        let lb = bcore.split_lines(nt.view_of())
+        for h in bcore.hunks_of(bt.view_of(), nt.view_of()) {
+            if h.a1 - h.a0 != h.b1 - h.b0 { continue }
+            for k in 0..h.a1 - h.a0 {
+                let a = bt.view_of()[la[h.a0 + k].start..la[h.a0 + k].end]
+                let b = nt.view_of()[lb[h.b0 + k].start..lb[h.b0 + k].end]
+                if declared(a) is .Some(d) {
+                    if declared(b) == .Some(d.clone()) { declared_names.insert(d, true) }
+                }
+                olds.push(a.to_vec())
+                news.push(b.to_vec())
+            }
+        }
+    }
+    let out: Vec<Rewrite> = []
+    for name in declared_names.keys() {
+        let nb = std.bytes.of_str(name)
+        let from: Option<str> = .None
+        let to: Option<str> = .None
+        let fine = for k in 0..olds.len() {
+            let a = olds[k].view_of()
+            let b = news[k].view_of()
+            // The rewrite is learnt from the calls the agent changed, not from the declaration,
+            // whose form (defaults, types) need not be a call's.
+            if declared(a).is_some() { continue }
+            let .Some(i) = word_at(a, nb.view_of(), 0) else { continue }
+            let .Some(j) = word_at(b, nb.view_of(), 0) else { break false }
+            let fa = std.text.from_utf8_slice(a[i..call_end(a, i)]) ?? ""
+            let tb = std.text.from_utf8_slice(b[j..call_end(b, j)]) ?? ""
+            if fa == tb { continue }
+            if from is .Some(f) {
+                if f != fa || to != .Some(tb.clone()) { break false }
+            } else {
+                from = .Some(fa.clone())
+                to = .Some(tb.clone())
+            }
+        } else { true }
+        if !fine { continue }
+        let .Some(f) = from else { continue }
+        let .Some(t) = to else { continue }
+        if f == "" || t.contains(f) || !f.contains("(") { continue }
+        out.push(Rewrite { from: f, to: t })
+    }
+    out
 }

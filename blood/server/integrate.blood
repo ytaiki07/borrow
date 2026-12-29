@@ -42,6 +42,9 @@ pub struct Part {
     // The changes as sent, for the files whose rewritten lines the server took out of `changes`
     // to apply them again on the pointer's version (see lift_rewrites).
     lifted: Dict,
+    // Work out the rewrites from the change itself when none are sent (`infer: false` turns it
+    // off; see infer_rewrites).
+    infer: bool,
 }
 
 pub fn Part.to_json(p: Part) -> str {
@@ -53,6 +56,7 @@ pub fn Part.to_json(p: Part) -> str {
     if p.message is .Some(m) { fields.push(("message", jq(m))) }
     if p.merged is .Some(v) { fields.push(("merged", ji(v))) }
     if p.symbols { fields.push(("symbols", "true")) }
+    if !p.infer { fields.push(("infer", "false")) }
     if p.rewrites.len() > 0 { fields.push(("rewrites", rewrites_json(p.rewrites.view_of()))) }
     if p.lifted.len() > 0 {
         let lifted: Vec<(str, str)> = []
@@ -83,6 +87,7 @@ pub fn parse_parts(text: str) -> Vec<Part> {
                 symbols: is_true(field(o, "symbols")),
                 rewrites: rewrites_of(field(o, "rewrites")),
                 lifted: Dict.from_value(field(o, "lifted") ?? .Null),
+                infer: !(field(o, "infer") is .Some(.Bool { value: false })),
             })
         }
     }
@@ -117,6 +122,7 @@ priv fn parse_message_parts(body: std.json.Value) -> Vec<Part> fails { Refusal }
     }
     let symbols = is_true(field(body, "symbols"))
     let rewrites = parse_rewrites(field(body, "rewrites"))?
+    let infer = !(field(body, "infer") is .Some(.Bool { value: false }))
     let seen: Vec<str> = []
     let out: Vec<Part> = []
     for p in raw {
@@ -137,7 +143,7 @@ priv fn parse_message_parts(body: std.json.Value) -> Vec<Part> fails { Refusal }
         }
         let base = req_int(field(p, "base"), "base")?
         let m: Option<str> = if message is .Some(t) { if t == "" { .None } else { .Some(t.clone()) } } else { .None }
-        out.push(Part { pointer, base, changes, message: m, merged, symbols, rewrites: rewrites.clone(), lifted: Dict.new() })
+        out.push(Part { pointer, base, changes, message: m, merged, symbols, rewrites: rewrites.clone(), lifted: Dict.new(), infer })
     }
     out
 }

@@ -228,4 +228,37 @@ describe('integrations checked by names (`symbols: true`)', () => {
     await push(repo, 'a1', 't1', base, { 'a.ts': 'const x = 1\nexport function last(a, b) {}' })
     expect((await push(repo, 'a2', 't2', base, { 'b.ts': 'last(1)\n' })).body.detail.symbols).toEqual(['last'])
   })
+
+  test('the server works out a refactoring\'s rewrite from its diff, so a plain push carries calls made meanwhile', async () => {
+    const use = 'const a = 1\nconsole.log(total(items))\n'
+    const repo = await Repo.create({ 'api.ts': api, 'use.ts': use, 'new.ts': 'x\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    // A call added after the refactoring's base, in the old form.
+    expect((await push(repo, 'a2', 't2', base, { 'new.ts': 'total(items)\n' })).body.status).toBe('integrated')
+    // The refactoring changes the declaration and its call the same way, and sends no rewrites.
+    const r = await push(repo, 'a1', 't1', base, { 'api.ts': api.replace('total(items)', 'total(items, 0)'), 'use.ts': use.replace('total(items)', 'total(items, 0)') })
+    expect(r.body.status).toBe('integrated')
+    expect(await repo.file('new.ts')).toBe('total(items, 0)\n')
+    // With `infer: false`, the same refactoring is refused instead.
+    const repo2 = await Repo.create({ 'api.ts': api, 'use.ts': use, 'new.ts': 'x\n' })
+    const b2 = await repo2.version()
+    await repo2.task('a1', 't1')
+    await repo2.task('a2', 't2')
+    await repo2.integrate('a2', 't2', b2, { 'new.ts': 'total(items)\n' }, 'main', crypto.randomUUID(), { borrow: true, symbols: true })
+    const no = await repo2.integrate('a1', 't1', b2, { 'api.ts': api.replace('total(items)', 'total(items, 0)'), 'use.ts': use.replace('total(items)', 'total(items, 0)') }, 'main', crypto.randomUUID(), { borrow: true, symbols: true, infer: false })
+    expect(no.body.reason).toBe('symbol-changed')
+  })
+
+  test('no rewrite is worked out when the calls changed in different ways', async () => {
+    const use = 'console.log(total(items))\nconsole.log(total(items))\n'
+    const repo = await Repo.create({ 'api.ts': api, 'use.ts': use, 'new.ts': 'x\n' })
+    const base = await repo.version()
+    await repo.task('a1', 't1')
+    await repo.task('a2', 't2')
+    await push(repo, 'a2', 't2', base, { 'new.ts': 'total(items)\n' })
+    const r = await push(repo, 'a1', 't1', base, { 'api.ts': api.replace('total(items)', 'total(items, 0)'), 'use.ts': 'console.log(total(items, 0))\nconsole.log(total(items, 1))\n' })
+    expect(r.body.reason).toBe('symbol-changed')
+  })
 })

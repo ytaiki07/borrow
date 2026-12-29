@@ -505,7 +505,7 @@ pub fn borrow_changes(c: Ctx, task: str, agent: str, parts: [Part]) -> Vec<i64> 
 // borrow_changes does for what an integration sends; answers the holders when another task holds
 // or waits for any of them.
 pub fn borrow_rewritten(task: str, agent: str, pointer: str, version: i64, changes: Dict) -> Option<str> needs { bhost.Host } fails { Refusal, Need, Broken } {
-    let part = Part { pointer: pointer.clone(), base: version, changes: Dict.of(changes.keys.view_of(), changes.values.view_of()), message: .None, merged: .None, symbols: false, rewrites: [], lifted: Dict.new() }
+    let part = Part { pointer: pointer.clone(), base: version, changes: Dict.of(changes.keys.view_of(), changes.values.view_of()), message: .None, merged: .None, symbols: false, rewrites: [], lifted: Dict.new(), infer: false }
     let targets = changed_regions(part)?
     if targets.len() == 0 { return .None }
     let rows = resolve(task, agent, "mut", targets.view_of())?

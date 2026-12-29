@@ -28,7 +28,8 @@ import { connect } from '../test/session.ts'
 // `&` on the files that declare what a change calls), names (checked by names, `symbols: true`),
 // names-patch (the same, with a retry after `symbol-changed` costing PATCH of a task),
 // names-watch (watching the names a change calls), names-reserve (refactorings reserve the name
-// they change) and names-rewrite (refactorings send the rewrite they make, `rewrites`).
+// they change), names-rewrite (refactorings send the rewrite they make, `rewrites`) and
+// names-infer (a plain push: the server works the rewrite out from the refactoring's diff).
 
 const FILES = 10
 const FUNCS = 10
@@ -42,8 +43,8 @@ const AGENTS = (process.env.SIM_AGENTS ?? '20').split(',').map(Number)
 // the function), for the `names-patch` mode: the agent reads that function and fixes its calls.
 const PATCH = Number(process.env.SIM_PATCH ?? 0.25)
 
-type Mode = 'crdt' | 'merge' | 'lock' | 'lock-read' | 'names' | 'names-patch' | 'names-watch' | 'names-reserve' | 'names-rewrite'
-const MODES = (process.env.SIM_MODES ?? 'crdt,merge,lock,lock-read,names,names-patch,names-watch,names-reserve,names-rewrite').split(',') as Mode[]
+type Mode = 'crdt' | 'merge' | 'lock' | 'lock-read' | 'names' | 'names-patch' | 'names-watch' | 'names-reserve' | 'names-rewrite' | 'names-infer'
+const MODES = (process.env.SIM_MODES ?? 'crdt,merge,lock,lock-read,names,names-patch,names-watch,names-reserve,names-rewrite,names-infer').split(',') as Mode[]
 
 const say = (...parts: unknown[]) => appendFileSync(process.env.SIM_OUT ?? 'sim/results.txt', parts.join(' ') + '\n')
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -348,7 +349,11 @@ async function run(mode: Mode, agents: number, hot: boolean, seed: number): Prom
           const e = edit(files, t, `sim-${i}`)
           const changes: Record<string, string> = {}
           for (const [p, text] of Object.entries(e.changes)) changes[p] = await repo.put(text)
-          const extra = locking ? {} : { borrow: true, ...(mode.startsWith('names') ? { symbols: true } : {}), ...(mode === 'names-rewrite' && e.rewrites ? { rewrites: e.rewrites } : {}) }
+          // names-infer sends no rewrites and lets the server work them out; the other names modes
+          // turn that off, to measure each idea on its own.
+          const extra = locking
+            ? {}
+            : { borrow: true, ...(mode.startsWith('names') ? { symbols: true } : {}), ...(mode === 'names-rewrite' && e.rewrites ? { rewrites: e.rewrites } : {}), ...(mode.startsWith('names') && mode !== 'names-infer' ? { infer: false } : {}) }
           const out = await a.send('integrate', { task, op: crypto.randomUUID(), pointer: 'main', base: v, changes, ...extra })
           if (locking) await a.send('release', { task })
           if (out.status === 200 && out.body.status === 'integrated') break
