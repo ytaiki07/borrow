@@ -324,6 +324,19 @@ describe('pushing', () => {
     expect(await repo.file('use.txt')).toBe('calls v1 more\n')
   })
 
+  test('a hold refused because someone else holds the lines says to wait with the hold, not with push', async () => {
+    const repo = await Repo.create({ 'a.txt': lines(6) })
+    const one = await cloned(repo, 'a1')
+    const two = await cloned(repo, 'a2')
+    await ok(one, ['hold', '--background', 'a.txt#L1-3'], 'a1')
+    const r = await cli(two, ['hold', 'a.txt#L2-2'], as('a2'))
+    expect(r.code).toBe(1)
+    expect(r.output).toContain('someone else holds what you asked for')
+    expect(r.output).toContain('run `borrow hold --wait a.txt#L2-2`')
+    expect(r.output).not.toContain('push --wait')
+    await ok(one, ['release'], 'a1')
+  })
+
   test('two holders that each push into what the other holds: the second hears it would deadlock and what to do', async () => {
     const repo = await Repo.create({ 'a.txt': lines(6) })
     const one = await cloned(repo, 'a1')

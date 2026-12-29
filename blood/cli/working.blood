@@ -280,11 +280,13 @@ priv fn regions_for(w: Workdir, r: Remote, c: Change) -> Vec<str> needs { std.sy
     if out.len() == 0 { whole } else { out }
 }
 
-priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u64) -> Fail {
+// `retry` is the command that waits instead ("borrow push --wait", or the hold with --wait).
+priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u64, retry: str) -> Fail {
     let reason = jtext(body, "reason") ?? ""
     let detail = jget(body, "detail") ?? std.json.Value.Null
     if reason == "busy" {
-        let m = "someone else holds what you changed:"
+        let pushing = retry.starts_with("borrow push")
+        let m = if pushing { "someone else holds what you changed:" } else { "someone else holds what you asked for:" }
         for key in ["holders", "waiting"] {
             if jget(detail, key) is .Some(.List { items }) {
                 for k in 0..items.len() {
@@ -294,7 +296,11 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
                 }
             }
         }
-        m.push("\nrun `borrow push --wait` to wait for it to be returned. If they are pushing the same lines, the push is then refused and `borrow pull` brings their change in.")
+        if pushing {
+            m.push("\nrun `borrow push --wait` to wait for it to be returned. If they are pushing the same lines, the push is then refused and `borrow pull` brings their change in.")
+        } else {
+            m.push("\nrun `$retry` to wait for it to be returned; after their push, `borrow pull` before you edit.")
+        }
         return oops(m)
     }
     if reason == "stale-base" {
@@ -327,7 +333,7 @@ priv fn explain_borrow(status: u64, body: std.json.Value, pointer: str, base: u6
 
 // Borrows `regions`, waiting for them when `wait` says so. Answers false when Ctrl-C stopped the
 // wait, after withdrawing it.
-priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions: [str], kind: str, wait: bool, watch: Option<std.sys.SignalWatcher>) -> bool
+priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions: [str], kind: str, wait: bool, watch: Option<std.sys.SignalWatcher>, retry: str) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Signals } fails { Fail } {
     let targets = std.buf.new<std.json.Value>()
     for reg in regions {
@@ -344,7 +350,7 @@ priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions
     o.push("wait", jbool(wait))
     let r = s.send("borrow", move o)?
     if r.status == 200 { return true }
-    if r.status != 202 { fail explain_borrow(r.status, r.body, pointer, base) }
+    if r.status != 202 { fail explain_borrow(r.status, r.body, pointer, base, retry) }
     let who = ""
     if jget(r.body, "blockers") is .Some(.List { items }) {
         for k in 0..items.len() {
@@ -371,7 +377,7 @@ priv fn take_borrows(mut s: Session, task: str, pointer: str, base: u64, regions
     let body = std.json.object()
     body.push("reason", jget(e, "reason") ?? std.json.Value.Null)
     body.push("detail", jget(e, "detail") ?? std.json.Value.Null)
-    fail explain_borrow(409, body.finish(), pointer, base)
+    fail explain_borrow(409, body.finish(), pointer, base, retry)
 }
 
 // Gives back every borrow of `task`, for a command that Ctrl-C stopped.
@@ -466,7 +472,7 @@ pub fn cmd_push(argv: [str]) -> u8
     }
     let borrowed = missing.len() > 0
     if borrowed {
-        if !take_borrows(mut s, task, pointer, base, missing.view_of(), "mut", wait, watch)? {
+        if !take_borrows(mut s, task, pointer, base, missing.view_of(), "mut", wait, watch, "borrow push --wait")? {
             give_back(mut s, task)?
             warn("stopped; nothing was pushed, and what this push held was given back")
             return STOPPED
@@ -671,7 +677,8 @@ pub fn cmd_hold(argv: [str]) -> u8
     open.push("task", jstr(task))
     let _ = s.must("open", move open)?
     let kind = if read { "shared" } else { "mut" }
-    if !take_borrows(mut s, task, w.state.pointer, w.state.version, regions.view_of(), kind, a.has("--wait"), watch)? {
+    let retry = "borrow hold --wait ${if read { "--read " } else { "" }}${std.text.join(regions, " ")}"
+    if !take_borrows(mut s, task, w.state.pointer, w.state.version, regions.view_of(), kind, a.has("--wait"), watch, retry)? {
         give_back(mut s, task)?
         warn("stopped before anything was held")
         return STOPPED
