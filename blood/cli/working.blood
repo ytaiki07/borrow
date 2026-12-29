@@ -373,20 +373,6 @@ priv fn give_back(mut s: Session, task: str) needs { std.sys.Net, std.sys.Poll, 
     let _ = s.send("release", move rel)?
 }
 
-// The strings and lists of strings in a refusal's detail, as " (a, b)".
-priv fn detail_text(d: std.json.Value) -> str {
-    let parts: Vec<str> = []
-    if d is .Object { keys, values } {
-        for i in 0..keys.len() {
-            if values[i] is .Str { value } { parts.push(value.clone()) }
-            if values[i] is .List { items } {
-                for k in 0..items.len() { if items.get(k) is .Str { value } { parts.push(value.clone()) } }
-            }
-        }
-    }
-    if parts.len() == 0 { "" } else { " (${std.text.join(parts, ", ")})" }
-}
-
 priv fn reason_text(reason: str) -> str {
     if reason == "stale-path" { return "a file you replaced, added or deleted as a whole was changed on the server after your version; run `borrow pull` and push again" }
     if reason == "uncovered" { return "some changes were not covered by your borrows (the file may have changed while pushing); push again" }
@@ -403,7 +389,7 @@ pub fn cmd_push(argv: [str]) -> u8
     fails { Fail } {
     let a = parse_args(argv, ["-m", "--message"], ["--wait"])?
     if a.args.len() > 0 { fail usage("usage: borrow push [-m <message>] [--wait]") }
-    let message = a.flag("-m", "--message")
+    let given = a.flag("-m", "--message")
     let wait = a.has("--wait")
     let w = Workdir.find(".")?
     let pointer = w.state.pointer.clone()
@@ -477,6 +463,13 @@ pub fn cmd_push(argv: [str]) -> u8
             warn("stopped; nothing was pushed, and what this push held was given back")
             return STOPPED
         }
+    }
+    // Without -m, the version says which files it changed, so that `borrow log` reads well.
+    let message: Option<str> = if given is .Some(m) { .Some(m) } else {
+        let names: Vec<str> = []
+        for c in ch { if names.len() < 3 { names.push(c.path.clone()) } }
+        let more = if ch.len() > 3 { " and ${ch.len() - 3} more" } else { "" }
+        .Some("change ${std.text.join(names, ", ")}$more")
     }
     let edits = std.json.object()
     let sent: Vec<str> = []
@@ -970,9 +963,24 @@ pub fn cmd_pointers(argv: [str]) -> u8
 pub fn cmd_switch(argv: [str]) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
     fails { Fail } {
-    let a = parse_args(argv, [], [])?
-    if a.args.len() != 1 { fail usage("usage: borrow switch <pointer>") }
+    let a = parse_args(argv, [], ["-c", "--create"])?
+    if a.args.len() != 1 { fail usage("usage: borrow switch [-c] <pointer>") }
     let w = Workdir.find(".")?
+    if a.has("-c") || a.has("--create") {
+        // A new pointer at the version this working copy is at, which needs no update, so local
+        // changes stay and go to the new pointer with the next push.
+        let name = a.args[0].clone()
+        let r = Remote { role: "admin", ..Remote.of(w.state.url)? }
+        let o = std.json.object()
+        o.push("name", jstr(name))
+        o.push("from", jnum(w.state.version))
+        let reply = call(r, "createPointer", move o)?
+        if reply.status != 200 { fail refusal("creating $name", reply) }
+        w.state.pointer = name.clone()
+        w.save()?
+        say("created $name at v${w.state.version} and switched to it")
+        return 0
+    }
     if changes(w.state.files, w.scan()?.files).len() > 0 { fail oops("the working copy has changes; push or restore them before switching") }
     let r = Remote.of(w.state.url)?
     let pointer = a.args[0].clone()

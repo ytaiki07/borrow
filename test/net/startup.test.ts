@@ -54,8 +54,15 @@ describe('a server whose settings are wrong', () => {
     const big = new Uint8Array(4096).fill(7)
     const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', big))].map((b) => b.toString(16).padStart(2, '0')).join('')
     const stream = new ReadableStream({ start: (c) => { for (let i = 0; i < 4; i++) c.enqueue(big.slice(i * 1024, (i + 1) * 1024)); c.close() } })
-    const res = await fetch(`${s.url}/repos/x/objects/${hash}`, { method: 'PUT', body: stream, duplex: 'half' } as RequestInit)
-    expect(res.status).toBe(413)
+    // The server stops reading at the limit and answers 413; it may close the connection while the
+    // client is still sending the rest, which the client sees as a broken pipe. Either way the
+    // object is refused, and it is not stored.
+    const status = await fetch(`${s.url}/repos/x/objects/${hash}`, { method: 'PUT', body: stream, duplex: 'half' } as RequestInit).then(
+      (res) => res.status,
+      (e: Error & { cause?: { code?: string } }) => e.cause?.code ?? e.message,
+    )
+    expect([413, 'EPIPE', 'ECONNRESET']).toContain(status)
+    expect((await t.request(`/repos/x/objects/${hash}`, { method: 'HEAD' })).status).toBe(404)
     expect(await put(new Uint8Array(1024).fill(1))).toBe(200)
   })
 })

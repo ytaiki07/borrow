@@ -444,11 +444,38 @@ pub fn Session.must(mut s: Session, kind: str, move fields: std.json.ObjectBuild
     r.body
 }
 
+// The strings and lists of strings in a refusal's detail, as " (a, b)".
+pub fn detail_text(d: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if d is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i] is .Str { value } { parts.push(value.clone()) }
+            if values[i] is .List { items } {
+                for k in 0..items.len() { if items.get(k) is .Str { value } { parts.push(value.clone()) } }
+            }
+        }
+    }
+    if parts.len() == 0 { "" } else { " (${std.text.join(parts, ", ")})" }
+}
+
+// A refusal's reason in words, for the reasons a person meets most; others as they are.
+priv fn refusal_words(reason: str) -> str {
+    if reason == "out-of-range" { return "those lines are past the end of the file" }
+    if reason == "no-such-pointer" { return "there is no such pointer; `borrow pointers` lists them" }
+    if reason == "pointer-exists" { return "a pointer with that name already exists" }
+    if reason == "bad-pointer-name" { return "that is not a pointer name" }
+    if reason == "bad-region" { return "that is not a region (a path, or path#L<from>-<to>)" }
+    if reason == "bad-path" { return "the server does not accept that path" }
+    if reason == "no-such-version" { return "there is no such version" }
+    if reason == "not-a-file" { return "that is not a file in this version" }
+    reason.clone()
+}
+
 pub fn refusal(what: str, r: Reply) -> Fail {
     let reason = jtext(r.body, "reason") ?? "status ${r.status}"
     if r.status == 403 { return oops("$what: the role is not allowed to do that ($reason)") }
-    let detail = if jget(r.body, "detail") is .Some(d) { " ${jtext_of(d)}" } else { "" }
-    oops("$what refused: $reason$detail")
+    let detail = if jget(r.body, "detail") is .Some(d) { detail_text(d) } else { "" }
+    oops("$what refused: ${refusal_words(reason)}$detail")
 }
 
 // Watches Ctrl-C (SIGINT) and SIGTERM while a command waits, so it can give back what it holds

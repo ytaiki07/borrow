@@ -15,7 +15,7 @@ pub const COMMANDS: [(str, str, str); 15] = [
     ("restore", "borrow restore <path>...", "throw away local changes under these paths"),
     ("log", "borrow log [-n <count>]", "show the versions of the pointer"),
     ("pointers", "borrow pointers", "list the pointers"),
-    ("switch", "borrow switch <pointer>", "move a clean working copy to another pointer"),
+    ("switch", "borrow switch [-c] <pointer>", "move a clean working copy to another pointer; -c creates the pointer at this working copy's version (as admin) and moves to it, keeping local changes"),
     ("remote", "borrow remote [set-url <repo-url>]", "show or change the repository URL"),
     ("git-export", "borrow git-export [-m <message>] [--push <remote>/<branch>]", "commit the version this working copy is at to Git in the same directory (a read-only mirror: only forward from the last export) and tag it; --push sends it to a Git host"),
     ("verify", "borrow verify [--repair]", "check that the server still has every object its versions name; with --repair, send again the ones this working copy has"),

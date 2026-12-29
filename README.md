@@ -100,13 +100,13 @@ borrow push -m "use the new api"                    # ends both holds
 | `borrow status` | Changes since your version (M, A, D), whether the pointer has moved on, and what this working copy holds |
 | `borrow diff [<path>...]` | The changed lines |
 | `borrow pull` | Bring the working copy to the pointer's latest version. A text file changed both here and on the server is merged, and lines both changed keep the server's version; any other file changed on both sides gets the server's version. Your file is kept under `.borrow/rejected/` and pull says what to make again (see below) |
-| `borrow push [-m <message>] [--wait]` | Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files; integrate; give the borrows back. Refused if another task holds them (with `--wait`, wait) |
+| `borrow push [-m <message>] [--wait]` | Without `-m`, the message names the changed files. Borrow `&mut` only the changed lines of text files, and whole new, deleted or binary files; integrate; give the borrows back. Refused if another task holds them (with `--wait`, wait) |
 | `borrow hold <region>... [--read] [--wait] [--background]` | Borrow regions before editing and keep them. `--read` borrows `&` (others may still write; your `push` is refused with `dependency-changed` if they do). `--background` keeps them from a process in the background and returns once they are held, writing what it reports to `.borrow/hold.log` (Unix only). A `push` from the same working copy ends the hold; Ctrl-C gives them back at once |
 | `borrow release` | Give back everything this working copy holds, and stop a hold in the background |
 | `borrow restore <path>...` | Throw away local changes (new files are left alone) |
 | `borrow log [-n <count>]` | The pointer's versions, newest first (`*` marks yours) |
 | `borrow pointers` | List the pointers |
-| `borrow switch <pointer>` | Move a working copy with no changes to another pointer's version |
+| `borrow switch [-c] <pointer>` | Move a working copy with no changes to another pointer's version. `-c` creates the pointer at this working copy's version (sent as `admin`) and moves to it, keeping local changes, like `git switch -c` |
 | `borrow remote [set-url <url>]` | Show or change the repository URL |
 | `borrow git-export [-m <message>] [--push <remote>/<branch>]` | Commit the version this working copy is at to Git in the same directory and tag it `borrow/<pointer>/v<N>`; `--push` sends both to a Git host (see "Working with Git") |
 | `borrow verify [--repair]` | Check that the bucket still has every object and chunk the server's versions name (sent as `admin`). With `--repair`, send the missing ones again from the local copies of objects or the working copy's files |

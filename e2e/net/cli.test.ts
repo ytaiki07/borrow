@@ -95,6 +95,30 @@ describe('cloning and pulling', () => {
     expect(await ok(wc, ['status'])).toContain('M b.txt')
   })
 
+  test('switch -c creates a pointer at the working copy\'s version and keeps local changes; a push without -m names its files in log', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n', 'b.txt': 'b\n' })
+    const wc = await cloned(repo)
+    await writeFile(join(wc, 'a.txt'), 'A\n')
+    expect(await ok(wc, ['switch', '-c', 'feature/x'])).toContain('created feature/x at v1 and switched to it')
+    expect(await ok(wc, ['pointers'])).toContain('* feature/x  v1')
+    await ok(wc, ['push'])
+    expect(await repo.file('a.txt', 'feature/x')).toBe('A\n')
+    expect(await repo.file('a.txt')).toBe('a\n')
+    expect(await ok(wc, ['log'])).toMatch(/\* v2 .* agent-1 {2}change a\.txt/)
+    const again = await cli(wc, ['switch', '-c', 'main'], as('a1'))
+    expect(again.output).toContain('creating main refused: a pointer with that name already exists')
+  })
+
+  test('refusals read as words, with no raw JSON', async () => {
+    const repo = await Repo.create({ 'a.txt': 'a\n' })
+    const wc = await cloned(repo)
+    const far = await cli(wc, ['hold', 'a.txt#L99-100'], as('a1'))
+    expect(far.output).toContain('borrow refused: those lines are past the end of the file (a.txt#L99-100)')
+    const none = await cli(wc, ['switch', 'nope'], as('a1'))
+    expect(none.output).toContain('there is no such pointer; `borrow pointers` lists them (nope)')
+    for (const r of [far, none]) expect(r.output).not.toContain('{')
+  })
+
   test('switch moves a clean working copy to another pointer', async () => {
     const repo = await Repo.create({ 'a.txt': 'a\n' })
     await repo.send('admin', 'createPointer', { name: 'release', from: 'main' })
